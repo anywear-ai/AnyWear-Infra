@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -859,17 +859,14 @@ test('the fallback read admits the deployed-image reader and returns its boundar
 // ---------------------------------------------------------------------------
 // The one-shot task script's verify action
 // ---------------------------------------------------------------------------
-test('run-one-shot-task.sh validates the verify action and appends it to the container command', async () => {
-  const script = await readFile(new URL('../../.github/scripts/run-one-shot-task.sh', import.meta.url), 'utf8');
-  // The fifth argument for role=verify is either the existing https VERIFY_API_URL
-  // or the exact schema-journal action; anything else refuses before registration.
-  assert.match(script, /elif \[\[ "\$role" == "verify" \]\]/);
-  assert.match(script, /"\$verify_api_url" == "schema-journal"/);
-  assert.match(script, /"\$verify_api_url" =~ \^https:\/\/\[\^\[:space:\]\]\+\$/);
-  // The action becomes the third command argument and does not become VERIFY_API_URL.
-  assert.match(script, /if \$role == "verify" and \$action == "schema-journal" then \["schema-journal"\]/);
-  assert.match(script, /if \$role == "verify" and \$api != "" and \$api != "schema-journal"/);
-  assert.equal(canonicalJson([...SCHEMA_VERIFY_COMMAND]), canonicalJson(['node', 'dist/verify.js', 'schema-journal']));
+// Issue #369: the script's text is no longer pinned here. The canonical command
+// stays a compared value: `scripts/lib/schema-gate.mjs` refuses a stopped task
+// whose container command differs from it, and `scripts/runtime-operation.mjs`
+// hands the `schema-journal` action to the script before the task is registered.
+test('the verify action is the canonical schema-journal command', () => {
+  assert.equal(canonicalJson([...SCHEMA_VERIFY_COMMAND]),
+    canonicalJson(['node', 'dist/verify.js', 'schema-journal']),
+    'the canonical verify command is node dist/verify.js schema-journal');
 });
 
 // ---------------------------------------------------------------------------

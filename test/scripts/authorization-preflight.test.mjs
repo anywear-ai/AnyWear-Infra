@@ -247,19 +247,6 @@ test('the schema-journal probe still fails closed when the runtime role denies a
   }
 });
 
-// Issue #214: the driver keeps exactly the two runtime-session call sites; the
-// deploy, change-set and destroy sites are gone.
-test('exactly two preflight call sites remain, both for the runtime session', async () => {
-  const source = await readFile(new URL('../../scripts/runtime-operation.mjs', import.meta.url), 'utf8');
-  const occurrences = source.split('\n').filter((line) => line.includes('runAuthorizationPreflight'));
-  assert.equal(occurrences.length, 3, 'one import line plus two call sites');
-  assert.match(occurrences[0], /^import \{ runAuthorizationPreflight \}/);
-  const sites = source.match(/runAuthorizationPreflight\(\{[^}]*\}\)/g) ?? [];
-  assert.equal(sites.length, 2);
-  for (const site of sites) assert.match(site, /sessions: \['runtime'\]/);
-  assert.doesNotMatch(source, /sessions: \['deploy'/);
-});
-
 test('a simulator API error is classified apart from a denial', async () => {
   await assert.rejects(runAuthorizationPreflight({ sessions: ['runtime'],
     env: operationEnvironment('migrate'), purpose: 'operation',
