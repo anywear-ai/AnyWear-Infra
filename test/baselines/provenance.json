@@ -8,7 +8,7 @@
   "infra_lock_sha256": "2114fa89195a682cba3f55127a62c9b0a4a030148a55a0f233951950e6dc4098",
   "service_lock_sha256": "5167188091c90f2742de859be9bfb471eead7ea3e1e8652b003431ee9fa2bd3a",
   "cdk_context_sha256": "0ad07319922bdca4b6540085c19a18c65a0789113cfae2f4fca6bbf64e6e3f09",
-  "cdk_version": "2.272.0",
+  "cdk_version": "2.278.0",
   "esbuild_version": "0.28.0",
   "aws_account": "650880818323",
   "application_region": "ap-east-1",
@@ -28,13 +28,13 @@
     "infra/lib/workload-stack.ts": "63c6bbd81378a00c13557283a5815f5108dc4fd29933f7cf300c741b9eb7f91d"
   },
   "templates": {
-    "dev-active/AnyWearFoundationStack.template.json": "cc8c7c485105405b0d95d21569b00c58bf0c339325d84bd03869751b19185890",
-    "dev-active/AnyWearPlatformStack-dev.template.json": "0d14b01c438174d6636a7a60174ac0f55a6fbd2a0325cef719f4fbf8c27a0709",
+    "dev-active/AnyWearFoundationStack.template.json": "21ec2d7d1a3d1bdc046a23ede21a377868ca62c50236119245e9736e42ebadb8",
+    "dev-active/AnyWearPlatformStack-dev.template.json": "7a7e51a29544690e82e9a027b2fe7f1909fba2d26938b9d3a9f0afa1405d018c",
     "beta-active/AnyWearBillingStack-beta.template.json": "31543af92ca60dabcf89abb2118f4c3ed5001560a7beb30245ef52662278d7e8",
-    "beta-active/AnyWearFoundationStack.template.json": "cc8c7c485105405b0d95d21569b00c58bf0c339325d84bd03869751b19185890",
-    "beta-active/AnyWearPlatformStack-beta.template.json": "629ce241de548b1016ca517c1106d0c04783825b6842bfb40a960d069e68f091",
-    "prod-active/AnyWearFoundationStack.template.json": "cc8c7c485105405b0d95d21569b00c58bf0c339325d84bd03869751b19185890",
-    "prod-active/AnyWearPlatformStack-prod.template.json": "8fa9f721fa940a84d12db97c99e3ad8ad316b257701ba3b6697c97ce007e780b"
+    "beta-active/AnyWearFoundationStack.template.json": "21ec2d7d1a3d1bdc046a23ede21a377868ca62c50236119245e9736e42ebadb8",
+    "beta-active/AnyWearPlatformStack-beta.template.json": "02ab0b1e7cd21bd90a0b782375dd07a6442f5646224e4eeeea21521eeaf1110c",
+    "prod-active/AnyWearFoundationStack.template.json": "21ec2d7d1a3d1bdc046a23ede21a377868ca62c50236119245e9736e42ebadb8",
+    "prod-active/AnyWearPlatformStack-prod.template.json": "adb2fa6731e5652d2808c60c8d4fc40a8a0ec2f1fa285f0f5e469152ac0af76a"
   },
   "platform_baseline": {
     "re-recorded_from": "AnyWear-Infra final source synth (#158 step C extension)",
@@ -125,7 +125,7 @@
     "moved_from": "AnyWear-Service/infra",
     "moved_at": "2026-10-22",
     "cdk_context_sha256": "0ad07319922bdca4b6540085c19a18c65a0789113cfae2f4fca6bbf64e6e3f09",
-    "cdk_version": "2.272.0",
+    "cdk_version": "2.278.0",
     "aws_account": "650880818323",
     "application_region": "ap-east-1",
     "identity_phase": "legacy",
