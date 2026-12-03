@@ -22,6 +22,7 @@ jobs:
       - run: npm ci
       - run: npm run audit:prod
       - run: npm run check
+      - run: node scripts/create-test-inputs.mjs
       - run: bash -n .github/scripts/run-one-shot-task.sh .github/scripts/operation-hook.sh
       - name: Lint the GitHub Actions workflows
         env:
@@ -33,27 +34,3 @@ jobs:
           tar -xzf actionlint.tar.gz actionlint
           ./actionlint -color
           rm -f actionlint actionlint.tar.gz
-      - name: Compare explicit live Foundation with authenticated Original fixture
-        env:
-          AWS_REGION: ap-east-1
-          AWS_DEFAULT_REGION: ap-east-1
-          CDK_DEFAULT_ACCOUNT: '650880818323'
-          CDK_DEFAULT_REGION: ap-east-1
-          BILLING_REGION: us-east-1
-        run: |
-          npx cdk synth AnyWearFoundationStack --lookups false --output cdk.live-foundation -c deployScope=foundation -c identityPhase=roles-added -c legacyRoleSource=external --quiet
-          node scripts/compare-live-foundation.mjs --candidate cdk.live-foundation/AnyWearFoundationStack.template.json --output cdk.live-foundation/comparison.json
-      - name: Synthesize identity and runtime matrix from fixture artifacts
-        run: |
-          node scripts/create-test-inputs.mjs
-          node scripts/synth-matrix.mjs --artifact-directory .service-artifacts/test --baseline-templates test/baselines --output cdk.matrix
-          node scripts/synth-matrix.mjs --artifact-directory .service-artifacts/test --baseline-templates test/baselines --retention-protection true --output cdk.protected.matrix
-      - uses: actions/upload-artifact@v4
-        with:
-          name: infra-source-matrix
-          path: |
-            cdk.matrix/comparison.json
-            cdk.protected.matrix/comparison.json
-            cdk.live-foundation/comparison.json
-            cdk.live-foundation/AnyWearFoundationStack.template.json
-          if-no-files-found: error

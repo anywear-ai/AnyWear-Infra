@@ -21,22 +21,11 @@ Use Node.js 24 and npm in this repository:
 npm ci
 npm run audit:prod
 npm run check
-node scripts/create-test-inputs.mjs
-node scripts/synth-matrix.mjs --artifact-directory .service-artifacts/test --baseline-templates test/baselines --output cdk.matrix
-node scripts/synth-matrix.mjs --artifact-directory .service-artifacts/test --baseline-templates test/baselines --retention-protection true --output cdk.protected.matrix
 ```
 
 [Source CI](.github/workflows/check.yml) runs these checks without private peer
-checkouts or cloud credentials. The matrix compares dev active, Beta active and
-prod active across the three identity phases against the preserved
-Service source templates for the stack set this app still synthesizes
-(Foundation, Platform, Billing). Issue #166 removed the stopped Beta template: the
-environment stops by deleting the Egress and Runtime stacks, so the Platform template
-has one variant. Fixture artifacts are a local stand-in for the
-stage base's Service-built Lambda inputs; deployments download the sealed Service
-artifact instead. CI repeats all three phases with explicit retention protection
-and uploads `cdk.matrix/comparison.json` and
-`cdk.protected.matrix/comparison.json` as `infra-source-matrix`.
+checkouts or cloud credentials: it installs dependencies, audits production
+dependencies, and runs the CDK and contract tests.
 
 ## Stage contract
 
@@ -80,11 +69,9 @@ bootstrap roles (`cdk-hnb659fds-deploy-role`, `-file-publishing-role`,
 preflight, change set and session policy are its scope; it does not claim IAM
 isolation the bootstrap path does not provide. The live Foundation no longer
 carries the four retired resources: issue #199's separately authorized
-`deploy-foundation` removed them, and
-`test/fixtures/foundation-live-provenance.json` no longer records a pending
-removal. The Runtime stack's execution role is the CDK bootstrap role because the
-rebind happened before the removal.
-The Runtime stack's CDK source, baselines and deploy chain now live in this
+`deploy-foundation` removed them. The Runtime stack's execution role is the CDK
+bootstrap role because the rebind happened before the removal.
+The Runtime stack's CDK source and deploy chain now live in this
 repository (`lib/runtime-stack.ts`, `deployScope=runtime`), and `deploy-runtime`
 with the Beta stage contract deploys it, admits the pre-mutation schema
 comparison and bakes the six signals in the same job.

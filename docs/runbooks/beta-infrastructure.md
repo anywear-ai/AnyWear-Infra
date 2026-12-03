@@ -83,10 +83,8 @@ publishes the ten additional SSM parameters (`cleanup_task_role_arn` only outsid
 one-shot security-group id, cluster ARN, both DLQ URLs and `isolated_subnet_ids`)
 that Service's step D converts the remaining reads to, so once C and D are both
 deployed the Platform/Workload deploy order no longer matters. Until D lands,
-schedule the Platform deploy after (or with) that change. Both matrices record
-the final Platform template exactly: the Platform baselines were re-recorded
-without the `PublishOutput*` outputs and with the new parameters, so the
-comparison has no removal allowance.
+schedule the Platform deploy after (or with) that change. The final Platform
+template removes the `PublishOutput*` outputs and adds the new parameters.
 
 The practical pinned recovery was [stop 37886520975](https://github.com/git-malu/AnyWear-Infra/actions/runs/37886520975)
 followed by [start 37887802281](https://github.com/git-malu/AnyWear-Infra/actions/runs/37887802281),
@@ -618,9 +616,7 @@ per-service role, and the stage contract no longer exports the role-naming
 helpers. The Runtime stack deploys through the existing `beta-infra-deploy-role`
 and the standard CDK bootstrap path; `deploy-runtime` is the operation. Issue
 #199's separately authorized `deploy-foundation` removed the four retired
-resources from the live Foundation, and
-`test/fixtures/foundation-live-provenance.json` no longer records a pending
-removal.
+resources from the live Foundation.
 
 ## Retained Beta sizing (retained on the Runtime stack)
 

@@ -1174,8 +1174,7 @@ describe('Explicit infrastructure identity cutover', () => {
       expect(resources).not.toContain('beta-anywear-worker');
     }
     // The selection/deployment records are emitted as artifacts and never
-    // written. compare-templates.mjs allows a dedicated Beta identity policy
-    // wholesale, so this negative assertion is what stops the grant returning.
+    // written. This negative assertion is what stops the grant returning.
     const runtimePuts = grantsFor(template, 'infra-runtime')
       .filter((grant) => [grant.Action].flat().includes('ssm:PutParameter'));
     for (const record of ['/anywear/beta/infra_selection', '/anywear/beta/infra_deployment']) {

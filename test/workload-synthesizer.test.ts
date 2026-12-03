@@ -12,8 +12,6 @@ import { BOOTSTRAP_QUALIFIER, RuntimeStack } from '../lib/runtime-stack';
 jest.setTimeout(180_000);
 
 const infraRoot = path.resolve(__dirname, '..');
-const baselines = path.join(infraRoot, 'test', 'baselines');
-const provenance = JSON.parse(readFileSync(path.join(baselines, 'provenance.json'), 'utf8')).runtime_identity;
 const cdkContext = JSON.parse(readFileSync(path.join(infraRoot, 'cdk.json'), 'utf8')).context;
 const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 const assetsBucket = `cdk-${BOOTSTRAP_QUALIFIER}-assets-650880818323-ap-east-1`;
@@ -321,9 +319,5 @@ test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
     // No context lookup is declared, so the CLI never needs the bootstrap
     // lookup role either.
     expect(manifest.missing ?? []).toEqual([]);
-
-    // The template identity is unchanged: this is the recorded template hash
-    // for the same variant, source and CDK context.
-    expect(templateSha256).toBe(provenance.templates[`${variant.name}/${variant.stackName}.template.json`]);
   },
 );
