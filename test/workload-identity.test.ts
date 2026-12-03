@@ -133,7 +133,7 @@ test('the recorded cdk context hash and app entry bind the recorded baseline', (
   expect(provenance.record_type).toBe('anywear_service_runtime_template_identity');
   expect(provenance.repository).toBe('git-malu/AnyWear-Service');
   expect(provenance.issue).toBe(195);
-  expect(provenance.cdk_version).toBe('2.272.0');
+  expect(provenance.cdk_version).toBe('2.278.0');
   expect(provenance.source_sha).toBe('4f2ba555ec293771551c0d23266af7038d95383e');
   expect(Object.keys(provenance.templates).sort()).toEqual(VARIANTS
     .map((variant) => `${variant.name}/${variant.stackName}.template.json`).sort());
@@ -155,7 +155,7 @@ test('the recorded cdk context hash and app entry bind the recorded baseline', (
   const config = JSON.parse(cdkJson.toString('utf8'));
   expect(config.app).toBe('npx ts-node --prefer-ts-exts bin/infra.ts');
   expect(readFileSync(path.join(infraRoot, 'bin', 'infra.ts'), 'utf8')).toContain("deployScope === 'runtime'");
-  expect(JSON.parse(readFileSync(path.join(infraRoot, 'package.json'), 'utf8')).dependencies['aws-cdk-lib']).toBe('2.272.0');
+  expect(JSON.parse(readFileSync(path.join(infraRoot, 'package.json'), 'utf8')).dependencies['aws-cdk-lib']).toBe('2.278.0');
 });
 
 test('the recorded worker task role carries exactly the task-protection grant, and no other policy does', () => {
