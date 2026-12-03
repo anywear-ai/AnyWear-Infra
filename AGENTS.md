@@ -61,10 +61,8 @@ and must not be relabeled as an Infra-produced deployment.
   constants and name builders. The CDK app, the operation scripts and the tests
   import it directly; there is no package boundary, no `file:` dependency and no
   publication step. `npm run check` runs its tests, and
-  `test/contracts/identity.test.mjs` recomputes the value surface from the
-  committed fixture. Change it in place in a reviewed diff; regenerate the fixture
-  with `node test/support/contracts-identity.mjs` only for an intended value
-  change.
+  `test/contracts/identity.test.mjs` exercises it in place. Change it in a
+  reviewed diff.
 - Do not claim repository branch protection when the private plan cannot enforce
   it. The configured Beta environment restricts the branch to main. Apply the
   independently reviewed exact source/inputs and operational coordination
