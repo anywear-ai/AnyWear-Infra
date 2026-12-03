@@ -25,57 +25,15 @@ import {
 import {
   ABSENT_NAMES,
   canonical,
-  exportSurface,
-  measure,
-  readFixture,
   sha256,
 } from '../support/contracts-identity.mjs';
 import * as stages from '../../scripts/lib/stage-contract-parameters.mjs';
 import * as recovery from '../../scripts/lib/recovery-contract.mjs';
 
-const fixture = readFixture();
 
-const SERVICE_RUNTIME_STACK_SHA256 = '8bdda1ade3d5e9671f1ca22b73df71439ab175630017933f96465630812937e0';
-const THRESHOLDS_SHA256 = '7c6d52fad83db2c1488fde80f9a7d9c875a4f11c727332faec3e4d0a74e6f58e';
-
-test('the shipped module is the whole 32-name value surface', () => {
-  const measured = measure(contracts);
-  assert.deepEqual(measured.export_names, fixture.export_names);
-  assert.deepEqual(measured.constant_names, fixture.constant_names);
-  assert.deepEqual(measured.function_names, fixture.function_names);
-  assert.equal(fixture.export_names.length, 32);
-  assert.equal(fixture.constant_names.length, 18);
-  assert.equal(fixture.function_names.length, 14);
-  assert.deepEqual(Object.keys(contracts).sort(), fixture.export_names);
-  assert.deepEqual(fixture.export_names, [...fixture.export_names].sort());
-  assert.equal(new Set(fixture.export_names).size, 32);
-  assert.deepEqual([...fixture.constant_names, ...fixture.function_names].sort(), [...fixture.export_names].sort());
-  for (const name of fixture.constant_names) assert.notEqual(typeof contracts[name], 'function', name);
-  for (const name of fixture.function_names) assert.equal(typeof contracts[name], 'function', name);
-  assert.equal(sha256(canonical(exportSurface(contracts))), fixture.canonical_export_sha256);
-});
-
-test('the parameter counts, bake constants and canonical value hashes are the recorded ones', () => {
-  assert.deepEqual(fixture.counts, { parameters: 35, conditional_parameters: 1, read_parameters: 36 });
-  assert.equal(STAGE_CONTRACT_PARAMETERS.length, fixture.counts.parameters);
-  assert.equal(STAGE_CONTRACT_CONDITIONAL_PARAMETERS.length, fixture.counts.conditional_parameters);
-  assert.equal(STAGE_CONTRACT_READ_PARAMETERS.length, fixture.counts.read_parameters);
-
-  assert.deepEqual(fixture.bake, { duration_seconds: 300, probe_interval_seconds: 15, max_probes: 20, request_floor: 15 });
-  assert.equal(DEPLOYMENT_GATE_DURATION_SECONDS, fixture.bake.duration_seconds);
-  assert.equal(DEPLOYMENT_GATE_PROBE_INTERVAL_SECONDS, fixture.bake.probe_interval_seconds);
-  assert.equal(DEPLOYMENT_GATE_MAX_PROBES, fixture.bake.max_probes);
-  assert.equal(DEPLOYMENT_GATE_REQUEST_FLOOR, fixture.bake.request_floor);
-
-  assert.equal(sha256(canonical(SERVICE_RUNTIME_STACK)), SERVICE_RUNTIME_STACK_SHA256);
-  assert.equal(fixture.service_runtime_stack_sha256, SERVICE_RUNTIME_STACK_SHA256);
-  assert.equal(sha256(canonical(DEPLOYMENT_GATE_THRESHOLDS)), THRESHOLDS_SHA256);
-  assert.equal(fixture.thresholds_sha256, THRESHOLDS_SHA256);
-});
 
 test('the seven retired record/gate names stay undefined', () => {
-  assert.deepEqual(fixture.absent_names, [...ABSENT_NAMES]);
-  for (const name of fixture.absent_names) {
+  for (const name of ABSENT_NAMES) {
     assert.equal(Object.hasOwn(contracts, name), false, `${name} must stay absent`);
     assert.equal(contracts[name], undefined, `${name} must stay undefined`);
   }

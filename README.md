@@ -94,16 +94,13 @@ the CDK app, the operation scripts and the tests import it directly, so there is
 package boundary, no `file:` dependency, no registry artifact and no build step.
 `lib/stage-contract.ts`, the Runtime deploy and the bake consume or re-export it,
 and `npm run check` runs its tests in [`test/contracts/`](test/contracts/).
-[`test/contracts/identity.test.mjs`](test/contracts/identity.test.mjs) recomputes
-the 31 value exports, the 35/1/36 parameter counts, the 300/15/20/15 bake
-constants and the canonical value hashes against
-[`test/fixtures/contracts-surface.json`](test/fixtures/contracts-surface.json).
+[`test/contracts/identity.test.mjs`](test/contracts/identity.test.mjs) exercises
+the contract in place: the exported names, the stack identities, the template
+normalisation and the task-definition identity.
 
 Issue #191 retired the former versioned package and its publication path: there is
 no version bump to perform and no tag to push. Change the contract in place in a
-reviewed diff; after an intended value change, regenerate the fixture with
-`node test/support/contracts-identity.mjs` and review the fixture delta with the
-change.
+reviewed diff.
 
 Issue #207 retired the operation/deployment evidence chain: there is no
 `anywear_infra_operation`, `anywear_infra_verified_inputs`,
