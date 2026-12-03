@@ -61,7 +61,7 @@ and must not be relabeled as an Infra-produced deployment.
   constants and name builders. The CDK app, the operation scripts and the tests
   import it directly; there is no package boundary, no `file:` dependency and no
   publication step. `npm run check` runs its tests, and
-  `test/contracts/identity.test.mjs` recomputes the value identity from the
+  `test/contracts/identity.test.mjs` recomputes the value surface from the
   committed fixture. Change it in place in a reviewed diff; regenerate the fixture
   with `node test/support/contracts-identity.mjs` only for an intended value
   change.
@@ -102,9 +102,7 @@ and must not be relabeled as an Infra-produced deployment.
   name, passed as the `ApiOriginDomainName` stack parameter every Platform deploy
   sets (`deploy-platform`, `restore-release`, and a `deploy-runtime` that
   repoints the edge), never a same-stack `Fn::GetAtt` — a same-stack reference
-  is what made the resource unmovable. The one-time
-  migration (`scripts/migrate-beta-split.mjs` + its runbook) is never automatic,
-  defaults to validation-only, and is a Deployment-stage action.
+  is what made the resource unmovable.
 - The role name is `Platform`; the code keeps the word `Base` in the identifiers
   `BASE_STACK`, `BASE_EXPORTS`, `baseStack` and `baseStackPolicy`, in the module
   `lib/base-exports.ts`, in the `api_base_url` contract value and in operator-visible

@@ -97,8 +97,7 @@ and `npm run check` runs its tests in [`test/contracts/`](test/contracts/).
 [`test/contracts/identity.test.mjs`](test/contracts/identity.test.mjs) recomputes
 the 31 value exports, the 35/1/36 parameter counts, the 300/15/20/15 bake
 constants and the canonical value hashes against
-[`test/fixtures/contracts-v0.7.0-identity.json`](test/fixtures/contracts-v0.7.0-identity.json),
-which records the identity of the retired 0.7.0 producer as dated history.
+[`test/fixtures/contracts-surface.json`](test/fixtures/contracts-surface.json).
 
 Issue #191 retired the former versioned package and its publication path: there is
 no version bump to perform and no tag to push. Change the contract in place in a
@@ -141,7 +140,6 @@ says when to use each, including the hand stop and start of Beta.
 | [bin/infra.ts](bin/infra.ts), `deployScope=foundation` | CLI | Separate Foundation-only initial role bootstrap; no Service artifact input is required |
 | [bin/infra.ts](bin/infra.ts), `deployScope=billing` | CLI | Separate account billing scope in `us-east-1`; application resources are not synthesized |
 | [bin/infra.ts](bin/infra.ts), `deployScope=egress` | CLI | Separate disposable `AnyWearEgressStack-beta` scope; no Service artifact input |
-| [migrate-beta-split.mjs](scripts/migrate-beta-split.mjs) | CLI (Deployment-gated) | One-time Platform/Runtime split: three separately authorized stages, validation-only by default; see its runbook |
 | [ecr-retention.mjs](scripts/ecr-retention.mjs) | CLI | Verify exact effective policy, protected current/rollback digests and completed expiration preview |
 | [prove-release-bytes.mjs](scripts/prove-release-bytes.mjs) | CLI (deploy step) | Prove the travelled release bytes against the published digests and load the schema asset before any credential |
 

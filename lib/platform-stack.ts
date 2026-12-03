@@ -33,9 +33,8 @@ export const DEFAULT_QWEATHER_API_HOST = 'jt4d94d58q.re.qweatherapi.com';
 // same physical distribution (and therefore keeps its `*.cloudfront.net` domain).
 // Since #254 its origin is the `ApiOriginDomainName` stack parameter instead of a
 // synthesis literal, so a Runtime deploy can repoint the edge without a Base
-// content change. The constant is also read by `scripts/migrate-beta-split.mjs`;
-// `test/infra.test.ts` asserts the synthesized resource carries it and the
-// migration script emits the same destination.
+// content change. `test/infra.test.ts` asserts the synthesized resource carries
+// it.
 export const API_DISTRIBUTION_IDENTITY = Object.freeze(apiDistributionIdentity);
 
 export interface PlatformStackProps extends cdk.StackProps {

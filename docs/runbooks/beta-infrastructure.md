@@ -44,8 +44,7 @@ start's own `deploy-runtime` run ends with the public `/health` answering.
 `deploy-platform` is the standalone Platform deploy, not a start step.
 `restore-release` requires Runtime to exist ("start first"). A Platform mutation still
 reads Runtime terminal first (one writer), and a missing Runtime is the stopped
-state rather than an inactive variant to maintain. The one-time Platform/Runtime split
-migration is Deployment-gated: see [beta-split-migration.md](beta-split-migration.md).
+state rather than an inactive variant to maintain.
 
 ## Step C: the release slice left this repository (historical, pre-#195)
 
