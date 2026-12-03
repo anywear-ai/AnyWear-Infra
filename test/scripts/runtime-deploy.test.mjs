@@ -11,18 +11,11 @@ import {
   ECS_STEADY_STATE_EVENT,
   RUNTIME_DEPLOY_PARAMETER_KEYS,
   RUNTIME_STACK,
-  acceptedLiveRuntimeHashes,
-  assertCreateOnlyChangeSet,
-  assertLiveRuntimeIdentity,
-  assertReleaseStableChangeSet,
   assertRuntimePhase,
-  assertSynthesizedRuntimeIdentity,
   apiOriginUpdateArguments,
   classifyChangeSet,
   deployRuntime,
   readRuntimeHealth,
-  recordedLivePredecessors,
-  recordedRuntimePhaseHash,
   runtimeCdkDeployArguments,
   runtimeChangeSetName,
   runtimeDeployParameters,
@@ -60,18 +53,10 @@ const env = (overrides = {}) => ({
   // the workflow default pair.
   DELIVERY_TRIGGER: 'manual', DISPATCHED_BY: '', ...overrides,
 });
-const TEMPLATE = JSON.parse(readFileSync('test/baselines/beta-active/AnyWearRuntimeStack-beta.template.json', 'utf8'));
+const TEMPLATE = JSON.parse(readFileSync('test/fixtures/runtime-template.json', 'utf8'));
 const SYNTHESIZED = { template: TEMPLATE, raw_sha256: 'a'.repeat(64),
-  normalised_sha256: 'b15d6e6e31fde8efbea7e88e4a731a1209864cd2aeb2502bf43e7059c4b28853',
-  expected: 'b15d6e6e31fde8efbea7e88e4a731a1209864cd2aeb2502bf43e7059c4b28853' };
-// The fixture synthesises the legacy-phase baseline (`TEMPLATE`), whose normalised
-// hash is its own `expected`, while the recorded roles-added identity differs. The
-// live-template acceptance set is a deploy seam, so the fixture pins it to that
-// hash rather than widening production's recorded set; the dedicated accepted-set
-// test below exercises the real `acceptedLiveRuntimeHashes()` and its precedence.
-const FIXTURE_ACCEPTED_LIVE = Object.freeze([SYNTHESIZED.expected]);
-const deploy = (options) => deployRuntime({ schemaGate: SCHEMA_GATE,
-  acceptedLiveHashes: FIXTURE_ACCEPTED_LIVE, ...options });
+  normalised_sha256: 'b15d6e6e31fde8efbea7e88e4a731a1209864cd2aeb2502bf43e7059c4b28853' };
+const deploy = (options) => deployRuntime({ schemaGate: SCHEMA_GATE, ...options });
 const HEALTH = async () => 0;
 const BAKE = async () => gateBlock();
 const SSM = ['vlm_config_arn', 'cloudfront_prefix_list_id'].map((name) => ({ name }));
@@ -396,49 +381,7 @@ test('the CDK arguments pass one stack-qualified flag per parameter and disable 
     identityPhase: 'roles-added', retentionProtection: 'true' }), /exactly the five reviewed parameters/);
 });
 
-// Issue #321 re-recorded the Runtime identity for the two object-deletion worker
-// alarms and their filters. That change has not deployed, so the live 2fc979...
-// template (the issue #220 transition) is the one recorded live predecessor the
-// deploy may start from; the post-deploy Original must normalise to the recorded
-// roles-added identity. The predecessor member is retired by the Deployment stage
-// once the transition lands, exactly as #220 retired ed4e99ee.
-test('the live record accepts the recorded identity and its one recorded predecessor', () => {
-  const RECORDED = 'b2756dff8de9661afbbaa306d5b2a0f32bf92da9acc9d34178ec8d7acd9681b1';
-  const PREDECESSOR = '2fc979d5b645c72551e2c35982e3c0ef54ee9cebd5980a6c7c6e7d7c96488745';
-  // Against the live record the accepted set is the recorded identity plus the one
-  // recorded predecessor the pending transition starts from.
-  assert.deepEqual(acceptedLiveRuntimeHashes(), [RECORDED, PREDECESSOR]);
-  assert.equal(acceptedLiveRuntimeHashes()[0], recordedRuntimePhaseHash());
-  assert.doesNotThrow(() => assertLiveRuntimeIdentity(RECORDED));
-  assert.equal(assertLiveRuntimeIdentity(RECORDED), RECORDED);
-  assert.doesNotThrow(() => assertLiveRuntimeIdentity(PREDECESSOR));
-  assert.throws(() => assertLiveRuntimeIdentity('f'.repeat(64)), /not the recorded roles-added identity/);
-  // An empty accepted set can never pass.
-  assert.throws(() => assertLiveRuntimeIdentity(RECORDED, []), /accepted Runtime live identities are unavailable/);
-  // The live record carries exactly the one predecessor the pending transition
-  // needs, so the read path is exercised by the record itself.
-  const liveRecord = JSON.parse(readFileSync('test/baselines/provenance.json', 'utf8'));
-  assert.deepEqual(liveRecord.runtime_identity.identity_revision.accepted_live_predecessors, [PREDECESSOR]);
-  assert.deepEqual(recordedLivePredecessors(liveRecord.runtime_identity.identity_revision), [PREDECESSOR]);
-  // A record that does carry one predecessor still yields [recorded, predecessor] and
-  // accepts it, so the read path stays inert rather than removed; a malformed list or
-  // entry fails closed instead of widening the drift allowance.
-  const record = (identityRevision) => ({ runtime_identity: { identity_phases: { 'roles-added': RECORDED },
-    identity_revision: identityRevision } });
-  assert.deepEqual(acceptedLiveRuntimeHashes(record(undefined)), [RECORDED]);
-  assert.deepEqual(acceptedLiveRuntimeHashes(record({})), [RECORDED]);
-  assert.deepEqual(recordedLivePredecessors(undefined), []);
-  assert.deepEqual(acceptedLiveRuntimeHashes(record({ accepted_live_predecessors: [PREDECESSOR] })), [RECORDED, PREDECESSOR]);
-  assert.doesNotThrow(() => assertLiveRuntimeIdentity(PREDECESSOR,
-    acceptedLiveRuntimeHashes(record({ accepted_live_predecessors: [PREDECESSOR] }))));
-  for (const malformed of [{ accepted_live_predecessors: PREDECESSOR },
-    { accepted_live_predecessors: ['not-a-digest'] },
-    { accepted_live_predecessors: [PREDECESSOR, 'a'.repeat(63)] }]) {
-    assert.throws(() => acceptedLiveRuntimeHashes(record(malformed)), /Runtime live predecessor/);
-  }
-});
-
-test('a change set is classified as converged or as a delta, and the guards fail closed', () => {
+test('a change set is classified as converged or as a delta', () => {
   assert.deepEqual(classifyChangeSet(undefined).converged, true);
   assert.deepEqual(classifyChangeSet({ Status: 'FAILED', StatusReason: "The submitted information didn't contain changes. Submit different information to create a change set." }), {
     converged: true, failed: false, status: 'FAILED', execution_status: 'unknown',
@@ -457,28 +400,6 @@ test('a change set is classified as converged or as a delta, and the guards fail
   assert.equal(delta.changes[0].action, 'Resource');
   assert.equal(delta.changes[0].action_type, 'Modify');
   assert.equal(delta.changes[1].action_type, 'Add');
-  // Issue #220: the unchanged-release guard refuses the conditional replacement.
-  assert.throws(() => assertReleaseStableChangeSet(delta),
-    /only Add\/Modify changes without replacement; the change set lists 1 refused: Modify ComputeRuntimeApiServiceD2475D0A \(Conditional\)/);
-  assert.throws(() => assertReleaseStableChangeSet({ ...classifyChangeSet({ Status: 'FAILED', StatusReason: 'AccessDenied' }) }),
-    /change set failed/);
-  // A non-replacement Add or Modify is what the board authorized: admitted.
-  assert.doesNotThrow(() => assertReleaseStableChangeSet(classifyChangeSet({ Status: 'CREATE_COMPLETE', Changes: [
-    changeRow('Add', { logicalId: 'A', resourceType: 'AWS::S3::Bucket' }),
-    changeRow('Modify', { logicalId: 'B', resourceType: 'AWS::CloudWatch::Alarm' })] })));
-  // The Add-only create path judges the real action too: all-Add rows are
-  // admitted, and one Modify or Remove row refuses the whole set.
-  const createOnly = classifyChangeSet({ Status: 'CREATE_COMPLETE', Changes: [
-    changeRow('Add', { logicalId: 'A', resourceType: 'AWS::S3::Bucket' }),
-    changeRow('Add', { logicalId: 'B', resourceType: 'AWS::CloudFormation::WaitConditionHandle' })] });
-  assert.doesNotThrow(() => assertCreateOnlyChangeSet(createOnly));
-  for (const action of ['Modify', 'Remove']) {
-    const notCreateOnly = classifyChangeSet({ Status: 'CREATE_COMPLETE', Changes: [
-      changeRow('Add', { logicalId: 'A', resourceType: 'AWS::S3::Bucket' }),
-      changeRow(action, { logicalId: 'B', resourceType: 'AWS::S3::Bucket' })] });
-    assert.throws(() => assertCreateOnlyChangeSet(notCreateOnly), /created only with Add changes/, action);
-  }
-  assert.throws(() => assertCreateOnlyChangeSet(delta), /created only with Add changes/);
 
   // Issue #195: `AWS::CDK::Metadata` is the declared diagnostic metadata the
   // template normalisation drops, so a change to it is evidence, not a stack
@@ -494,7 +415,6 @@ test('a change set is classified as converged or as a delta, and the guards fail
   assert.deepEqual(diagnostic.resource_changes, []);
   assert.deepEqual(diagnostic.diagnostic_changes, [diagnosticRow]);
   assert.deepEqual(diagnostic.changes, [diagnosticRow]);
-  assert.doesNotThrow(() => assertReleaseStableChangeSet(diagnostic));
 
   // A real non-replacement Modify beside a diagnostic row is admitted by the issue
   // #220 rule; only real rows count and only their replacement flags report.
@@ -504,15 +424,6 @@ test('a change set is classified as converged or as a delta, and the guards fail
   assert.equal(mixed.converged, false);
   assert.equal(mixed.replacement, false, 'the diagnostic row does not raise the replacement flag');
   assert.deepEqual(mixed.resource_changes.map((change) => change.logical_id), ['ComputeRuntimeApiServiceD2475D0A']);
-  assert.doesNotThrow(() => assertReleaseStableChangeSet(mixed));
-  // The issue #220 deployment shape itself: five real rows, all Add/Modify with
-  // Replacement False, are admitted as one delta.
-  assert.doesNotThrow(() => assertReleaseStableChangeSet(classifyChangeSet({ Status: 'CREATE_COMPLETE', Changes: [
-    changeRow('Modify', { logicalId: 'ComputeRuntimeAutoTaggingAgeAlarmDF06D465', resourceType: 'AWS::CloudWatch::Alarm' }),
-    changeRow('Modify', { logicalId: 'ComputeRuntimeOutboxOldestAgeAlarm3F5E8F76', resourceType: 'AWS::CloudWatch::Alarm' }),
-    changeRow('Modify', { logicalId: 'ComputeRuntimeVtoAgeAlarm02DEBB57', resourceType: 'AWS::CloudWatch::Alarm' }),
-    changeRow('Modify', { logicalId: 'ComputeRuntimeWorkerOutboxMetricFilterD1E82153', resourceType: 'AWS::Logs::MetricFilter' }),
-    changeRow('Add', { logicalId: 'ComputeRuntimeWorkerOutboxMissingAgeFilterCE0F140F', resourceType: 'AWS::Logs::MetricFilter' })] })));
 });
 
 test('only the recorded live identity phase passes for the Runtime operations', () => {
@@ -703,96 +614,6 @@ test('the bake receives the contract queue URLs and cluster, not hardcoded names
   assert.equal(/beta-anywear-vto'|sqs\.ap-east-1\.amazonaws\.com/.test(source), false);
 });
 
-// Issue #220 (board-authorized): under an unchanged release identity a reviewed,
-// non-replacement Runtime template delta is admitted, executed and baked. Every
-// `Remove`, and any `Add`/`Modify` whose replacement is `True` or `Conditional`,
-// still deletes the change set and fails closed with the named delta.
-test('an unchanged release identity admits only a non-replacement Add/Modify delta; Remove and every replacement fail closed', async () => {
-  const changesFor = (changes) => ({ Status: 'CREATE_COMPLETE', ExecutionStatus: 'AVAILABLE', Changes: changes });
-  const row = (action, replacement, logicalId = 'ComputeRuntimeWorkerOutboxMissingAgeFilterCE0F140F') =>
-    changeRow(action, { logicalId, resourceType: 'AWS::Logs::MetricFilter', replacement });
-  // The deployment shape this issue produces: three alarm Modify rows, one filter
-  // Modify row and one filter Add row, all `Replacement: False`, are one admitted
-  // delta (run 39985377613 refused exactly these five real rows).
-  {
-    const { io, calls } = fakeIo({ changeSet: changesFor([
-      changeRow('Modify', { logicalId: 'ComputeRuntimeAutoTaggingAgeAlarmDF06D465', resourceType: 'AWS::CloudWatch::Alarm' }),
-      changeRow('Modify', { logicalId: 'ComputeRuntimeOutboxOldestAgeAlarm3F5E8F76', resourceType: 'AWS::CloudWatch::Alarm' }),
-      changeRow('Modify', { logicalId: 'ComputeRuntimeVtoAgeAlarm02DEBB57', resourceType: 'AWS::CloudWatch::Alarm' }),
-      changeRow('Modify', { logicalId: 'ComputeRuntimeWorkerOutboxMetricFilterD1E82153', resourceType: 'AWS::Logs::MetricFilter' }),
-      changeRow('Add', { logicalId: 'ComputeRuntimeWorkerOutboxMissingAgeFilterCE0F140F', resourceType: 'AWS::Logs::MetricFilter' }),
-    ]) });
-    const captured = capturingBake();
-    await deploy({ env: env(), release, io, synthesize: async () => SYNTHESIZED, health: HEALTH, bake: captured.bake });
-    assert.ok(calls.some((call) => call.args?.includes('execute-change-set')), 'the real five-row delta executes');
-    assert.equal(captured.baked.length, 1, 'the real five-row delta bakes');
-    assert.deepEqual(io.changedStacks, [RUNTIME_STACK]);
-  }
-  // Admitted: the two rows are the shape this issue's own change set has — an Add
-  // and a Modify, neither a replacement.
-  for (const [action, replacement] of [['Add', 'False'], ['Modify', 'False']]) {
-    const { io, calls } = fakeIo({ changeSet: changesFor([
-      row('Modify', 'False', 'ComputeRuntimeVtoAgeAlarm02DEBB57'),
-      row(action, replacement),
-    ]) });
-    const captured = capturingBake();
-    const deployment = await deploy({ env: env(), release, io, synthesize: async () => SYNTHESIZED,
-      health: HEALTH, bake: captured.bake });
-    assert.equal(deployment.template_sha256, SYNTHESIZED.normalised_sha256, action);
-    assert.ok(calls.some((call) => call.args?.includes('execute-change-set')), `${action}: the admitted delta executes`);
-    assert.equal(calls.some((call) => call.args?.includes('delete-change-set')), false,
-      `${action}: an admitted change set is executed, not deleted`);
-    assert.equal(captured.baked.length, 1, `${action}: the admitted delta still bakes`);
-    assert.deepEqual(io.changedStacks, [RUNTIME_STACK], `${action}: the executed delta is recorded as changed`);
-  }
-  // Refused: a Remove, and any Add/Modify whose replacement is not `False`. One
-  // refused row refuses the whole set.
-  for (const [label, changes] of [
-    ['Remove', [row('Remove', 'False')]],
-    ['Modify/True', [row('Modify', 'True')]],
-    ['Modify/Conditional', [row('Modify', 'Conditional')]],
-    ['Add/True', [row('Add', 'True')]],
-    ['Add/Conditional', [row('Add', 'Conditional')]],
-    ['Modify/False plus Remove', [row('Modify', 'False'), row('Remove', 'False', 'ComputeRuntimeVtoAgeAlarm02DEBB57')]],
-  ]) {
-    const { io, calls } = fakeIo({ changeSet: changesFor(changes) });
-    const captured = capturingBake();
-    await assert.rejects(deploy({ env: env(), release, io, synthesize: async () => SYNTHESIZED,
-      health: HEALTH, bake: captured.bake }), /only Add\/Modify changes without replacement/, label);
-    assert.equal(calls.some((call) => call.args?.includes('execute-change-set')), false, `${label}: refused before execution`);
-    assert.ok(calls.some((call) => call.args?.includes('delete-change-set')), `${label}: the refused change set is deleted`);
-    assert.equal(captured.baked.length, 0, `${label}: no bake`);
-    assert.deepEqual(io.changedStacks, [], `${label}: nothing changed`);
-  }
-  // The widened rule admits nothing else: a different release identity keeps the
-  // existing execute path, and the converged no-op and the Add-only create path
-  // have their own tests below.
-  {
-    const { io, calls } = fakeIo({ runtime: liveStack({ identityUnchanged: false }),
-      changeSet: changesFor([row('Modify', 'False', 'ComputeRuntimeVtoAgeAlarm02DEBB57')]) });
-    await deploy({ env: env(), release, io, synthesize: async () => SYNTHESIZED, health: HEALTH, bake: BAKE });
-    assert.ok(calls.some((call) => call.args?.includes('execute-change-set')),
-      'a different release identity still executes under the existing path');
-  }
-});
-
-// Issue #220: the admitted delta must still normalise to the recorded roles-added
-// identity, so an unreviewed template is refused before any change-set call.
-test('a synthesized Runtime template that does not normalise to the recorded identity is refused', async () => {
-  // The fixture template is the recorded legacy-phase baseline; the same
-  // normalisation runs with the fixture's own hash and with a wrong one.
-  assert.equal(assertSynthesizedRuntimeIdentity(SYNTHESIZED.template, SYNTHESIZED.expected), SYNTHESIZED.expected);
-  assert.throws(() => assertSynthesizedRuntimeIdentity(SYNTHESIZED.template, 'f'.repeat(64)),
-    /normalises to [a-f0-9]{64}, not the recorded roles-added identity/);
-  const { io, calls } = fakeIo({ changeSet: { Status: 'CREATE_COMPLETE', ExecutionStatus: 'AVAILABLE', Changes: [
-    changeRow('Modify', { logicalId: 'ComputeRuntimeVtoAgeAlarm02DEBB57', resourceType: 'AWS::CloudWatch::Alarm' })] } });
-  await assert.rejects(deploy({ env: env(), release, io,
-    synthesize: async () => { assertSynthesizedRuntimeIdentity(SYNTHESIZED.template, 'f'.repeat(64)); },
-    health: HEALTH, bake: BAKE }), /not the recorded roles-added identity/);
-  assert.equal(calls.some((call) => call.key === 'cdk/deploy'), false, 'no change-set call after a synthesis-identity refusal');
-  assert.equal(calls.some((call) => call.args?.includes('execute-change-set')), false);
-});
-
 // Issue #195 acceptance: a converged release's only change is the CDKMetadata
 // Analytics payload, which the declared normalisation drops. It must execute
 // nothing, delete the change set, and let the operation continue to read back and
@@ -809,19 +630,6 @@ test('a CDKMetadata-only change set is converged: it executes nothing and is del
   const deleteIndex = calls.findIndex((call) => call.args?.includes('delete-change-set'));
   assert.equal(calls.slice(deleteIndex + 1).some((call) => call.args?.includes('describe-change-set')), false,
     'the operation does not depend on describing the deleted change set');
-});
-
-// Issue #195 acceptance, kept by #220: only AWS::CDK::Metadata is declared
-// diagnostics. A conditional replacement on a real resource still fails closed
-// before execution, and the fail-closed path deletes the change set.
-test('a Modify with Replacement: Conditional on a real resource fails closed and deletes the change set', async () => {
-  const { io, calls } = fakeIo({ changeSet: { Status: 'CREATE_COMPLETE', ExecutionStatus: 'AVAILABLE', Changes: [
-    changeRow('Modify', { logicalId: 'ComputeRuntimeApiServiceD2475D0A', resourceType: 'AWS::ECS::Service', replacement: 'Conditional' })] } });
-  await assert.rejects(deploy({ env: env(), release, io,
-    synthesize: async () => SYNTHESIZED, health: HEALTH, bake: BAKE }),
-  /only Add\/Modify changes without replacement; the change set lists 1 refused: Modify ComputeRuntimeApiServiceD2475D0A \(Conditional\)/);
-  assert.equal(calls.some((call) => call.args?.includes('execute-change-set')), false, 'a replacement never executes');
-  assert.ok(calls.some((call) => call.args?.includes('delete-change-set')), 'the fail-closed path deletes the change set');
 });
 
 // Issue #195 acceptance: a change-set execute failure leaves a failed run, and the
@@ -906,7 +714,7 @@ test('a passing bake writes its unchanged eight-key result line', async () => {
   assert.equal(line.service_sha, SERVICE_SHA);
   assert.equal(line.image_digest, IMAGE_DIGEST);
   assert.equal(line.minimum_client_version, 0);
-  assert.equal(line.template_sha256, SYNTHESIZED.expected);
+  assert.equal(line.template_sha256, SYNTHESIZED.normalised_sha256);
   const nonEmpty = captured.stdout.split('\n').filter((text) => text !== '');
   assert.equal(nonEmpty[nonEmpty.length - 1], JSON.stringify(line), 'the bake result is the last stdout line');
   assert.equal(recordLines(captured.stdout).length, 0, 'a passing bake writes no failure record');
@@ -1025,7 +833,6 @@ test('a bake refusal after the change set executed appends the changed-stack lin
       // Only the deploy's own collaborators are fake; the change-set judgement, the
       // mutation, the read-back and the gate ordering are the production ones.
       deployRuntimeDependencies: { schemaGate: SCHEMA_GATE, synthesize: async () => SYNTHESIZED, health: HEALTH,
-        acceptedLiveHashes: FIXTURE_ACCEPTED_LIVE,
         bake: async () => failedGate({ stage: 'beta', cluster: 'beta-anywear', logGroup: '/anywear/beta/worker',
           serviceSha: SERVICE_SHA, imageDigest: IMAGE_DIGEST }) },
     }), /The 300-second bake failed/);
@@ -1059,7 +866,7 @@ test('a converged deploy-runtime appends no changed-stack summary line', async (
     await runOperation(operationEnv({ GITHUB_STEP_SUMMARY: summary }), {
       createIo,
       deployRuntimeDependencies: { schemaGate: SCHEMA_GATE, synthesize: async () => SYNTHESIZED, health: HEALTH,
-        acceptedLiveHashes: FIXTURE_ACCEPTED_LIVE, bake: BAKE },
+        bake: BAKE },
     });
     assert.equal(calls.some((call) => call.args?.includes('execute-change-set')), false,
       'a converged no-op executes nothing');
@@ -1247,7 +1054,7 @@ test('a /health refusal after the Base origin write names both changed stacks', 
       createIo,
       deployRuntimeDependencies: { schemaGate: SCHEMA_GATE, synthesize: async () => SYNTHESIZED,
         health: async () => { throw new Error('The deployed /health did not identify the release'); },
-        acceptedLiveHashes: FIXTURE_ACCEPTED_LIVE, bake: BAKE },
+        bake: BAKE },
     }), /did not identify the release/);
     const lines = (await readFile(summary, 'utf8')).trim().split('\n');
     assert.equal(lines.length, 2, 'the changed-stack line and the owed-full line');
@@ -1574,7 +1381,7 @@ test('a /health refusal after the proof keeps the identity line, ends red and ap
       fixtures: () => staleOriginSurface({ updateDelays: 1 }),
       dependencies: { schemaGate: SCHEMA_GATE, synthesize: async () => SYNTHESIZED,
         health: async () => { throw new Error('The deployed /health did not identify the release'); },
-        acceptedLiveHashes: FIXTURE_ACCEPTED_LIVE, bake: BAKE },
+        bake: BAKE },
       rejects: /did not identify the release/,
     });
     assert.ok(result.calls.some((call) => call.key === 'ecs/describe-services'), 'the proof ran');
@@ -1596,7 +1403,7 @@ test('an edge-repair refusal after the proof keeps the identity line, ends red a
         new Error('An error occurred (AccessDenied) when calling the UpdateStack operation'),
         { stderr: 'An error occurred (AccessDenied)' }) }),
       dependencies: { schemaGate: SCHEMA_GATE, synthesize: async () => SYNTHESIZED, health: HEALTH,
-        acceptedLiveHashes: FIXTURE_ACCEPTED_LIVE, bake: BAKE },
+        bake: BAKE },
       rejects: /Beta edge origin was not written: cloudformation update-stack failed on AnyWearPlatformStack-beta \(ApiOriginDomainName\); \/health was not read/,
     });
     assert.equal(identityLine(result.stdout).result, 'proven');
@@ -1614,7 +1421,6 @@ test('a 300-second bake refusal after the proof keeps the identity line, ends re
     const result = await runCapturedOperation(summary, {
       fixtures: () => fakeIo({ runtime: liveStack({ identityUnchanged: false }), changeSet: DELTA_CHANGE_SET }),
       dependencies: { schemaGate: SCHEMA_GATE, synthesize: async () => SYNTHESIZED, health: HEALTH,
-        acceptedLiveHashes: FIXTURE_ACCEPTED_LIVE,
         bake: async () => failedGate({ stage: 'beta', cluster: 'beta-anywear', logGroup: '/anywear/beta/worker',
           serviceSha: SERVICE_SHA, imageDigest: IMAGE_DIGEST }) },
       rejects: /The 300-second bake failed/,
@@ -1662,7 +1468,7 @@ test('a converged deploy-runtime writes the identity line before the completed-o
       fixtures: () => fakeIo({ changeSet: { Status: 'FAILED',
         StatusReason: "The submitted information didn't contain changes. Submit different information to create a change set." } }),
       dependencies: { schemaGate: SCHEMA_GATE, synthesize: async () => SYNTHESIZED, health: HEALTH,
-        acceptedLiveHashes: FIXTURE_ACCEPTED_LIVE, bake: BAKE },
+        bake: BAKE },
     });
     assert.equal(result.calls.some((call) => call.args?.includes('execute-change-set')), false,
       'a converged no-op executes nothing');

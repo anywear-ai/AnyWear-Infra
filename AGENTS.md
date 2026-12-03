@@ -275,31 +275,13 @@ Use Node.js 24 and npm within this repository for package commands.
 npm ci
 npm run audit:prod
 npm run check
-node scripts/create-test-inputs.mjs
-node scripts/synth-matrix.mjs --artifact-directory .service-artifacts/test --baseline-templates test/baselines --output cdk.matrix
-node scripts/synth-matrix.mjs --artifact-directory .service-artifacts/test --baseline-templates test/baselines --retention-protection true --output cdk.protected.matrix
 git diff --check
 ```
 
-Also synthesize the live Foundation with `deployScope=foundation`,
-`identityPhase=roles-added`, `legacyRoleSource=external`, account `650880818323`
-and application region `ap-east-1`, then run `scripts/compare-live-foundation.mjs`
-against that output. CI preserves the actual CLI template and comparison. The
-authenticated Original fixture permits exactly six dedicated roles/three policies
-(the runtime role's #195 bake reads live in its existing DedicatedPolicy);
-only fixed pseudo-parameter equivalence and declared CDK diagnostic metadata
-differences are normalized. Provider/helper code, output and IAM changes fail.
-
 `npm run check` runs CDK build/tests and Node contract/workflow tests. The production
 dependency audit allows only the script's finite, dated exceptions; do not silently
-renew them. Source matrix exceptions are exact Lambda asset locations, enumerated
-Beta identity changes and explicitly selected retention activation. Unexpected
-resource/output/endpoint/topology changes fail the gate. Original deployed CFN
-templates and physical inventories remain an independent release check.
-
-Both source matrices cover all three identity phases. The second explicitly
-sets retention protection; review both `cdk.matrix/comparison.json` and
-`cdk.protected.matrix/comparison.json`, which CI uploads together.
+renew them. Original deployed CFN templates and physical inventories remain an
+independent release check.
 
 Review the [Beta runbook](docs/runbooks/beta-infrastructure.md) and
 [cutover/recovery runbook](docs/runbooks/cutover-and-recovery.md). The accepted

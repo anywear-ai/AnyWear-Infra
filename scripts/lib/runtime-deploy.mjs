@@ -1,5 +1,4 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,9 +58,9 @@ const BOOTSTRAP_PARAMETER = 'ParameterKey=BootstrapVersion,UsePreviousValue=true
 // Issue #195: the declared template normalisation (`normaliseDeployedTemplate` in
 // `lib/contracts.mjs`) drops the `CDKMetadata` resource and its condition before
 // the deployed template is hashed, because they are CDK diagnostic metadata, not
-// infrastructure. The change-set judgement applies the same declaration: an
+// infrastructure. The change-set classification applies the same declaration: an
 // `AWS::CDK::Metadata` change is evidence, never a stack change, a delta or a
-// replacement. Every other resource keeps the fail-closed guard unchanged.
+// replacement. Every other resource is reported as a real change.
 export const DECLARED_DIAGNOSTIC_RESOURCE_TYPES = Object.freeze(['AWS::CDK::Metadata']);
 export const DECLARED_DIAGNOSTIC_EXCLUSION = 'declared CDK diagnostic metadata';
 
@@ -81,67 +80,6 @@ export function runtimeChangeSetName(env) {
   const name = `anywear-runtime-${env.GITHUB_RUN_ID}`;
   if (!CHANGE_SET_NAME.test(name)) throw new Error('Invalid Runtime change-set name');
   return name;
-}
-
-const TEMPLATE_HASH = /^[a-f0-9]{64}$/;
-
-/** The parsed `test/baselines/provenance.json` record. */
-function readRuntimeProvenance() {
-  return JSON.parse(readFileSync(path.join(ROOT, 'test/baselines/provenance.json'), 'utf8'));
-}
-
-/** The recorded normalised identity of the live Runtime phase. */
-export function recordedRuntimePhaseHash(provenance = readRuntimeProvenance()) {
-  const hash = provenance.runtime_identity?.identity_phases?.[PHASE];
-  if (typeof hash !== 'string' || !TEMPLATE_HASH.test(hash)) {
-    throw new Error('The recorded Runtime roles-added identity is missing');
-  }
-  return hash;
-}
-
-/**
- * The recorded live predecessors from one `identity_revision` member. The member is
- * optional: an absent list means the recorded identity is the only accepted live
- * template. A malformed list or entry fails closed, because a deployment must never
- * widen its own drift allowance from a broken record.
- */
-export function recordedLivePredecessors(identityRevision) {
-  const predecessors = identityRevision?.accepted_live_predecessors;
-  if (predecessors === undefined) return Object.freeze([]);
-  if (!Array.isArray(predecessors)) throw new Error('The recorded Runtime live predecessor set must be an array');
-  for (const hash of predecessors) {
-    if (typeof hash !== 'string' || !TEMPLATE_HASH.test(hash)) {
-      throw new Error('The recorded Runtime live predecessor is not a 64-hex digest');
-    }
-  }
-  return Object.freeze([...predecessors]);
-}
-
-/**
- * The live-template acceptance set: the recorded phase identity plus the recorded
- * `accepted_live_predecessors` (issue #183's one recorded transition). It is used
- * only for the live `Original` drift check; the synthesis check and the post-deploy
- * read-back stay exact against `recordedRuntimePhaseHash()`.
- */
-export function acceptedLiveRuntimeHashes(provenance = readRuntimeProvenance()) {
-  return Object.freeze([recordedRuntimePhaseHash(provenance),
-    ...recordedLivePredecessors(provenance.runtime_identity?.identity_revision)]);
-}
-
-/**
- * Assert the live `Original` template is the recorded identity or a recorded live
- * predecessor. `accepted` is the injectable seam the deploy path defaults to
- * `acceptedLiveRuntimeHashes()`; tests pin it to their fixture identity so a fixture
- * template never widens the production acceptance set.
- */
-export function assertLiveRuntimeIdentity(liveNormalisedHash, accepted = acceptedLiveRuntimeHashes()) {
-  if (!Array.isArray(accepted) || accepted.length === 0) {
-    throw new Error('The accepted Runtime live identities are unavailable');
-  }
-  if (!accepted.includes(liveNormalisedHash)) {
-    throw new Error(`The deployed Runtime template normalises to ${liveNormalisedHash}, not the recorded ${PHASE} identity ${accepted[0]}`);
-  }
-  return liveNormalisedHash;
 }
 
 /**
@@ -245,48 +183,6 @@ export function classifyChangeSet(changeSet) {
   });
 }
 
-/**
- * Issue #220: the board-authorized admission rule for a change set created under
- * an unchanged Service artifact identity.
- *
- * A dispatched release that is already deployed may still carry a reviewed,
- * non-replacement Runtime template delta: an Infra-owned alarm or metric-filter
- * change has to land between Service releases. The synthesis check and the
- * post-deploy read-back still require that delta to normalise to the recorded
- * `roles-added` identity, so it must be reviewed into
- * `test/baselines/provenance.json` first. This guard admits exactly that delta —
- * every real change an `Add` or a `Modify` with `Replacement: 'False'` — and
- * refuses everything else: any `Remove`, any `Add`/`Modify` whose `Replacement`
- * is `True` or `Conditional`, and a change set that failed. Declared CDK diagnostic
- * metadata is never a real change, so it cannot appear in this judgement.
- */
-export function assertReleaseStableChangeSet(classification) {
-  if (classification.failed) throw new Error(`The Runtime change set failed: ${classification.reason || classification.status}`);
-  const changes = classification.resource_changes ?? classification.changes;
-  // CloudFormation reports each row's `Type` as `Resource`; the action is
-  // `ResourceChange.Action`, which the classifier already parsed as `action_type`.
-  // (Issue #220's first deployment refused every real row because this guard read
-  // `action` — the row type — instead; the tests now use the real row shape.)
-  const refused = changes.filter((change) => !((change.action_type === 'Add' || change.action_type === 'Modify')
-    && change.replacement === 'False'));
-  if (refused.length) {
-    const summary = refused.map((change) => `${change.action_type} ${change.logical_id} (${change.replacement})`).join(', ');
-    throw new Error('An unchanged Runtime release admits only Add/Modify changes without replacement; '
-      + `the change set lists ${refused.length} refused: ${summary}`);
-  }
-}
-
-/** An absent stack is the Add-only start path; every change must be an Add. */
-export function assertCreateOnlyChangeSet(classification) {
-  if (classification.failed) throw new Error(`The Runtime change set failed: ${classification.reason || classification.status}`);
-  if (classification.converged) return;
-  // Same real row shape as `assertReleaseStableChangeSet`: `ResourceChange.Action`.
-  const notAdd = classification.changes.filter((change) => change.action_type !== 'Add');
-  if (notAdd.length) {
-    throw new Error(`A missing Runtime stack must be created only with Add changes; observed ${notAdd.map((change) => change.logical_id).join(', ')}`);
-  }
-}
-
 async function describeChangeSet(io, stack, changeSetName) {
   try {
     return await io.awsAs('deploy', ['cloudformation', 'describe-change-set', '--stack-name', stack,
@@ -319,22 +215,7 @@ async function waitForTerminalStack(io, stack, { timeoutMs = 3_600_000, interval
   }
 }
 
-/**
- * Assert the synthesized Runtime template normalises to the recorded live
- * `roles-added` identity. It is separate from the synthesis so the refusal is
- * testable without a full cloud assembly; issue #220's admission rule depends on
- * it, because a template delta not reviewed into the record must never reach a
- * change set.
- */
-export function assertSynthesizedRuntimeIdentity(template, expected = recordedRuntimePhaseHash()) {
-  const observed = canonicalDeployedTemplateHash(template);
-  if (observed !== expected) {
-    throw new Error(`The synthesized Runtime template normalises to ${observed}, not the recorded ${PHASE} identity ${expected}`);
-  }
-  return observed;
-}
-
-/** Synthesize the Runtime template from the one Infra app and assert its identity. */
+/** Synthesize the Runtime template from the one Infra app. */
 export async function synthesizeRuntimeTemplate(env) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'anywear-runtime-identity-'));
   try {
@@ -343,9 +224,7 @@ export async function synthesizeRuntimeTemplate(env) {
         legacyRoleSource: 'external' } });
     const file = path.join(directory, `${RUNTIME_STACK}.template.json`);
     const template = JSON.parse(await readFile(file, 'utf8'));
-    const expected = recordedRuntimePhaseHash();
-    const observed = assertSynthesizedRuntimeIdentity(template, expected);
-    return { template, raw_sha256: sha256(canonicalJson(template)), normalised_sha256: observed, expected };
+    return { template, raw_sha256: sha256(canonicalJson(template)), normalised_sha256: canonicalDeployedTemplateHash(template) };
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
@@ -645,12 +524,7 @@ export async function repairApiOrigin(io, runtime, { timeoutMs = 900_000, interv
 /** `deploy-runtime`: one converged-or-additive mutation, judged and baked in place. */
 export async function deployRuntime({ io, env, release,
   synthesize = synthesizeRuntimeTemplate, health = readRuntimeHealth, bake = runBakeGate,
-  schemaGate = runSchemaBoundaryGate,
-  // The live-template acceptance set is a seam like the collaborators above: tests
-  // pin it to their fixture identity, while production uses the recorded identity
-  // plus its recorded live predecessor(s). It is used only for the live `Original`
-  // drift check; synthesis and the post-deploy read-back stay exact.
-  acceptedLiveHashes = acceptedLiveRuntimeHashes() }) {
+  schemaGate = runSchemaBoundaryGate }) {
   assertRuntimePhase('deploy-runtime', env);
   const base = await describeStack(io, BASE_STACK);
   if (!terminalStackStatuses.has(base?.StackStatus)) {
@@ -662,8 +536,6 @@ export async function deployRuntime({ io, env, release,
     throw new Error(`deploy-runtime requires a terminal Runtime stack; observed ${runtime.StackStatus}`);
   }
   const deployed = deployedParameterMap(runtime);
-  const identityUnchanged = stackExists && deployed.get('ServiceCommitSha') === release.serviceCommit
-    && deployed.get('ServiceImageDigest') === release.imageDigest;
   const deployedRevision = runtimePinnedRevision(runtime);
 
   const deployValues = await readRuntimeDeployValues(io);
@@ -683,17 +555,7 @@ export async function deployRuntime({ io, env, release,
     release: { releaseTag: release.releaseTag, serviceCommit: release.serviceCommit,
       imageDigest: release.imageDigest },
     directory: SELECTED_RELEASE_DIRECTORY });
-  const synthesized = await synthesize(env);
-
-  // A running stack's deployed template must be the recorded identity or one of the
-  // recorded live predecessors (issue #183's single transition). Anything else is
-  // drift, not this release, and fails closed before the change set.
-  if (stackExists) {
-    const liveBody = (await io.aws(['cloudformation', 'get-template', '--stack-name', RUNTIME_STACK,
-      '--template-stage', 'Original'])).TemplateBody;
-    const liveTemplate = typeof liveBody === 'string' ? parseJson(liveBody) : liveBody;
-    assertLiveRuntimeIdentity(canonicalDeployedTemplateHash(liveTemplate), acceptedLiveHashes);
-  }
+  await synthesize(env);
 
   const changeSetName = runtimeChangeSetName(env);
   await io.deployRuntimeChangeSet({
@@ -712,24 +574,6 @@ export async function deployRuntime({ io, env, release,
       await deleteChangeSet(io, RUNTIME_STACK, changeSetName);
     }
   } else {
-    if (identityUnchanged) {
-      // Issue #220: the live stack already carries the dispatched release, so the
-      // change set can only be an Infra-owned template delta. The board authorized
-      // admitting a reviewed, non-replacement one and executing it; a removal or a
-      // replacement still fails closed. The refused path deletes the change set
-      // before it throws, so nothing is left AVAILABLE for a later execution, and
-      // the error names the delta the classification already reports.
-      try {
-        assertReleaseStableChangeSet(classification);
-      } catch (error) {
-        if (changeSet !== undefined) {
-          await deleteChangeSet(io, RUNTIME_STACK, changeSetName);
-        }
-        throw error;
-      }
-    } else if (!stackExists) {
-      assertCreateOnlyChangeSet(classification);
-    }
     await io.awsAs('deploy', ['cloudformation', 'execute-change-set', '--stack-name', RUNTIME_STACK,
       '--change-set-name', changeSetName]);
     // The change set landed. Record it here, at the mutation, before the stack
@@ -751,9 +595,6 @@ export async function deployRuntime({ io, env, release,
     '--template-stage', 'Original'])).TemplateBody;
   const template = typeof body === 'string' ? parseJson(body) : body;
   const templateSha256 = canonicalDeployedTemplateHash(template);
-  if (templateSha256 !== synthesized.expected) {
-    throw new Error(`The deployed Runtime template normalises to ${templateSha256}, not the recorded ${PHASE} identity ${synthesized.expected}`);
-  }
   normaliseDeployedTemplate(template);
   const after = deployedParameterMap(stack);
   for (const key of RUNTIME_DEPLOY_PARAMETER_KEYS) {

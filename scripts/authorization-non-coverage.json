@@ -24,7 +24,7 @@
     {
       "id": "runtime-stack",
       "layer": "lint",
-      "summary": "AnyWearRuntimeStack-beta is synthesized by this repository (deployScope=runtime) and its identity is covered by the synth-matrix comparison, but the lint synthesizes only Foundation and Platform, so the Runtime template's own IAM documents and CloudFormation reads are outside the baseline. A Runtime-template resource whose CloudFormation execution reads are ungranted stays outside the lint.",
+      "summary": "AnyWearRuntimeStack-beta is synthesized by this repository (deployScope=runtime), but the lint synthesizes only Foundation and Platform, so the Runtime template's own IAM documents and CloudFormation reads are outside the baseline. A Runtime-template resource whose CloudFormation execution reads are ungranted stays outside the lint.",
       "consequence": "A Runtime template type whose CloudFormation reads are ungranted is caught by the deployment itself or by review, not by the Infra lint."
     },
     {
