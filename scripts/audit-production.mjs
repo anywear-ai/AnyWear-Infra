@@ -1,13 +1,5 @@
 import { spawnSync } from 'node:child_process';
 
-const exceptions = new Map([
-  ['GHSA-mh99-v99m-4gvg', { expiresOn: '2026-12-01', packageName: 'brace-expansion' }],
-  ['GHSA-q2hr-2g5m-vwhr', { expiresOn: '2026-12-01', packageName: 'brace-expansion' }],
-  ['GHSA-qhr7-859c-m2p7', { expiresOn: '2026-12-01', packageName: 'brace-expansion' }],
-  ['GHSA-6j4f-fj2g-mc7p', { expiresOn: '2026-12-01', packageName: 'brace-expansion' }],
-  ['GHSA-g3hv-75wg-m249', { expiresOn: '2026-12-01', packageName: ['aws-cdk-lib', 'minimatch'] }],
-]);
-
 const isWindows = process.platform === 'win32';
 const command = isWindows ? (process.env.ComSpec ?? 'cmd.exe') : 'npm';
 const args = isWindows
@@ -64,19 +56,7 @@ for (const packageName of Object.keys(vulnerabilities)) {
   }
 
   for (const advisoryId of advisoryIds) {
-    const exception = exceptions.get(advisoryId);
-    if (!exception || ![].concat(exception.packageName).includes(packageName)) {
-      failures.push(`${packageName}: ${advisoryId}`);
-      continue;
-    }
-
-    const expiresAt = Date.parse(`${exception.expiresOn}T23:59:59Z`);
-    if (Date.now() > expiresAt) {
-      failures.push(`${packageName}: ${advisoryId} exception expired on ${exception.expiresOn}`);
-      continue;
-    }
-
-    console.warn(`Allowing ${packageName} advisory ${advisoryId} until ${exception.expiresOn}.`);
+    failures.push(`${packageName}: ${advisoryId}`);
   }
 }
 

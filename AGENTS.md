@@ -274,10 +274,11 @@ npm run check
 git diff --check
 ```
 
-`npm run check` runs CDK build/tests and Node contract/workflow tests. The production
-dependency audit allows only the script's finite, dated exceptions; do not silently
-renew them. Original deployed CFN templates and physical inventories remain an
-independent release check.
+`npm run check` runs CDK build/tests and Node contract/workflow tests. The
+production dependency audit allows no exception: any advisory it reports fails
+the run, and the repair is a dependency version change, not a suppression.
+Original deployed CFN templates and physical inventories remain an independent
+release check.
 
 Review the [Beta runbook](docs/runbooks/beta-infrastructure.md) and
 [cutover/recovery runbook](docs/runbooks/cutover-and-recovery.md). The accepted

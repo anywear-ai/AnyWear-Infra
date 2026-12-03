@@ -19,7 +19,7 @@ relative to this directory.
 
 | Entry | Caller | Credential | Proof |
 | --- | --- | --- | --- |
-| `audit-production.mjs` | `package:audit:prod` | none | Scans the production dependency set with five dated GHSA exceptions; `check.yml` runs it before `npm run check`, so a new vulnerable runtime dependency fails the merge that would produce an operation. |
+| `audit-production.mjs` | `package:audit:prod` | none | Scans the production dependency set with no exception: any advisory the report names fails the run as `<package>: <advisory id>`; `check.yml` runs it before `npm run check`, so a new vulnerable runtime dependency fails the merge that would produce an operation. |
 | `aws-operation.mjs` | `shell:.github/scripts/operation-hook.sh` | inherited | Re-validates the operation's inputs and allowed actions for every `aws` call inside a one-shot task (`BASH_ENV` set by `runtime-operation.mjs`), so the task cannot issue an action its operation was not reviewed for. |
 | `check-operation.mjs` | `workflow:.github/workflows/mutate.yml@preflight` | none | Refuses a forbidden operation, a mismatched Service artifact identity, an out-of-scope changed stack and a Client publication identity on any other operation, before the run can hold an environment or an OIDC token. |
 | `check-operation.mjs` | `workflow:.github/workflows/runtime.yml@preflight` | none | Same admission without the artifact-identity branch: `state` can only be the read-only operation. |
