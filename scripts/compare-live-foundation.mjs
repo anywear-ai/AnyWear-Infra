@@ -56,16 +56,45 @@ function normalized(template) {
   return resolve(result);
 }
 
+// Issue #375: aws-cdk-lib 2.278.0 rebuilds the bundled provider-framework code,
+// so the Foundation's OIDC-provider helper Lambda carries a different asset.
+// The fixture stays the historical 2026-10-08 capture — its provenance records
+// that the original is never re-recorded — and the accepted delta is declared
+// here, pinned to the exact captured and synthesized values. A deploy-foundation
+// is what makes the live account match this source, so publication_verified and
+// deployment_qualified stay false.
+const LIVE_FOUNDATION_ASSET_DELTA = Object.freeze([
+  { path: ['Resources', 'GitHubProviderDD1D07DF', 'Properties', 'CodeHash'],
+    before: 'c0d9f24649426c60a1bc01108070535a40353ae6cd8ceccb812969319b936e5d',
+    after: '8fefc46b7a95598bbe46da69916e535333bc7d3258fc9c124ada1a0589b59bfb' },
+  { path: ['Resources', 'CustomAWSCDKOpenIdConnectProviderCustomResourceProviderHandlerF2C543E0', 'Properties', 'Code', 'S3Key'],
+    before: 'c0d9f24649426c60a1bc01108070535a40353ae6cd8ceccb812969319b936e5d.zip',
+    after: '8fefc46b7a95598bbe46da69916e535333bc7d3258fc9c124ada1a0589b59bfb.zip' },
+]);
+
+function applyDeclaredDelta(expected, delta) {
+  let cursor = expected;
+  for (const key of delta.path.slice(0, -1)) cursor = cursor?.[key];
+  assert.ok(cursor && typeof cursor === 'object', `Declared delta path is missing: ${delta.path.join('/')}`);
+  const leaf = delta.path.at(-1);
+  assert.equal(cursor[leaf], delta.before,
+    `Declared delta no longer starts at the captured value: ${delta.path.join('/')}`);
+  cursor[leaf] = delta.after;
+}
+
 export function compareLiveFoundation(original, candidate, additions) {
   const expected = normalized({ ...original, Resources: { ...original.Resources, ...additions } });
   const actual = normalized(candidate);
   assert.deepEqual(Object.keys(candidate.Resources).sort(), Object.keys(expected.Resources).sort(),
     `Only the reviewed ${Object.keys(additions).length} additive resources are allowed`);
+  for (const delta of LIVE_FOUNDATION_ASSET_DELTA) applyDeclaredDelta(expected, delta);
   assert.deepEqual(actual, expected, 'Live provider/helper/output or dedicated role/policy drift');
   return { accepted: true, comparison_kind: 'live-foundation-original-source-check', legacy_role_source: 'external',
     added: Object.keys(additions).sort(), original_resource_count: Object.keys(original.Resources).length,
     candidate_resource_count: Object.keys(candidate.Resources).length, original_canonical_sha256: sha256(canonicalJson(original)),
     candidate_canonical_sha256: sha256(canonicalJson(candidate)), normalized_canonical_sha256: sha256(canonicalJson(actual)),
+    declared_deltas: LIVE_FOUNDATION_ASSET_DELTA.map((delta) => ({ path: delta.path.join('/'), before: delta.before,
+      after: delta.after, reason: 'Issue #375: aws-cdk-lib 2.278.0 provider-framework asset' })),
     diagnostic_exceptions: ['aws:cdk:path', 'aws:asset:path', 'aws:asset:property', 'CDKMetadata.Properties.Analytics', 'CDKMetadataAvailable evaluated true'],
     pseudo_parameters: pseudo, publication_verified: false, deployment_qualified: false };
 }
