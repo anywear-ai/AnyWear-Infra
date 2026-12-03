@@ -1,28 +1,22 @@
-// Generator for the committed contract identity fixture.
+// Generator for the committed contract-surface fixture.
 //
-// `test/fixtures/contracts-v0.7.0-identity.json` records the identity of the
-// retired stage-contract package's 0.7.0 producer and the values this repository
-// now ships from `lib/contracts.mjs` and `lib/contracts.d.mts`. The fixture is
-// historical evidence: it is the only place the producer's tag, paths and
-// digests are written down, and `test/contracts/identity.test.mjs` proves the
-// shipped bytes against it without network access or Git history.
-//
-// The static provenance members (producer tag/ref/commit/paths, the declared
-// rewrites and the note) are reviewed content and are preserved as written. The
-// measured members are recomputed from the shipped module. Run this generator
-// after an intentional contract change and review the fixture delta:
+// `test/fixtures/contracts-surface.json` records the value surface this repository
+// ships from `lib/contracts.mjs` and `lib/contracts.d.mts`: the export names, the
+// parameter counts, the bake constants and the canonical value hashes. Every member
+// is measured from the shipped module. Run this generator after an intentional
+// contract change and review the fixture delta:
 //
 //   node test/support/contracts-identity.mjs
 //
-// The canonical serialisation is the discipline the retired package tests used:
-// object keys sorted, scalars through `JSON.stringify`, arrays in order.
+// The canonical serialisation is object keys sorted, scalars through
+// `JSON.stringify`, arrays in order.
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const CONTRACTS_MODULE = new URL('../../lib/contracts.mjs', import.meta.url);
 export const CONTRACTS_DECLARATIONS = new URL('../../lib/contracts.d.mts', import.meta.url);
-export const IDENTITY_FIXTURE = new URL('../fixtures/contracts-v0.7.0-identity.json', import.meta.url);
+export const SURFACE_FIXTURE = new URL('../fixtures/contracts-surface.json', import.meta.url);
 
 // The record/gate surface retired before the package itself: the seven names the
 // retired package's surface test proved absent must stay absent.
@@ -85,59 +79,17 @@ export function measure(contracts) {
   };
 }
 
-function rewrite(text, rewrites, direction) {
-  let result = text;
-  for (const { from, to } of rewrites) {
-    const search = direction === 'forward' ? from : to;
-    const replacement = direction === 'forward' ? to : from;
-    const index = result.indexOf(search);
-    if (index < 0) throw new Error(`Declared rewrite target is absent (${direction})`);
-    if (result.indexOf(search, index + search.length) >= 0) throw new Error('Declared rewrite target is not unique');
-    result = `${result.slice(0, index)}${replacement}${result.slice(index + search.length)}`;
-  }
-  return result;
-}
-
-/** Apply the declared comment rewrites to producer bytes. */
-export function applyRewrites(bytes, rewrites) {
-  return rewrite(bytes, rewrites, 'forward');
-}
-
-/** Reverse the declared comment rewrites back to producer bytes. */
-export function reverseRewrites(bytes, rewrites) {
-  return rewrite(bytes, rewrites, 'reverse');
-}
-
-/** The declared rewrites that apply to one destination file. */
-export function rewritesFor(fixture, file) {
-  return fixture.declared_rewrites.filter(rewrite => rewrite.file === file);
-}
-
 export function readFixture() {
-  return JSON.parse(readFileSync(IDENTITY_FIXTURE, 'utf8'));
+  return JSON.parse(readFileSync(SURFACE_FIXTURE, 'utf8'));
 }
 
-/** Preserve the reviewed producer record and replace only the measured members. */
-export function buildFixture(existing, contracts) {
-  return {
-    note: existing.note,
-    recorded_at: existing.recorded_at,
-    producer_tag: existing.producer_tag,
-    producer_ref: existing.producer_ref,
-    producer_ref_kind: existing.producer_ref_kind,
-    producer_commit: existing.producer_commit,
-    producer_commit_kind: existing.producer_commit_kind,
-    producer_paths: existing.producer_paths,
-    producer_sha256: existing.producer_sha256,
-    producer_bytes: existing.producer_bytes,
-    declared_rewrites: existing.declared_rewrites,
-    ...measure(contracts),
-    absent_names: [...ABSENT_NAMES],
-  };
+/** Recompute the measured members from the shipped module. */
+export function buildFixture(contracts) {
+  return { ...measure(contracts), absent_names: [...ABSENT_NAMES] };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const fixture = buildFixture(readFixture(), await import(CONTRACTS_MODULE.href));
-  writeFileSync(IDENTITY_FIXTURE, `${JSON.stringify(fixture, null, 2)}\n`);
-  console.log(`wrote ${fileURLToPath(IDENTITY_FIXTURE)}`);
+  const fixture = buildFixture(await import(CONTRACTS_MODULE.href));
+  writeFileSync(SURFACE_FIXTURE, `${JSON.stringify(fixture, null, 2)}\n`);
+  console.log(`wrote ${fileURLToPath(SURFACE_FIXTURE)}`);
 }

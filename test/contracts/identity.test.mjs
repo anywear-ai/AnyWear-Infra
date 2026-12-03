@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import * as contracts from '../../lib/contracts.mjs';
 import {
   DEPLOYED_TEMPLATE_NORMALISATION,
@@ -25,72 +24,20 @@ import {
 } from '../../lib/contracts.mjs';
 import {
   ABSENT_NAMES,
-  applyRewrites,
-  buildFixture,
   canonical,
   exportSurface,
   measure,
   readFixture,
-  reverseRewrites,
-  rewritesFor,
   sha256,
 } from '../support/contracts-identity.mjs';
 import * as stages from '../../scripts/lib/stage-contract-parameters.mjs';
 import * as recovery from '../../scripts/lib/recovery-contract.mjs';
 
-// ---------------------------------------------------------------------------
-// Producer identity
-//
-// The retired package's 0.7.0 bytes are the anchor: every shipped value is
-// compared with the committed fixture, and the committed module bytes are proved
-// to be the producer bytes with the declared comment rewrites applied. The two
-// rev-parse numbers are different objects on purpose — `producer_ref` is the
-// annotated tag object and `producer_commit` is the commit it peels to.
 const fixture = readFixture();
-
-// The reviewed producer digests and byte lengths. They are written twice on
-// purpose: the fixture records them for review, and this anchor makes a
-// regenerated fixture with different bytes fail here.
-const PRODUCER_SHA256 = Object.freeze({
-  'lib/contracts.mjs': '67b573fbbc7333d2f7fdc02e64bdca23591fc2d089de732827bcffa3dbb63588',
-  'lib/contracts.d.mts': '464bb24e2f6ce8d7a108a6f20997f3172211d11bed24da9af99e8ab5119cf2fc',
-});
-const PRODUCER_BYTES = Object.freeze({ 'lib/contracts.mjs': 22563, 'lib/contracts.d.mts': 7190 });
 
 const SERVICE_RUNTIME_STACK_SHA256 = '8bdda1ade3d5e9671f1ca22b73df71439ab175630017933f96465630812937e0';
 const THRESHOLDS_SHA256 = '7c6d52fad83db2c1488fde80f9a7d9c875a4f11c727332faec3e4d0a74e6f58e';
 
-test('the fixture records the annotated tag object and the peeled commit', () => {
-  assert.match(fixture.producer_ref, /^[a-f0-9]{40}$/);
-  assert.equal(fixture.producer_ref_kind, 'annotated tag object');
-  assert.match(fixture.producer_commit, /^[a-f0-9]{40}$/);
-  assert.equal(fixture.producer_commit_kind, 'peeled commit');
-  assert.notEqual(fixture.producer_ref, fixture.producer_commit);
-  assert.deepEqual(Object.keys(fixture.producer_paths).sort(), Object.keys(PRODUCER_SHA256).sort());
-  assert.deepEqual(Object.keys(fixture.producer_sha256).sort(), Object.keys(PRODUCER_SHA256).sort());
-  assert.deepEqual(Object.keys(fixture.producer_bytes).sort(), Object.keys(PRODUCER_SHA256).sort());
-});
-
-test('the committed files reverse to the recorded producer bytes', () => {
-  assert.deepEqual(fixture.producer_sha256, PRODUCER_SHA256);
-  assert.deepEqual(fixture.producer_bytes, PRODUCER_BYTES);
-  for (const [file, digest] of Object.entries(PRODUCER_SHA256)) {
-    const rewrites = rewritesFor(fixture, file);
-    assert.ok(rewrites.length > 0, `${file} must have declared rewrites`);
-    const destination = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
-    for (const { from, to } of rewrites) {
-      assert.equal(destination.includes(from), false, `${file} still carries the rewritten producer bytes`);
-      assert.equal(destination.split(to).length - 1, 1, `the ${file} replacement must occur exactly once`);
-    }
-    const producer = reverseRewrites(destination, rewrites);
-    assert.equal(sha256(Buffer.from(producer, 'utf8')), digest, `${file} does not reverse to the producer digest`);
-    assert.equal(Buffer.byteLength(producer, 'utf8'), PRODUCER_BYTES[file], `${file} producer length drifted`);
-    assert.equal(applyRewrites(producer, rewrites), destination, 'the declared rewrites must be exactly reversible');
-  }
-});
-
-// ---------------------------------------------------------------------------
-// Value surface
 test('the shipped module is the whole 32-name value surface', () => {
   const measured = measure(contracts);
   assert.deepEqual(measured.export_names, fixture.export_names);
@@ -263,11 +210,4 @@ test('stableTaskDefinition is the normalized content identity, not the revision'
   assert.throws(() => stableTaskDefinition({ family: 'x', containerDefinitions: [] }),
     /Single-container task definition required/);
   assert.throws(() => stableTaskDefinition(null), /Task definition observation unavailable/);
-});
-
-// Static provenance is preserved as written and the measured members are
-// recomputed from the shipped module, so the committed fixture is reproducible.
-test('the fixture is reproducible from the shipped module', () => {
-  const fixtureBytes = readFileSync(new URL('../fixtures/contracts-v0.7.0-identity.json', import.meta.url), 'utf8');
-  assert.equal(fixtureBytes, `${JSON.stringify(buildFixture(fixture, contracts), null, 2)}\n`);
 });

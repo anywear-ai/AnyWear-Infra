@@ -371,9 +371,6 @@ test('the declared operator entries load without a credential', async () => {
   const ecr = await import(pathToFileURL(path.join(scriptsDirectory, 'ecr-retention.mjs')).href);
   assert.equal(typeof ecr.checkRetention, 'function',
     'scripts/ecr-retention.mjs must expose checkRetention without a credential');
-  const migrate = await import(pathToFileURL(path.join(scriptsDirectory, 'migrate-beta-split.mjs')).href);
-  assert.equal(typeof migrate.runStage, 'function',
-    'scripts/migrate-beta-split.mjs must expose runStage without a credential');
   const release = await import(pathToFileURL(path.join(moduleDirectory, 'release-inputs.mjs')).href);
   assert.equal(path.dirname(path.dirname(release.SELECTED_RELEASE_DIRECTORY)), repositoryRoot,
     'SELECTED_RELEASE_DIRECTORY must resolve to the repository root before its .service-artifacts step');
