@@ -10,7 +10,7 @@ This procedure is the **extended-idle** case, not Beta's normal state. Beta norm
 
 ```sh
 gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main \
-  -f operation=stop-runtime -f identity_phase=roles-added
+  -f operation=stop-runtime
 # wait for green, then
 gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main -f operation=delete-egress
 ```
@@ -35,7 +35,7 @@ gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main \
 
 # 2. runtime — creates the stack, repoints the edge, bakes for 5 minutes, ends green
 gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main \
-  -f operation=deploy-runtime -f identity_phase=roles-added \
+  -f operation=deploy-runtime \
   -f service_artifact_tag="$SERVICE_ARTIFACT_TAG" -f service_commit="$SERVICE_COMMIT"
 ```
 
@@ -102,9 +102,8 @@ they are not orphans and never need a manual release — a green stop leaves zer
 after a green stop, that one is a leftover worth investigating; anything seen while Beta runs is
 expected.
 
-## Three things that bite
+## Two things that bite
 
-- `stop-runtime` without `identity_phase=roles-added` is rejected — the default is `retired`.
 - The runtime dispatch repoints the distribution's origin itself; do not insert a
   `deploy-platform` between the two dispatches, and do not read a 502 during the run as a
   failure of the start.

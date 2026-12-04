@@ -11,9 +11,7 @@ import {
   INFRA_REPOSITORY,
   SERVICE_REPOSITORY,
   SERVICE_RUNTIME_STACK,
-  STAGE_CONTRACT_CONDITIONAL_PARAMETERS,
   STAGE_CONTRACT_PARAMETERS,
-  STAGE_CONTRACT_READ_PARAMETERS,
   canonicalDeployedTemplateHash,
   normaliseDeployedTemplate,
   platformStackName,
@@ -39,11 +37,10 @@ test('the seven retired record/gate names stay undefined', () => {
   }
 });
 
-// The operation scripts re-export four names and one stack builder. They must be
+// The operation scripts re-export two names and one stack builder. They must be
 // the same objects, not copies, so a change reaches every consumer at once.
 test('the operation modules re-export this single source', () => {
-  for (const name of ['STAGE_CONTRACT_STAGE', 'STAGE_CONTRACT_PARAMETERS',
-    'STAGE_CONTRACT_CONDITIONAL_PARAMETERS', 'STAGE_CONTRACT_READ_PARAMETERS']) {
+  for (const name of ['STAGE_CONTRACT_STAGE', 'STAGE_CONTRACT_PARAMETERS']) {
     assert.equal(stages[name], contracts[name], `${name} is not re-exported from the one source`);
   }
   assert.equal(recovery.platformStackName, contracts.platformStackName);

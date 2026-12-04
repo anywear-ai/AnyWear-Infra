@@ -2,7 +2,6 @@ import * as ssm from 'aws-cdk-lib/aws-ssm';
 import { Construct } from 'constructs';
 import {
   STAGE_CONTRACT_PARAMETERS,
-  STAGE_CONTRACT_READ_PARAMETERS,
   STAGE_CONTRACT_STAGE,
   stageParameters,
 } from './contracts.mjs';
@@ -68,17 +67,15 @@ export class StageContract extends Construct {
     if (!CLOUDFRONT_PREFIX_LIST_ID.test(inputs.cloudFrontPrefixListId)) {
       throw new Error('Stage contract requires an explicit CloudFront origin-facing prefix list id');
     }
-    // The eight unconditional additions are created by `platform-stack.ts` in
-    // every Beta identity phase. `cleanupTaskRole` is the one phase-dependent
-    // value: the role exists only while `identityPhase !== 'legacy'`, so its
-    // parameter is published with it instead of publishing an ARN that names a
-    // role the same template does not create.
+    // The cleanup fixtures are created by `platform-stack.ts` in the one Beta
+    // synthesis. `cleanupTaskRole` is a normal contract value now: #382 deleted the
+    // identity phase that used to publish its ARN only while the role existed.
     const { vpc, database, cluster, apiSecurityGroup, workerSecurityGroup, loadBalancerSecurityGroup, operationsTopic,
       oneShotSecurityGroup, verificationTaskRole, oneShotExecutionRole, oneShotLogGroup, cleanupTaskRole,
       apiDistribution } = platform;
     if (!vpc || !database?.secret || !cluster || !apiSecurityGroup || !workerSecurityGroup
       || !loadBalancerSecurityGroup || !operationsTopic || !oneShotSecurityGroup
-      || !verificationTaskRole || !oneShotExecutionRole || !oneShotLogGroup || !apiDistribution) {
+      || !verificationTaskRole || !oneShotExecutionRole || !oneShotLogGroup || !cleanupTaskRole || !apiDistribution) {
       throw new Error('The Beta stage contract requires the existing Base VPC, database, cluster, security groups, topic, one-shot task resources and API distribution');
     }
     const path = `/anywear/${stage}/`;
@@ -168,14 +165,16 @@ export class StageContract extends Construct {
     // `private_subnet_ids`; there is no stopped-state fallback.
     stringList('isolated_subnet_ids', isolatedSubnets.map((subnet) => subnet.subnetId),
       'shared Beta isolated subnet ids for workload tasks with no egress');
-    if (cleanupTaskRole) {
-      string('cleanup_task_role_arn', cleanupTaskRole.roleArn,
-        'dedicated cleanup task role ARN, published only while the identity phase creates it');
-    }
+    // The published description is a deployed value, so it keeps its historical
+    // sentence: #382 deletes the phase from the code without changing the
+    // template bytes (the acceptance proof compares them with `c680f22`). A later
+    // reviewed Platform deploy may reword it as its own change.
+    string('cleanup_task_role_arn', cleanupTaskRole.roleArn,
+      'dedicated cleanup task role ARN, published only while the identity phase creates it');
     // `lib/contracts.mjs` is the single source of the published surface. Drift
     // here is a stage-contract change that must update the contract (and its
     // declared surface), never a local edit.
-    const expectedNames = cleanupTaskRole ? STAGE_CONTRACT_READ_PARAMETERS : STAGE_CONTRACT_PARAMETERS;
+    const expectedNames = STAGE_CONTRACT_PARAMETERS;
     const publishedNames = [...publishedKinds.keys()].sort();
     const unexpectedName = publishedNames.find((name, index) => name !== expectedNames[index]);
     if (publishedNames.length !== expectedNames.length || unexpectedName !== undefined) {

@@ -32,7 +32,9 @@ const operationEnv = (operation, overrides = {}) => {
   const release = RELEASE_IDENTITY_OPERATIONS.includes(operation);
   return env({
     INFRA_OPERATION: operation,
-    INFRA_IDENTITY_PHASE: ['deploy-runtime', 'stop-runtime'].includes(operation) ? 'roles-added' : 'retired',
+    // #382: every operation carries the one identity phase. The phase is no longer
+    // a per-operation variable, so the same value reaches every preflight.
+    INFRA_IDENTITY_PHASE: 'roles-added',
     SERVICE_ARTIFACT_TAG: release ? `service-artifacts-${serviceCommit}` : '',
     SERVICE_COMMIT: release ? serviceCommit : '',
     // The re-arm operation requires its own composed input pair; without it the

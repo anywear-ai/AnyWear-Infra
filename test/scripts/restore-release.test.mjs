@@ -7,7 +7,7 @@ const infraSha = '5'.repeat(40);
 const env = { GITHUB_REPOSITORY: 'git-malu/AnyWear-Infra', GITHUB_REPOSITORY_ID: '1409047265',
   GITHUB_REF: 'refs/heads/main', GITHUB_SHA: infraSha,
   GITHUB_RUN_ID: '31', GITHUB_RUN_ATTEMPT: '2', GITHUB_WORKFLOW_REF: 'git-malu/AnyWear-Infra/.github/workflows/mutate.yml@refs/heads/main',
-  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', INFRA_IDENTITY_PHASE: 'retired', INFRA_RETENTION_PROTECTION: 'true' };
+  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', INFRA_RETENTION_PROTECTION: 'true' };
 const platformOutputs = () => Object.fromEntries(['EcsClusterName', 'PrivateSubnetIds', 'OneShotSecurityGroupId', 'VerificationTaskRoleArn',
   'OneShotExecutionRoleArn', 'OneShotLogGroupName', 'DatabaseSecretArn', 'DatabaseHost', 'DatabasePort', 'DatabaseName',
   'WardrobeBucketName', 'VtoQueueUrl', 'AutoTaggingQueueUrl', 'ServiceRepositoryUri', 'ServiceRepositoryName',
@@ -177,11 +177,32 @@ test('restore never touches admission or deploys a sibling stack when a deploy f
   assert.equal(failures[0].failure_stage, 'platform-deploy');
 });
 
-test('restore rejects an unreviewed source, workflow or identity context before any AWS read', async () => {
+test('restore rejects an unreviewed source, workflow or retention context before any AWS read', async () => {
   const io = mockIo();
   const rejected = await captureStdout(() => assert.rejects(runRestoreRelease({ io, infraSha: '6'.repeat(40), env }), /Protected executor/));
   assert.equal(rejected.lines.length, 0, 'a rejection before the guarded block prints no stage line');
   await assert.rejects(runRestoreRelease({ io, infraSha, env: { ...env, GITHUB_WORKFLOW_REF: 'git-malu/AnyWear-Infra/.github/workflows/runtime.yml@refs/heads/main' } }), /Restore requires the reviewed Infra executor source/);
-  await assert.rejects(runRestoreRelease({ io, infraSha, env: { ...env, INFRA_IDENTITY_PHASE: 'legacy' } }), /retired identity/);
+  await assert.rejects(runRestoreRelease({ io, infraSha, env: { ...env, INFRA_RETENTION_PROTECTION: 'false' } }), /Restore requires retention protection/);
   assert.equal(io.calls.length, 0);
+});
+
+// Issue #382: the retired-phase guard was the latent grant-stripping defect. The
+// phase is no longer a restore input, so retention protection alone decides, and a
+// restore that passes it reaches the Base deploy.
+test('restore refuses without retention protection and reaches deployment with it', async () => {
+  const refused = mockIo();
+  await captureStdout(() => assert.rejects(runRestoreRelease({ io: refused, infraSha,
+    env: { ...env, INFRA_RETENTION_PROTECTION: 'false' } }), /Restore requires retention protection/));
+  assert.equal(refused.deployCount, 0, 'a refused context deploys nothing');
+
+  // A stale phase-shaped value is inert: the module reads no identity phase, so it
+  // cannot select a retired Base shape that would remove the Platform-owned grants.
+  const stale = mockIo();
+  await captureStdout(() => runRestoreRelease({ io: stale, infraSha, env: { ...env, INFRA_IDENTITY_PHASE: 'retired' } }));
+  assert.equal(stale.deployCount, 1, 'the stale phase value does not refuse or change the deploy');
+
+  const deployed = mockIo();
+  const { value: result } = await captureStdout(() => runRestoreRelease({ io: deployed, infraSha, env }));
+  assert.equal(deployed.deployCount, 1);
+  assert.equal(result.restored_stack, 'AnyWearPlatformStack-beta');
 });

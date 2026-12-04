@@ -109,16 +109,12 @@ export function synthStage({ repository = repositoryRoot, directory, stage, inpu
   const config = JSON.parse(readFileSync(path.join(repository, 'cdk.json'), 'utf8'));
   const context = { ...config.context, stage, deployScope };
   if (inputs) {
-    assert.ok(['legacy', 'roles-added', 'retired'].includes(inputs.identityPhase), 'Explicit identity phase required');
     assert.equal(typeof inputs.ecrImageRetention, 'boolean', 'Explicit image retention required');
-    assert.ok(['cdk', 'external'].includes(inputs.legacyRoleSource), 'Explicit legacy role source required');
     // A Runtime synthesis consumes no Service-built asset, so it needs no
     // artifact directory; the Base deploy still does.
     if (deployScope !== 'runtime') assert.ok(inputs.artifactDirectory, 'Artifact directory required');
     Object.assign(context, {
-      identityPhase: inputs.identityPhase,
       ecrImageRetention: inputs.ecrImageRetention,
-      legacyRoleSource: inputs.legacyRoleSource,
       ...(deployScope !== 'runtime' ? { artifactDirectory: path.resolve(inputs.artifactDirectory) } : {}),
     });
   }

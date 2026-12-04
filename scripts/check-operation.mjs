@@ -25,8 +25,7 @@ export async function assertDatabaseRecoveryPrecondition(env = process.env) {
     await createTestInputs(artifactDirectory);
     const directory = path.join(scratch, 'cdk.out');
     const files = synthStage({ repository: root, directory, stage,
-      inputs: { identityPhase: env.INFRA_IDENTITY_PHASE, ecrImageRetention: env.INFRA_RETENTION_PROTECTION === 'true',
-        legacyRoleSource: 'external', artifactDirectory } });
+      inputs: { ecrImageRetention: env.INFRA_RETENTION_PROTECTION === 'true', artifactDirectory } });
     const templateFile = `${stackName}.template.json`;
     if (!files.includes(templateFile)) throw new Error(`Synthesis did not produce ${templateFile} for stage ${stage}`);
     const violations = recoveryViolations(JSON.parse(await readFile(path.join(directory, templateFile), 'utf8')), { stage });

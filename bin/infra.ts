@@ -7,8 +7,6 @@ import { EgressStack } from '../lib/egress-stack';
 import { platformInputs } from '../lib/platform-inputs';
 import { RuntimeStack } from '../lib/runtime-stack';
 import { loadArtifactInputs } from '../lib/artifact-inputs';
-import { readIdentityPhase } from '../lib/identity-phase';
-import { readLegacyRoleSource } from '../lib/legacy-role-source';
 import { runtimeStackName } from '../lib/contracts.mjs';
 
 const app = new cdk.App();
@@ -19,20 +17,25 @@ const app = new cdk.App();
 // switch entirely: Beta now stops by deleting the Egress and Runtime stacks, so
 // accepting the key would hide a stale caller. Issue #195 retired the per-service
 // deploy roles, so an old Foundation dispatch carrying `infraServices` must fail
-// instead of synthesizing a different Foundation.
+// instead of synthesizing a different Foundation. Issue #382 deleted the identity
+// phase and role-source switches, so a caller that still carries either key must
+// fail instead of being quietly mapped to the one remaining shape.
 if (app.node.tryGetContext('appScope') !== undefined) throw new Error('appScope was renamed to deployScope');
 if (app.node.tryGetContext('betaActive') !== undefined) throw new Error('betaActive was removed: Beta activity is the existence of the Runtime stack, not an output');
 if (app.node.tryGetContext('environmentRunning') !== undefined) throw new Error('environmentRunning was removed: Beta stops by deleting the Egress and Runtime stacks');
 if (app.node.tryGetContext('retentionProtection') !== undefined) throw new Error('retentionProtection was renamed to ecrImageRetention');
 if (app.node.tryGetContext('infraServices') !== undefined) throw new Error('infraServices was removed: the Foundation service deploy roles retired with #195 and the Runtime stack is deployed by deploy-runtime');
+if (app.node.tryGetContext('identityPhase') !== undefined) throw new Error('identityPhase was removed: the identity phase is fixed at roles-added');
+if (app.node.tryGetContext('legacyRoleSource') !== undefined) throw new Error('legacyRoleSource was removed: the legacy roles are outside this synthesis');
 const deployScope = app.node.tryGetContext('deployScope') || 'application';
 if (!['application', 'foundation', 'billing', 'egress', 'runtime'].includes(deployScope)) throw new Error('Invalid deployScope');
-const identityPhase = readIdentityPhase(app.node.tryGetContext('identityPhase'));
 // Required even for Billing-only entry; source/simulation mode is never an
-// implicit live fallback. Foundation validates the bound external account.
-const legacyRoleSource = readLegacyRoleSource(app.node.tryGetContext('legacyRoleSource'));
-if (legacyRoleSource === 'external' && process.env.CDK_DEFAULT_ACCOUNT !== '650880818323') {
-  throw new Error('External legacy roles require the reviewed account 650880818323');
+// implicit live fallback. The synthesis is bound to the one Foundation account
+// for every scope: the Foundation creates the account-wide OIDC provider and the
+// dedicated roles, and the Dev/Beta/Prod pipeline identities stay outside it as
+// live IAM state that this app never adopts.
+if (process.env.CDK_DEFAULT_ACCOUNT !== '650880818323') {
+  throw new Error('The reviewed Foundation account is 650880818323');
 }
 const ecrImageRetentionContext = app.node.tryGetContext('ecrImageRetention');
 if (ecrImageRetentionContext !== undefined && !['true', 'false', true, false].includes(ecrImageRetentionContext)) {
@@ -53,7 +56,7 @@ const billingEnv = process.env.CDK_DEFAULT_ACCOUNT
 // and the Egress scope, which shares the reviewed dedicated roles. `billing` and
 // `runtime` synthesize only their own stack so a deploy of one cannot drift into
 // an account-wide shape.
-if (!['billing', 'runtime'].includes(deployScope)) new FoundationStack(app, 'AnyWearFoundationStack', { env, identityPhase, legacyRoleSource });
+if (!['billing', 'runtime'].includes(deployScope)) new FoundationStack(app, 'AnyWearFoundationStack', { env });
 if (deployScope === 'billing') new BillingStack(app, 'AnyWearBillingStack-beta', { stage: 'beta', env: billingEnv });
 
 if (deployScope === 'application') {
@@ -79,7 +82,6 @@ const qWeatherApiHost = app.node.tryGetContext('qweatherApiHost')
 new PlatformStack(app, `AnyWearPlatformStack-${stage}`, {
   stage,
   artifactInputs,
-  identityPhase,
   ecrImageRetention,
   qWeatherApiHost,
   env,
@@ -119,6 +121,6 @@ if (deployScope === 'runtime') {
   new RuntimeStack(app, runtimeStackName(runtimeStage), {
     stage: runtimeStage,
     env,
-    platform: (stack) => platformInputs(stack, { stage: runtimeStage, identityPhase }),
+    platform: (stack) => platformInputs(stack, { stage: runtimeStage }),
   });
 }

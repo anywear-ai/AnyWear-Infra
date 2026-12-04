@@ -3,55 +3,10 @@
   "record_type": "anywear_authorization_lint_baseline",
   "source": "AwsSolutions-IAM5 findings from the synthesized AnyWearFoundationStack and AnyWearPlatformStack-beta, plus the count of wildcard-bearing policy statements in each stack's template. Regenerate with the same inputs test/authorization-lint.test.ts synthesizes. A wildcard-bearing statement is one whose Action or Resource carries a `*` in any AWS::IAM::Policy, AWS::IAM::ManagedPolicy or role-inline policy document, and `id` is the cdk-nag rule argument verbatim with `arn:<AWS::Partition>` normalized to `arn:aws`. Every entry carries a reviewed reason.",
   "templates": [
-    { "stack": "AnyWearFoundationStack", "wildcard_statement_count": 12 },
+    { "stack": "AnyWearFoundationStack", "wildcard_statement_count": 3 },
     { "stack": "AnyWearPlatformStack-beta", "wildcard_statement_count": 81 }
   ],
   "findings": [
-    {
-      "stack": "AnyWearFoundationStack",
-      "id": "Resource::arn:aws:iam::650880818323:role/cdk-*-role-650880818323-ap-east-1",
-      "reason": "The dev, beta and production GitHub Actions pipeline roles assume the ap-east-1 CDK bootstrap deploy/file-publishing/lookup roles; the `*` is the CDK role-family segment in `cdk-<kind>-role`, and the account and region are fixed. No Infra deploy or runtime statement carries this form."
-    },
-    {
-      "stack": "AnyWearFoundationStack",
-      "id": "Resource::arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/dev/*",
-      "reason": "The dev pipeline role reads the dev stage-contract prefix; every parameter under `/anywear/dev/` is published by the reviewed dev deploy. Read only, no write or version action."
-    },
-    {
-      "stack": "AnyWearFoundationStack",
-      "id": "Resource::arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/dev/cloudfront_origin_header-*",
-      "reason": "The dev pipeline role reads the dev CloudFront origin-header secret; the wildcard is the Secrets Manager random suffix after the fixed name prefix. Read only."
-    },
-    {
-      "stack": "AnyWearFoundationStack",
-      "id": "Resource::arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/dev/qweather_api_key-*",
-      "reason": "The dev pipeline role reads the dev ARK/QWeather API-key secret; the wildcard is the Secrets Manager random suffix after the fixed name prefix. Read only."
-    },
-    {
-      "stack": "AnyWearFoundationStack",
-      "id": "Resource::arn:aws:iam::650880818323:role/cdk-*-role-650880818323-us-east-1",
-      "reason": "The beta pipeline role also assumes the us-east-1 CDK bootstrap roles for the Billing stack; the `*` is the CDK role-family segment, and the account and region are fixed."
-    },
-    {
-      "stack": "AnyWearFoundationStack",
-      "id": "Resource::arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/*",
-      "reason": "The beta pipeline role reads the beta stage-contract prefix; `/anywear/beta/` is published by the reviewed Base deploy. Read only."
-    },
-    {
-      "stack": "AnyWearFoundationStack",
-      "id": "Resource::arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/cloudfront_origin_header-*",
-      "reason": "The beta pipeline role reads the Beta CloudFront origin-header secret; the wildcard is the Secrets Manager random suffix after the fixed name prefix. Read only."
-    },
-    {
-      "stack": "AnyWearFoundationStack",
-      "id": "Resource::arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/prod/*",
-      "reason": "The production pipeline role reads the production stage-contract prefix; every parameter under `/anywear/prod/` is published by the reviewed production deploy. Read only."
-    },
-    {
-      "stack": "AnyWearFoundationStack",
-      "id": "Resource::arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/prod/cloudfront_origin_header-*",
-      "reason": "The production pipeline role reads the production CloudFront origin-header secret; the wildcard is the Secrets Manager random suffix after the fixed name prefix. Read only."
-    },
     {
       "stack": "AnyWearFoundationStack",
       "id": "Resource::arn:aws:cloudformation:ap-east-1:650880818323:stack/AnyWearRuntimeStack-beta/*",

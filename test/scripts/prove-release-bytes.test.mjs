@@ -29,7 +29,7 @@ const env = (overrides = {}) => ({
   GITHUB_EVENT_NAME: 'workflow_dispatch',
   GITHUB_WORKFLOW_REF: 'git-malu/AnyWear-Infra/.github/workflows/mutate.yml@refs/heads/main',
   AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', ENABLE_BETA_MUTATION: 'true',
-  INFRA_OPERATION: 'deploy-platform', INFRA_IDENTITY_PHASE: 'retired', INFRA_RETENTION_PROTECTION: 'true',
+  INFRA_OPERATION: 'deploy-platform', INFRA_IDENTITY_PHASE: 'roles-added', INFRA_RETENTION_PROTECTION: 'true',
   SERVICE_ARTIFACT_TAG: releaseTag, SERVICE_COMMIT: serviceCommit,
   // A credential endpoint that must never be consulted on this path.
   ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'must-not-be-used',

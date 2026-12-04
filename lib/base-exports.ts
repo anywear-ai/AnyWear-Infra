@@ -4,8 +4,7 @@
 // (AWS allows one association per subnet). These are the stable CloudFormation
 // export names Base publishes and Egress imports, so the two stacks share the
 // ids without Egress re-creating the network — and without a new stage-contract
-// parameter (the contract stays 36 definitions / 35 unconditional / 1
-// conditional).
+// parameter (the contract stays 36 definitions, all unconditional).
 //
 // The export/import pair is a normal same-account CloudFormation cross-stack
 // reference: Base must exist before Egress is created, which is exactly the

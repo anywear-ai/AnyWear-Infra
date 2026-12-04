@@ -4,8 +4,6 @@ import { createHash } from 'node:crypto';
 import {
   STAGE_CONTRACT_STAGE,
   STAGE_CONTRACT_PARAMETERS,
-  STAGE_CONTRACT_CONDITIONAL_PARAMETERS,
-  STAGE_CONTRACT_READ_PARAMETERS,
   stageParameters,
   validateStageInputs,
   stageContractSchemaHash,
@@ -13,8 +11,9 @@ import {
 
 // The reviewed stage-base surface. The absolute names are the deployment record's
 // `inputs[].parameter` values and the Platform stack's published SSM names, so a
-// change here is a stage-contract change, not a refactor.
-const EXPECTED_UNCONDITIONAL = [
+// change here is a stage-contract change, not a refactor. Issue #382 deleted the
+// identity phase, so there is one shape: 36 names, all unconditional.
+const EXPECTED_NAMES = [
   '/anywear/beta/api_base_url',
   '/anywear/beta/api_security_group_id',
   '/anywear/beta/auto_tagging_dlq_name',
@@ -22,6 +21,7 @@ const EXPECTED_UNCONDITIONAL = [
   '/anywear/beta/auto_tagging_queue_arn',
   '/anywear/beta/auto_tagging_queue_name',
   '/anywear/beta/auto_tagging_queue_url',
+  '/anywear/beta/cleanup_task_role_arn',
   '/anywear/beta/cloudfront_prefix_list_id',
   '/anywear/beta/database_host',
   '/anywear/beta/database_port',
@@ -54,28 +54,20 @@ const EXPECTED_UNCONDITIONAL = [
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 
-test('the contract names are the 35 unconditional Beta parameters plus one conditional name', () => {
+test('the contract names are the 36 unconditional Beta parameters', () => {
   assert.equal(STAGE_CONTRACT_STAGE, 'beta');
-  assert.deepEqual([...STAGE_CONTRACT_PARAMETERS], EXPECTED_UNCONDITIONAL);
-  assert.deepEqual([...STAGE_CONTRACT_CONDITIONAL_PARAMETERS], ['/anywear/beta/cleanup_task_role_arn']);
-  assert.deepEqual([...STAGE_CONTRACT_READ_PARAMETERS], [...EXPECTED_UNCONDITIONAL,
-    '/anywear/beta/cleanup_task_role_arn'].sort());
-  assert.equal(STAGE_CONTRACT_PARAMETERS.length, 35);
-  assert.equal(STAGE_CONTRACT_CONDITIONAL_PARAMETERS.length, 1);
-  assert.equal(STAGE_CONTRACT_READ_PARAMETERS.length, 36);
+  assert.deepEqual([...STAGE_CONTRACT_PARAMETERS], EXPECTED_NAMES);
+  assert.equal(STAGE_CONTRACT_PARAMETERS.length, 36);
+  assert.equal(new Set(STAGE_CONTRACT_PARAMETERS).size, 36);
   assert.ok(STAGE_CONTRACT_PARAMETERS.every(name => /^\/anywear\/beta\/[a-z0-9_]+$/.test(name)));
-  assert.ok([...STAGE_CONTRACT_PARAMETERS, ...STAGE_CONTRACT_CONDITIONAL_PARAMETERS]
-    .every(name => STAGE_CONTRACT_READ_PARAMETERS.includes(name)));
   assert.ok(Object.isFrozen(STAGE_CONTRACT_PARAMETERS));
-  assert.ok(Object.isFrozen(STAGE_CONTRACT_CONDITIONAL_PARAMETERS));
-  assert.ok(Object.isFrozen(STAGE_CONTRACT_READ_PARAMETERS));
 });
 
 test('stageParameters returns typed definitions sorted by absolute name', () => {
   const definitions = stageParameters();
   assert.ok(Object.isFrozen(definitions));
   assert.equal(definitions.length, 36);
-  assert.deepEqual(definitions.map(definition => definition.parameter), [...STAGE_CONTRACT_READ_PARAMETERS]);
+  assert.deepEqual(definitions.map(definition => definition.parameter), [...STAGE_CONTRACT_PARAMETERS]);
   assert.deepEqual(definitions.map(definition => definition.parameter),
     [...definitions.map(definition => definition.parameter)].sort());
   assert.equal(new Set(definitions.map(definition => definition.name)).size, 36);
@@ -87,8 +79,6 @@ test('stageParameters returns typed definitions sorted by absolute name', () => 
   }
   assert.deepEqual(definitions.filter(definition => definition.kind === 'List').map(definition => definition.name),
     ['isolated_subnet_ids', 'private_subnet_ids', 'public_subnet_ids']);
-  assert.deepEqual(definitions.filter(definition => STAGE_CONTRACT_CONDITIONAL_PARAMETERS
-    .includes(definition.parameter)).map(definition => definition.name), ['cleanup_task_role_arn']);
 });
 
 test('stage inputs are sorted, unique rows with a version and a value hash', () => {

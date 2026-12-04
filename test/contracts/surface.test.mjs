@@ -40,9 +40,8 @@ const REMOVED_EXPORTS = Object.freeze([
 ]);
 
 const KEPT_EXPORTS = Object.freeze([
-  'STAGE_CONTRACT_STAGE', 'STAGE_CONTRACT_PARAMETERS', 'STAGE_CONTRACT_CONDITIONAL_PARAMETERS',
-  'STAGE_CONTRACT_READ_PARAMETERS', 'stageParameters', 'validateStageInputs', 'stageContractSchemaHash',
-  'INFRA_REPOSITORY', 'SERVICE_REPOSITORY', 'platformStackName', 'runtimeStackName',
+  'STAGE_CONTRACT_STAGE', 'STAGE_CONTRACT_PARAMETERS', 'stageParameters', 'validateStageInputs',
+  'stageContractSchemaHash', 'INFRA_REPOSITORY', 'SERVICE_REPOSITORY', 'platformStackName', 'runtimeStackName',
   'SERVICE_RUNTIME_STACK', 'DEPLOYED_TEMPLATE_NORMALISATION', 'normaliseDeployedTemplate',
   'canonicalDeployedTemplateHash', 'stableTaskDefinition', 'taskDefinitionContentHash',
   'DEPLOYMENT_GATE_NAME_SUFFIX', 'DEPLOYMENT_GATE_DURATION_SECONDS',
@@ -65,9 +64,11 @@ test('every removed record/gate export is undefined and every kept export is pre
   assert.equal(contracts.DEPLOYMENT_GATE_PROBE_INTERVAL_SECONDS, 15);
   assert.equal(contracts.DEPLOYMENT_GATE_MAX_PROBES, 20);
   assert.equal(contracts.DEPLOYMENT_GATE_REQUEST_FLOOR, 15);
-  assert.equal(contracts.STAGE_CONTRACT_PARAMETERS.length, 35);
-  assert.equal(contracts.STAGE_CONTRACT_CONDITIONAL_PARAMETERS.length, 1);
-  assert.equal(contracts.STAGE_CONTRACT_READ_PARAMETERS.length, 36);
+  // Issue #382: the identity phase is gone, so the contract has one 36-name
+  // surface and the two phase exports no longer exist.
+  assert.equal(contracts.STAGE_CONTRACT_PARAMETERS.length, 36);
+  assert.equal(contracts.STAGE_CONTRACT_CONDITIONAL_PARAMETERS, undefined);
+  assert.equal(contracts.STAGE_CONTRACT_READ_PARAMETERS, undefined);
 });
 
 // Census guard for the retirement: the contract is a directory of ordinary

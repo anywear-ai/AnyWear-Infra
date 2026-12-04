@@ -29,7 +29,7 @@ env:
   ENABLE_BETA_MUTATION: ${{ vars.ENABLE_BETA_MUTATION }}
   INFRA_OPERATION: ${{ inputs.operation }}
   TESTER_EMAILS: '[]'
-  INFRA_IDENTITY_PHASE: retired
+  INFRA_IDENTITY_PHASE: roles-added
   INFRA_RETENTION_PROTECTION: 'true'
   GH_TELEMETRY: disabled
 jobs:

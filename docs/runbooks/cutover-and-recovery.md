@@ -25,8 +25,7 @@ application/Billing construction and skips the Service artifact loader:
 ```sh
 npm ci
 npm run build
-npx cdk synth AnyWearFoundationStack -c deployScope=foundation -c identityPhase=roles-added \
-  -c legacyRoleSource=external
+npx cdk synth AnyWearFoundationStack -c deployScope=foundation
 ```
 
 After review of that exact source/diff and recording the operator/writer window,
@@ -34,19 +33,21 @@ the existing authorized operator can reconcile only Foundation:
 
 ```sh
 npx cdk deploy AnyWearFoundationStack --exclusively \
-  -c deployScope=foundation -c identityPhase=roles-added -c legacyRoleSource=external \
+  -c deployScope=foundation \
   --require-approval never
 ```
 
-All CLI entry points require explicit `legacyRoleSource=cdk|external`.
-`cdk` is the separately identified Service source/simulation baseline; it is
-not the deployed-account ownership mode. The live Foundation Original contains
-only the provider/helpers/metadata. Dev belongs to `AnyWearInfraStack-dev`, Beta
-is outside Foundation, and no Prod pipeline role exists. `external` is limited to
-account `650880818323`/`ap-east-1`, keeps those external identities untouched, and
-creates only the six dedicated roles plus two Foundation policies. There is no
-import/adoption or automatic legacy-role retirement. Ordinary runtime hardcodes
-this same external mode for all CDK construction, avoiding a later collision.
+There is one CLI synthesis path and no identity-phase or role-source switch:
+issue #382 deleted both context keys, and `bin/infra.ts` now fails synthesis when
+either is present. Foundation is bound to account `650880818323`/`ap-east-1` for
+every scope. The live Foundation Original contains only the
+provider/helpers/metadata plus the six dedicated Beta roles. Dev belongs to
+`AnyWearInfraStack-dev`, Beta is outside Foundation, and no Prod pipeline role
+exists. Those three identities stay untouched and are never imported or adopted;
+retiring them is a separate effective-IAM write, not a synthesis mode, and the
+reason is recorded at the deleted role loop in
+[`lib/foundation-stack.ts`](../../lib/foundation-stack.ts). Ordinary runtime uses
+the same one path for all CDK construction, avoiding a later collision.
 
 This creates the six dedicated roles while retaining the old Beta trust/grants.
 Read back roles, immutable OIDC subjects and effective policies before configuring
@@ -93,7 +94,7 @@ stack's own events and the release/ECR identities are the audit facts.
 The protected Beta job first checks exact main/workflow/account/region and
 operation, plus the artifact identity only for `deploy-platform`, `deploy-runtime`,
 `restore-release` and `migrate`,
-with explicit identity/retention only for CDK families and fixed protected source
+with explicit retention protection only for CDK families and fixed protected source
 context for other entries. It then reads the artifact identity and downloads the
 files it consumes, and the deploy job immediately re-hashes each downloaded
 byte once before any credential, and only then obtains
@@ -289,19 +290,46 @@ as a #54 gate.
 
 ## Retirement and final qualification
 
-After rehearsal and rollback acceptance, schedule Foundation/IAM retirement
-separately from Beta runtime and billing. In the actual `external` ownership mode,
-`identityPhase=retired` removes template-owned Platform grants and retains the
-dedicated consumers; Foundation never owned the old Beta role, so this phase
-cannot retire its trust or unmanaged `AnyWearBetaPipelineBaseline`. Those require
-the separately reviewed IAM writer/diff/readback after old sessions cease. Dev
-remains with its original stack, and Production remains absent. The `cdk`
-source/simulation fixture's retired role is not a live retirement result.
+Retirement of the Dev/Beta/Prod pipeline roles is a separate effective-IAM write,
+not a synthesis mode. The one reviewed synthesis path neither imports nor adopts
+those identities, and the reason it must not is recorded at the deleted role loop
+in [`lib/foundation-stack.ts`](../../lib/foundation-stack.ts); read that comment
+before planning the write. After rehearsal and rollback acceptance, schedule this
+retirement separately from Beta runtime and billing.
 
-Inventory and explicitly reconcile `AnyWearBetaPipelineBaseline`, all other
-inline/managed attachments and bootstrap trust. Record exact intended removals
-and read back effective authorization after the active executor and nested cleanup
-helpers stop. Verify Service cannot assume CDK roles, Client cannot push Service
+The identities are not CloudFormation resources of the current stacks, so the
+stack templates neither own nor report them. This is the live attachment
+inventory to reconcile:
+
+| Identity | Live attachment | Where it lives |
+| --- | --- | --- |
+| `beta-github-actions-pipeline-role` | inline policy `PolicyAnyWearPlatformStackbetaGitHubActionsPipelineRole33FBEE94` | written by the `AnyWearPlatformStack-beta` updates that grant through the imported role |
+| `beta-github-actions-pipeline-role` | managed policy `AnyWearPlatformStack-beta-BetaPipelineTaskEvidencePolicyE467DA3F-sWu7Ehg6V0vc` | `BetaPipelineTaskEvidencePolicy` in [`lib/platform-stack.ts`](../../lib/platform-stack.ts) |
+| `dev-github-actions-pipeline-role` | the role and its attached policies | a resource of `AnyWearInfraStack-dev` |
+| `prod-github-actions-pipeline-role` | none | the role does not exist |
+
+There is no `AnyWearBetaPipelineBaseline` policy. The earlier runbook listed it as
+a required inventory item; the live account has no local policy of that name
+(`aws iam list-policies --scope Local` returns none), so the item is deleted
+rather than carried forward as a phantom.
+
+The write is performed by a separately reviewed, independently authorized IAM
+writer, not by this repository's operations:
+
+1. Enumerate every policy and trust attachment on the three identities, including
+   the two Beta attachments above and the Dev role's own policy set, and record
+   the exact ARNs and document hashes.
+2. Stop the active executor and nested cleanup helpers, cut over every consumer,
+   and verify cessation; a timeout does not establish it.
+3. Remove the recorded attachments and then the roles with that one writer. Do not
+   use a synthesis mode or a `deploy-foundation`, `deploy-platform` or
+   `restore-release` run to do it: no operation in this repository imports,
+   adopts or retires them.
+4. Read effective authorization back after the write and confirm no session,
+   consumer or workflow still resolves the identities. Preserve the read-back with
+   the run evidence.
+
+Verify Service cannot assume CDK roles, Client cannot push Service
 images/deploy CFN, and E2E cannot reconcile infrastructure. Retire Service CDK/runtime
 entry points only after their recovery obligations and consumer migrations finish.
 

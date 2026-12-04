@@ -30,17 +30,17 @@ dependencies, and runs the CDK and contract tests.
 ## Stage contract
 
 `AnyWearPlatformStack-beta` (the persistent `Platform` stack) publishes the Beta stage
-base as plain SSM parameters under `/anywear/beta/`. **35 names exist in every
-identity phase and environment variant**: the public API distribution base URL
+base as plain SSM parameters under `/anywear/beta/`. **36 names exist in every
+environment variant**: the public API distribution base URL
 (`api_base_url`), the VPC and subnet tiers (public, private and isolated),
 ECS cluster name and ARN, Aurora endpoint and secret, the three workload security
 groups plus the one-shot task security group, the ECR repository identity, both
 task queues, both queue and dead-letter-queue names and URLs, the wardrobe bucket
 ARN, the operations topic, the CloudFront origin-facing prefix list id, the VLM
-config secret ARN, and the one-shot verification/execution role ARNs and log
-group name/ARN. One further name, `cleanup_task_role_arn`, is published only
-while the identity phase creates the cleanup task role
-(`identityPhase !== 'legacy'`). They join the four existing published names
+config secret ARN, the one-shot verification/execution role ARNs and log
+group name/ARN, and the cleanup task role ARN. Issue #382 deleted the identity
+phase that made `cleanup_task_role_arn` conditional, so every name is
+unconditional. They join the four existing published names
 (`cognito_user_pool_id`, `cognito_client_id`, `s3_bucket_name`,
 `qweather_api_host`); the runtime-owned `tester_allowlist` and
 `aws_region` parameters are not duplicated. Values come from the existing
@@ -141,15 +141,18 @@ says when to use each, including the hand stop and start of Beta.
 | [prove-release-bytes.mjs](scripts/prove-release-bytes.mjs) | CLI (deploy step) | Prove the travelled release bytes against the published digests and load the schema asset before any credential |
 
 The `mutate.yml` menu is a superset of the retired per-family files. A dispatch
-surface is per workflow, so `identity_phase`, `retention_protection`,
+surface is per workflow, so `retention_protection`,
 `tester_emails`, `object_deletion_manifest_id`,
 `object_deletion_expected_generation`, `service_artifact_tag`, `service_commit`,
 `delivery_trigger`, `dispatched_by`, `client_run_id`, `client_run_attempt` and
 `client_bundle_digest` are workflow-level inputs;
 `scripts/runtime-operation.mjs` enforces their per-operation scope in preflight,
 before any credential. Only a
-`deploy-*` operation or `restore-release` may vary identity phase and retention
-protection; every other operation must run the `retired` / `true` context. Only
+`deploy-*` operation or `restore-release` may vary retention
+protection; every other operation runs the `true` context. `identity_phase`
+survives one transition window as a deprecated single-value compatibility input:
+the only accepted value is `roles-added`, and the credential-free preflight
+refuses any other value before credentials (#382; P3 removes the input). Only
 `add-testers` and `set-testers` accept a tester payload. Only `deploy-platform`,
 `deploy-runtime`, `restore-release` and `migrate` take a Service artifact
 identity. Only `rearm-object-deletion` accepts `object_deletion_manifest_id` and

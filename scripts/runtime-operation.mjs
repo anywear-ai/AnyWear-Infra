@@ -17,7 +17,7 @@ import { REARM_OBJECT_DELETION, rearmCommand, rearmRequest, runObjectDeletionRea
 import { runAuthorizationPreflight } from './lib/authorization-preflight.mjs';
 import { observeBetaState } from './lib/observe-beta-state.mjs';
 import { account, region } from './lib/deployment-contract.mjs';
-import { assertRuntimePhase, deployRuntime, stopRuntime } from './lib/runtime-deploy.mjs';
+import { deployRuntime, stopRuntime } from './lib/runtime-deploy.mjs';
 
 const execute = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -47,7 +47,13 @@ export function validateOperationInputs(env = process.env) {
     || env.GITHUB_REF !== 'refs/heads/main' || !SHA.test(env.GITHUB_SHA ?? '') || env.GITHUB_EVENT_NAME !== 'workflow_dispatch'
     || !boundary.readOnly && env.ENABLE_BETA_MUTATION !== 'true') throw new Error('Protected Infra main executor and activation required');
   if (env.AWS_ACCOUNT_ID !== account || env.AWS_REGION !== region) throw new Error('Unexpected account/region');
-  if (!['legacy', 'roles-added', 'retired'].includes(env.INFRA_IDENTITY_PHASE)) throw new Error('Explicit identity phase required');
+  // Issue #382: the identity phase is one fact, not a switch. The compatibility
+  // input still maps to this env var for the one transition window, but any other
+  // value is refused here, before the process acquires a credential, instead of
+  // synthesizing a different stack. P3 replaces this with a presence throw.
+  if (env.INFRA_IDENTITY_PHASE !== undefined && env.INFRA_IDENTITY_PHASE !== 'roles-added') {
+    throw new Error('INFRA_IDENTITY_PHASE was removed: the identity phase is fixed at roles-added');
+  }
   if (!['true', 'false'].includes(env.INFRA_RETENTION_PROTECTION)) throw new Error('Explicit retention protection required');
   // Only a Platform deploy, a Runtime deploy and a release recovery consume
   // Service-built identity; every other operation must not carry a release
@@ -61,13 +67,10 @@ export function validateOperationInputs(env = process.env) {
   // Issue #344: the Client publication identity belongs to `publish-client` alone,
   // and every other operation refuses a supplied run id, attempt or bundle digest.
   const clientPublication = validateClientInputs(env, operation);
-  // The Runtime operations act only on the recorded live identity phase.
-  if (operation === 'deploy-runtime' || operation === 'stop-runtime') assertRuntimePhase(operation, env);
-  // Only a deployment or a release recovery may vary these workflow-level
-  // inputs; every other operation runs the retired, protected context.
-  if (!contextVariableOperations.includes(operation)
-    && (env.INFRA_IDENTITY_PHASE !== 'retired' || env.INFRA_RETENTION_PROTECTION !== 'true')) {
-    throw new Error('Only deployment and release recovery may vary identity phase and retention protection');
+  // Only a deployment or a release recovery may vary retention protection; every
+  // other operation runs the protected `true` context.
+  if (!contextVariableOperations.includes(operation) && env.INFRA_RETENTION_PROTECTION !== 'true') {
+    throw new Error('Only deployment and release recovery may vary retention protection');
   }
   if (admissionRecoveryOperations.includes(operation)) {
     if (normalizeTesterEmails(env.TESTER_EMAILS) !== '[]') throw new Error('Release recovery accepts no tester mutation payload');
@@ -220,7 +223,7 @@ export function cdkDeploymentArguments(stack, directory, env, { apiOriginDomainN
   const deployScope = deployScopeFor(stack);
   if (deployScope === 'application' && !apiOriginDomainName) throw new Error('The Base deploy requires the API origin domain name');
   return ['cdk', 'deploy', stack, '--exclusively', '--require-approval', 'never',
-    '-c', `deployScope=${deployScope}`, '-c', 'stage=beta', '-c', 'legacyRoleSource=external', '-c', `identityPhase=${env.INFRA_IDENTITY_PHASE}`,
+    '-c', `deployScope=${deployScope}`, '-c', 'stage=beta',
     '-c', `ecrImageRetention=${env.INFRA_RETENTION_PROTECTION}`,
     // #254: the origin is a CloudFormation stack parameter now, so the deploy
     // passes it with the CDK CLI's `--parameters KEY=VALUE` form instead of the
@@ -233,8 +236,8 @@ export function cdkDeploymentArguments(stack, directory, env, { apiOriginDomainN
 // behind for a later start to reuse.
 export function cdkDestroyArguments(stack, env) {
   return ['cdk', 'destroy', stack, '--force', '--exclusively',
-    '-c', `deployScope=${deployScopeFor(stack)}`, '-c', 'stage=beta', '-c', 'legacyRoleSource=external',
-    '-c', `identityPhase=${env.INFRA_IDENTITY_PHASE}`, '-c', `ecrImageRetention=${env.INFRA_RETENTION_PROTECTION}`];
+    '-c', `deployScope=${deployScopeFor(stack)}`, '-c', 'stage=beta',
+    '-c', `ecrImageRetention=${env.INFRA_RETENTION_PROTECTION}`];
 }
 export function cleanAwsEnvironment(env) {
   const result = { ...env };

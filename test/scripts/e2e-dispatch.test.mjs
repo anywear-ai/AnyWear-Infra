@@ -232,7 +232,7 @@ test('the hook refuses a missing token, a release trigger and an unknown operati
     /write-scoped AnyWear-E2E App token/);
   await assert.rejects(dispatchGateRun({ env: dispatchEnv({ DELIVERY_TRIGGER: 'release', DISPATCHED_BY: dispatchedBy }),
     run: gh.run, out: gh.out }), /delivery_trigger=release is refused/);
-  await assert.rejects(dispatchGateRun({ env: dispatchEnv({ INFRA_OPERATION: 'migrate', INFRA_IDENTITY_PHASE: 'retired' }),
+  await assert.rejects(dispatchGateRun({ env: dispatchEnv({ INFRA_OPERATION: 'migrate' }),
     run: gh.run, out: gh.out }), /Only deploy-runtime and publish-client dispatches a gate run/);
   assert.deepEqual(gh.calls, [], 'no GitHub or AWS call precedes the refusal');
 });
@@ -465,7 +465,7 @@ test('a validation failure before the payload publishes not_submitted', async ()
     const gh = fakeGh();
     await assert.rejects(dispatchGateRun({ env: dispatchEnv({ GITHUB_OUTPUT: output,
       INFRA_IDENTITY_PHASE: 'invalid' }), run: gh.run, out: gh.out }),
-    /Explicit identity phase required/);
+    /INFRA_IDENTITY_PHASE was removed: the identity phase is fixed at roles-added/);
     assert.deepEqual(gh.calls, [], 'no GitHub call precedes the validation refusal');
     assert.equal(await readFile(output, 'utf8'), 'receipt=not_submitted\n',
       'a pre-request refusal names no run and is not acceptance_unknown');

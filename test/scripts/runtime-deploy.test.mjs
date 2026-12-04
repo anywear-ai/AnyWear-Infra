@@ -11,7 +11,6 @@ import {
   ECS_STEADY_STATE_EVENT,
   RUNTIME_DEPLOY_PARAMETER_KEYS,
   RUNTIME_STACK,
-  assertRuntimePhase,
   apiOriginUpdateArguments,
   classifyChangeSet,
   deployRuntime,
@@ -354,11 +353,14 @@ test('the bake input helpers accept only full contract URLs and the contract clu
 
 test('the CDK arguments pass one stack-qualified flag per parameter and disable previous parameters', () => {
   const parameters = Object.fromEntries(RUNTIME_DEPLOY_PARAMETER_KEYS.map((key) => [key, `${key}-value`]));
-  const args = runtimeCdkDeployArguments({ parameters, changeSetName: 'anywear-runtime-1', identityPhase: 'roles-added', retentionProtection: 'true' });
+  const args = runtimeCdkDeployArguments({ parameters, changeSetName: 'anywear-runtime-1', retentionProtection: 'true' });
   assert.deepEqual(args.slice(0, 6), ['cdk', 'deploy', RUNTIME_STACK, '--exclusively', '--require-approval', 'never']);
   assert.ok(args.includes('--no-execute'));
   assert.ok(args.includes('deployScope=runtime'));
-  assert.ok(args.includes('identityPhase=roles-added'));
+  // #382: the deleted switches never reach the CDK CLI; the context keys are
+  // refused by `bin/infra.ts`, so the operation passes only the two live values.
+  assert.equal(args.some((arg) => arg.startsWith('identityPhase=')), false);
+  assert.equal(args.some((arg) => arg.startsWith('legacyRoleSource=')), false);
   assert.ok(!args.some((arg) => arg.startsWith('artifactDirectory=')));
   assert.ok(!args.includes('--role-arn'), 'the standard synthesizer chooses the execution role');
   // Issue #194: the CLI's `--parameters` is an `array` option with `nargs: 1` and
@@ -367,8 +369,7 @@ test('the CDK arguments pass one stack-qualified flag per parameter and disable 
   // is asserted, so a missing pair or a missing fail-closed flag fails this test.
   assert.deepEqual(args, ['cdk', 'deploy', RUNTIME_STACK, '--exclusively', '--require-approval', 'never',
     '--no-execute', '--change-set-name', 'anywear-runtime-1',
-    '-c', 'deployScope=runtime', '-c', 'stage=beta', '-c', 'legacyRoleSource=external',
-    '-c', 'identityPhase=roles-added', '-c', 'ecrImageRetention=true',
+    '-c', 'deployScope=runtime', '-c', 'stage=beta', '-c', 'ecrImageRetention=true',
     '--previous-parameters=false',
     ...RUNTIME_DEPLOY_PARAMETER_KEYS.flatMap((key) => ['--parameters', `${RUNTIME_STACK}:${key}=${key}-value`])]);
   assert.equal(args.filter((arg) => arg === '--parameters').length, 5,
@@ -378,7 +379,7 @@ test('the CDK arguments pass one stack-qualified flag per parameter and disable 
     assert.ok(!args.includes(`${key}=${key}-value`), `${key} must be stack-qualified`);
   }
   assert.throws(() => runtimeCdkDeployArguments({ parameters: { ServiceCommitSha: 'x' }, changeSetName: 'anywear-runtime-1',
-    identityPhase: 'roles-added', retentionProtection: 'true' }), /exactly the five reviewed parameters/);
+    retentionProtection: 'true' }), /exactly the five reviewed parameters/);
 });
 
 test('a change set is classified as converged or as a delta', () => {
@@ -424,16 +425,6 @@ test('a change set is classified as converged or as a delta', () => {
   assert.equal(mixed.converged, false);
   assert.equal(mixed.replacement, false, 'the diagnostic row does not raise the replacement flag');
   assert.deepEqual(mixed.resource_changes.map((change) => change.logical_id), ['ComputeRuntimeApiServiceD2475D0A']);
-});
-
-test('only the recorded live identity phase passes for the Runtime operations', () => {
-  assert.doesNotThrow(() => assertRuntimePhase('deploy-runtime', env()));
-  for (const phase of ['legacy', 'retired', undefined]) {
-    assert.throws(() => assertRuntimePhase('deploy-runtime', { ...env(), INFRA_IDENTITY_PHASE: phase }),
-      /requires the recorded live identity phase roles-added/);
-  }
-  assert.throws(() => assertRuntimePhase('deploy-platform', env()), /Runtime operation required/);
-  assert.equal(runtimeChangeSetName({ GITHUB_RUN_ID: '123' }), 'anywear-runtime-123');
 });
 
 test('/health identity mismatches fail immediately and an unavailable endpoint times out', async () => {

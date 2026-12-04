@@ -71,7 +71,7 @@ and must not be relabeled as an Infra-produced deployment.
   cloud commands. Run package/build commands only within this repository.
 - Before AWS mutations, verify protected main/workflow, explicit operation,
   account/region, the reviewed Service artifact identity when the operation takes
-  one, identity phase, retention protection and rollback inputs. Use one Infra
+  one, retention protection and rollback inputs. Use one Infra
   runtime queue. Enumerate conflicting Actions, local processes, CloudFormation
   operations and ECS/helper tasks; timeout does not establish cessation. Repository
   concurrency is not a cross-repository lock; migration rollout stays separately
@@ -183,18 +183,23 @@ and must not be relabeled as an Infra-produced deployment.
   07:33:47Z belonged to the Service-owned slice and its release chain, which no
   longer exists. Issue #166 renamed that slice to `AnyWearRuntimeStack-beta`;
   older references use its then-name `AnyWearWorkloadStack-beta`.
-- Every CLI scope requires explicit `legacyRoleSource=cdk|external`.
-  `cdk` reproduces the Service source fixture; never use it as the live
-  account plan. Foundation in account `650880818323`/`ap-east-1` owns only its
-  existing provider/helpers. Live `external` leaves Dev/Beta legacy roles outside
-  Foundation and Production absent, without import/adoption. Runtime always uses
-  external. Later `identityPhase=retired` cannot retire external Beta trust or its
-  unmanaged policy; a separate effective IAM writer/readback must do that.
+- The Dev/Beta/Prod pipeline roles are outside this synthesis and Foundation never
+  constructs or adopts them; issue #382 deleted the `legacyRoleSource` switch, so
+  that is one fact rather than a choice, and the reason is recorded at the deleted
+  role loop in `lib/foundation-stack.ts`. Foundation in account
+  `650880818323`/`ap-east-1` owns only its existing provider/helpers and the six
+  dedicated Beta roles. Dev is a resource of the older `AnyWearInfraStack-dev`,
+  Beta is outside Foundation, and no Production pipeline role exists. A stale
+  `legacyRoleSource` or `identityPhase` context now fails synthesis in
+  `bin/infra.ts`. Retiring those external identities is a separate effective-IAM
+  write plus read-back by an independently authorized writer, never a synthesis
+  mode; the entry point is
+  [cutover-and-recovery.md#retirement-and-final-qualification](docs/runbooks/cutover-and-recovery.md#retirement-and-final-qualification).
 - Dedicated roles separate direct responsibilities. The existing CDK execution
   role has `AdministratorAccess` and no permissions boundary: Infra deployment
   has transitive account-wide authority, not Beta resource isolation. Review
-  effective bootstrap/inline/managed policies, including unmanaged
-  `AnyWearBetaPipelineBaseline`, before retirement; synth alone cannot prove IAM.
+  effective bootstrap/inline/managed policies before retirement; synth alone
+  cannot prove IAM.
 - The Beta stage base is published as SSM parameters under `/anywear/beta/`. Two
   of those values are reviewed constants, not Platform resources: the VLM config
   secret ARN and the AWS-managed CloudFront origin-facing prefix list id. Change
@@ -248,10 +253,12 @@ and must not be relabeled as an Infra-produced deployment.
   assume-role chain and CloudFormation execution role with `AdministratorAccess`
   and no permissions boundary remain unchanged and outside this scope. Do not
   claim account-wide IAM exclusivity or Beta resource isolation.
-- `identityPhase=legacy` and `ecrImageRetention=false` preserve the source
-  baseline by default. Role additions, retention activation and old-role
-  retirement require separate reviewed diffs/operations. Initial cutover keeps the
-  live image, Client, Lambda bytes, runtime policy, endpoints and schema behavior.
+- `ecrImageRetention=false` preserves the source baseline by default. Retention
+  activation and old-role retirement require separate reviewed diffs/operations.
+  Issue #382 removed the identity phase as a synthesis input: the one path
+  synthesizes the Foundation and Base shapes the live stacks already carry.
+  Initial cutover keeps the live image, Client, Lambda bytes, runtime policy,
+  endpoints and schema behavior.
 - Production activation/onboarding remains outside #54. Keep its deployment and
   readiness gates disabled; its source blocker must fail before AWS credentials
   even if an activation variable changes. A separately reviewed onboarding PR
