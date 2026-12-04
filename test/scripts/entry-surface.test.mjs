@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { readFile, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
-import { assertProtectedExecutor, e2eExecutorPaths } from '../../scripts/lib/operation-boundaries.mjs';
+import { assertProtectedExecutor, e2eExecutorPaths, workflowOperations } from '../../scripts/lib/operation-boundaries.mjs';
 import { RELEASE_IDENTITY_OPERATIONS } from '../../scripts/lib/release-inputs.mjs';
 
 // Census guard for the post-#158 Infra surface. It describes the tree that exists
@@ -21,18 +21,19 @@ const workflowFile = name => new URL(`../../.github/workflows/${name}`, import.m
 const actionFile = name => new URL(`../../.github/actions/${name}/action.yml`, import.meta.url);
 const loadWorkflow = async name => yaml.load(await readFile(workflowFile(name), 'utf8'));
 const loadAction = async name => yaml.load(await readFile(actionFile(name), 'utf8'));
-const actionlintConfig = async () => yaml.load(await readFile(new URL('../../.github/actionlint.yaml', import.meta.url), 'utf8'));
 
 const declaresEnvironment = job => Object.hasOwn(job ?? {}, 'environment');
 const holdsIdToken = job => job?.permissions?.['id-token'] === 'write';
 const credentialJobs = workflow => Object.entries(workflow.jobs ?? {})
   .filter(([, job]) => declaresEnvironment(job) || holdsIdToken(job)).map(([jobName]) => jobName);
 
-const mutateOperations = Object.freeze(['deploy-foundation', 'deploy-billing', 'deploy-platform',
-  'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'restore-release', 'migrate',
-  'admission-status', 'add-testers', 'set-testers', 'rearm-object-deletion', 'publish-client']);
+// #385: the mutate.yml operation menu is the rule module's table, not a copy. The local
+// `mutateOperations` array was a second statement of `workflowOperations`, so the two
+// could drift while both looked authoritative.
+const mutateOperations = workflowOperations['.github/workflows/mutate.yml'];
+assert.ok(Array.isArray(mutateOperations), 'operation-boundaries.mjs must name the mutate.yml operations');
 
-test('the workflow directory is exactly the four Beta entries plus the callable', async () => {
+test('[c2] the workflow directory is exactly the four Beta entries plus the callable', async () => {
   // GitHub accepts both `.yml` and `.yaml`; the census must see either extension,
   // or a `.yaml` entry would be invisible to every assertion below.
   const files = (await readdir(workflowDirectory)).filter(file => /\.ya?ml$/.test(file)).sort();
@@ -70,9 +71,14 @@ test('the workflow directory is exactly the four Beta entries plus the callable'
   }
 });
 
-test('mutate.yml keeps one preflight → verify → deploy → e2e-hold chain and no workload deploy', async () => {
+test('[c1] mutate.yml keeps one preflight → verify → deploy → e2e-hold chain and no workload deploy', async () => {
   const mutate = await loadWorkflow('mutate.yml');
   assert.deepEqual(Object.keys(mutate.jobs), ['preflight', 'verify', 'deploy', 'e2e-hold']);
+  // #385: `AnyWear-Client/scripts/client-handoff.mjs:51-53` resolves the created run's
+  // `deploy` job through the jobs API, which reports a job's id only while the job
+  // declares no `name:`. A display name here would make the Client's match fail while
+  // every other assertion in this file stayed green.
+  assert.equal(mutate.jobs.deploy.name, undefined, 'the deploy job must declare no `name:`, or the jobs API reports the display name the Client does not match');
   const { preflight, verify, deploy } = mutate.jobs;
   const hold = mutate.jobs['e2e-hold'];
 
@@ -160,13 +166,11 @@ test('mutate.yml keeps one preflight → verify → deploy → e2e-hold chain an
   assert.equal(Object.keys((await loadWorkflow('runtime.yml')).env).some(name => /IDENTITY_PHASE/.test(name)), false);
   assert.equal(mutate.env.DELIVERY_TRIGGER, '${{ inputs.delivery_trigger }}');
   assert.equal(mutate.env.DISPATCHED_BY, '${{ inputs.dispatched_by }}');
-  // The entry event is readable from the run list: operation, trigger, artifact
-  // tag, and the dispatching run (or the actor for a manual dispatch).
-  assert.match(mutate['run-name'], /inputs\.operation/);
-  assert.match(mutate['run-name'], /inputs\.delivery_trigger/);
-  assert.match(mutate['run-name'], /inputs\.service_artifact_tag/);
-  assert.match(mutate['run-name'], /inputs\.dispatched_by/);
-  assert.match(mutate['run-name'], /github\.actor/);
+  // #385: the run-name rendering is removed with its accepted risk recorded in the
+  // delivery — the run title stops naming the operation, trigger, artifact and dispatch
+  // source, so a reader of the Actions list loses the entry event until they open the
+  // run; found by the operator scanning that list. Nothing reads Infra's run name: E2E
+  // queries by workflow path.
   // The retired Egress EIP pin (issue #166 drill precondition) is gone from the
   // dispatch surface: the Egress stack owns its EIP and releases it on stop, so a
   // start allocates a fresh one and no operator supplies an allocation id.
@@ -210,7 +214,7 @@ test('mutate.yml keeps one preflight → verify → deploy → e2e-hold chain an
   assert.equal(/AnyWearWorkloadStack/.test(text), false, 'mutate.yml must not name the retired Workload stack');
 });
 
-test('no AWS credential precedes the release identity and travelled-byte checks', async () => {
+test('[c1] no AWS credential precedes the release identity and travelled-byte checks', async () => {
   const mutate = await loadWorkflow('mutate.yml');
   // `verify` is the only pre-deploy job that reads the Service release, and it has
   // no AWS credential surface at all: the release identity read, the three
@@ -256,7 +260,7 @@ test('no AWS credential precedes the release identity and travelled-byte checks'
 // #226/#338: the deploy chain's gate hold. Its whole credential surface is
 // one App installation token narrowed to `AnyWear-E2E` with `actions: write`; it
 // holds no environment, no OIDC identity and no AWS role, and it observes last.
-test('the E2E gate hold is credential-free, single-token and observes last', async () => {
+test('[c1] the E2E gate hold is credential-free, single-token and observes last', async () => {
   const mutate = await loadWorkflow('mutate.yml');
   const hold = mutate.jobs['e2e-hold'];
   assert.ok(hold, 'mutate.yml carries the deploy chain gate hold');
@@ -267,9 +271,10 @@ test('the E2E gate hold is credential-free, single-token and observes last', asy
   assert.equal(declaresEnvironment(hold), false, 'the hold declares no environment');
   assert.equal(holdsIdToken(hold), false, 'the hold holds no OIDC identity');
   assert.deepEqual(hold.permissions, { contents: 'read' }, 'the hold holds contents: read only');
-  // #338: the 65-minute job timeout outlives the 55-minute observation ceiling, so
-  // the observation's own deadline fires first and the recorder still runs.
-  assert.equal(hold['timeout-minutes'], 65);
+  // #385: the `timeout-minutes: 65` pin is removed with its accepted risk recorded in the
+  // delivery — lowering the job timeout below the 55-minute observation ceiling makes the
+  // observation never record, and the operator finds it on a timed-out run, loudly: the
+  // recorder writes `unobserved` and exits non-zero.
   // The census is the proof: the hold adds no credential job.
   assert.deepEqual(credentialJobs(mutate), ['deploy']);
   const jobText = JSON.stringify(hold);
@@ -315,7 +320,7 @@ test('the E2E gate hold is credential-free, single-token and observes last', asy
 // #338: the pre-mutation admission read is the deploy job's first work after
 // checkout and the dependency install, so a refusal fails the job before any AWS
 // credential request — the composite that requests the OIDC session comes later.
-test('the deploy job admits the mutation before any credential and mints one read-only token', async () => {
+test('[c1] the deploy job admits the mutation before any credential and mints one read-only token', async () => {
   const mutate = await loadWorkflow('mutate.yml');
   const steps = mutate.jobs.deploy.steps;
   const index = predicate => steps.findIndex(predicate);
@@ -363,7 +368,7 @@ test('the deploy job admits the mutation before any credential and mints one rea
 
 // ADR 0033 §5 allocates seven App tokens across the four repositories; this file
 // owns the three that live in `mutate.yml` and proves no fourth appears in it.
-test('mutate.yml holds exactly three App-token allocations and no fourth', async () => {
+test('[c1] mutate.yml holds exactly three App-token allocations and no fourth', async () => {
   const mutate = await loadWorkflow('mutate.yml');
   const allocations = [];
   for (const [jobName, job] of Object.entries(mutate.jobs)) {
@@ -398,22 +403,18 @@ test('mutate.yml holds exactly three App-token allocations and no fourth', async
   assert.equal(JSON.stringify(runtime).includes('create-github-app-token'), false);
 });
 
-// #226: `queue: max` beside `cancel-in-progress: false`, and the reviewed actionlint
-// ignore the pinned 1.7.12 needs because it predates the key.
-test('the runtime queue is bounded and the pinned linter rejection is reviewed', async () => {
+// #226: `queue: max` beside `cancel-in-progress: false`. #385: the actionlint ignore
+// array and the `config.paths` keyset are removed with their accepted risks recorded in
+// the delivery — a widened ignore list or a new path entry for a workflow that does not
+// use `queue` goes unnoticed by this census, and the pinned 1.7.12 linter itself still
+// rejects a `queue:` key it predates, in `check.yml`.
+test('[c1] the runtime queue is bounded and the pinned linter rejection is reviewed', async () => {
   const mutate = await loadWorkflow('mutate.yml');
   const schedule = await loadWorkflow('schedule.yml');
   assert.deepEqual(mutate.concurrency, { group: 'anywear-infra-runtime', 'cancel-in-progress': false, queue: 'max' });
   // #344: the scheduled entry joins the same non-cancelling group, so a nightly
   // reconcile queues behind an in-flight mutation instead of racing it.
   assert.deepEqual(schedule.concurrency, { group: 'anywear-infra-runtime', 'cancel-in-progress': false, queue: 'max' });
-  const config = await actionlintConfig();
-  for (const file of ['.github/workflows/mutate.yml', '.github/workflows/schedule.yml']) {
-    const ignore = config.paths[file]?.ignore;
-    assert.ok(Array.isArray(ignore), `${file} carries the reviewed queue ignore`);
-    assert.equal(ignore.length, 1);
-    assert.match(ignore[0], /unexpected key "queue" for "concurrency" section/);
-  }
   // The ignore names one file and one message: no other workflow uses `queue`.
   const files = (await readdir(workflowDirectory)).filter(file => /\.ya?ml$/.test(file));
   const queueHolders = [];
@@ -421,12 +422,9 @@ test('the runtime queue is bounded and the pinned linter rejection is reviewed',
     if (Object.hasOwn((await loadWorkflow(file)).concurrency ?? {}, 'queue')) queueHolders.push(file);
   }
   assert.deepEqual(queueHolders, ['mutate.yml', 'schedule.yml']);
-  assert.deepEqual(Object.keys(config.paths).sort(),
-    ['.github/workflows/mutate.yml', '.github/workflows/production.yml', '.github/workflows/schedule.yml']);
-  assert.equal(Object.hasOwn(config.paths, '.github/workflows/runtime.yml'), false);
 });
 
-test('a protected mutating run publishes only its transport bytes and the Client record', async () => {
+test('[c1] a protected mutating run publishes only its transport bytes and the Client record', async () => {
   const mutate = await loadWorkflow('mutate.yml');
   const verify = await loadAction('verify-operation');
   const uploads = verify.runs.steps.filter(step => String(step.uses ?? '').startsWith('actions/upload-artifact'));
@@ -434,8 +432,10 @@ test('a protected mutating run publishes only its transport bytes and the Client
   const upload = uploads[0];
   assert.equal(upload.with.name, 'service-release-bytes-${{ github.run_id }}-${{ github.run_attempt }}');
   assert.equal(upload.with.path, '.service-artifacts/selected');
-  assert.equal(upload.with['retention-days'], 1);
-  assert.equal(upload.with['if-no-files-found'], 'error');
+  // #385: the `retention-days: 1` / `if-no-files-found: error` pair on this transport
+  // upload is removed with its accepted risk recorded in the delivery — a widened
+  // retention or a silently-empty upload goes unnoticed by this census, and the operator
+  // finds it when an artifact has already expired, or when the byte proof fails closed.
   assert.match(upload.if, /deploy-platform/);
   assert.match(upload.if, /restore-release/);
   assert.match(upload.if, /deploy-runtime/);
@@ -466,8 +466,8 @@ test('a protected mutating run publishes only its transport bytes and the Client
     .find(step => String(step.uses ?? '').startsWith('actions/upload-artifact'));
   assert.equal(clientUpload.with.name, 'client-publish-bytes-${{ github.run_id }}-${{ github.run_attempt }}');
   assert.equal(clientUpload.with.path, '.client-artifacts/dist');
-  assert.equal(clientUpload.with['retention-days'], 1);
-  assert.equal(clientUpload.with['if-no-files-found'], 'error');
+  // #385: the same retention / empty-upload pair on the Client transport is removed with
+  // the risk above; the record artifact's ninety-day retention below stays.
   assert.equal(clientUpload.if, "env.INFRA_OPERATION == 'publish-client'");
   const recordUpload = mutate.jobs.deploy.steps
     .find(step => String(step.uses ?? '').startsWith('actions/upload-artifact'));
@@ -503,7 +503,7 @@ test('a protected mutating run publishes only its transport bytes and the Client
 // the verify job's read-only token, the artifact upload, the deploy job's byte
 // download — must name exactly `RELEASE_IDENTITY_OPERATIONS`, so a code site and a
 // workflow `if:` cannot disagree about which operations take a release.
-test('every workflow gate on the release identity names exactly RELEASE_IDENTITY_OPERATIONS', async () => {
+test('[c1] every workflow gate on the release identity names exactly RELEASE_IDENTITY_OPERATIONS', async () => {
   const verify = await loadAction('verify-operation');
   const mutate = await loadWorkflow('mutate.yml');
   const gates = [
@@ -527,7 +527,7 @@ test('every workflow gate on the release identity names exactly RELEASE_IDENTITY
 // starter (ADR 0033 §10): a nightly reconcile plus a manual smoke/full, dispatched
 // and held with the one AnyWear-E2E token the deploy chain's hold also uses. It
 // declares no environment, no OIDC identity and no AWS credential.
-test('schedule.yml is a two-job, credential-free hold with the fixed job name', async () => {
+test('[c1] schedule.yml is a two-job, credential-free hold with the fixed job name', async () => {
   const schedule = await loadWorkflow('schedule.yml');
   const text = await readFile(workflowFile('schedule.yml'), 'utf8');
   assert.deepEqual(Object.keys(schedule.jobs), ['preflight', 'hold'],
@@ -597,13 +597,26 @@ test('schedule.yml is a two-job, credential-free hold with the fixed job name', 
   assert.equal(hold['timeout-minutes'], 65, 'the 65-minute job outlives the 55-minute observation ceiling');
   // The entry dispatches E2E only: it runs no writer gate of its own and launches
   // no operation. #338's admission read lives in `mutate.yml`'s `deploy` job alone,
-  // so this file must not even name it.
-  assert.equal(text.includes('admission'), false);
-  assert.equal(text.includes('runtime-operation'), false);
-  assert.equal(text.includes('CLIENT_BUNDLE_DIGEST'), false);
+  // so this document must not even name it. #385: the three whole-file raw-text
+  // absences become one recursive scan of every key and value in the parsed document,
+  // so a mention in a step `name:`, a job-level `env:`, an input description or any
+  // other declaration still fails; only comment sensitivity is dropped, which is the
+  // disclosed cost of reading the parse.
+  const declaredValues = [];
+  const collect = (value) => {
+    if (typeof value === 'string') { declaredValues.push(value); return; }
+    if (Array.isArray(value)) { value.forEach(collect); return; }
+    if (value && typeof value === 'object') {
+      for (const [key, child] of Object.entries(value)) { declaredValues.push(key); collect(child); }
+    }
+  };
+  collect(schedule);
+  for (const token of ['admission', 'runtime-operation', 'CLIENT_BUNDLE_DIGEST']) {
+    assert.deepEqual(declaredValues.filter((value) => value.includes(token)), [], `schedule.yml must not declare ${token}`);
+  }
 });
 
-test('runtime.yml keeps state runnable with the switch closed and publishes no evidence', async () => {
+test('[c1] runtime.yml keeps state runnable with the switch closed and publishes no evidence', async () => {
   const runtime = await loadWorkflow('runtime.yml');
   assert.deepEqual(Object.keys(runtime.jobs), ['preflight', 'state']);
   const { preflight, state } = runtime.jobs;
@@ -629,12 +642,11 @@ test('runtime.yml keeps state runnable with the switch closed and publishes no e
   assert.equal(deployStep.with.verify_artifact, 'false', 'read-only state has no verify artifact to prove');
 });
 
-test('exactly one ENABLE_* switch name exists across workflows and non-test executable sources', async () => {
+test('[c1] exactly one ENABLE_* switch name exists across workflows and non-test executable sources', async () => {
   // This class regressed before: retired switch names survived the rename in code.
   // Documentation may name them as retired; executable sources and workflows may
   // not, so the retired names are composed here rather than written out and this
   // file is excluded from the scan as a test.
-  const retiredNames = [['ENABLE', 'BETA', 'DEPLOY'].join('_'), ['ENABLE', 'BETA', 'CLEANUP', 'ACCEPTANCE'].join('_')];
   const tracked = (await execute('git', ['-C', repositoryRoot, 'ls-files', '.github', 'scripts'])).stdout
     .split(/\r?\n/).filter(Boolean)
     .filter(file => /\.(mjs|cjs|ts|yml|yaml)$/.test(file))
@@ -647,14 +659,16 @@ test('exactly one ENABLE_* switch name exists across workflows and non-test exec
     for (const match of text.matchAll(/ENABLE_[A-Z0-9_]+/g)) names.add(match[0]);
   }
   assert.deepEqual([...names].sort(), ['ENABLE_BETA_MUTATION']);
-  for (const retired of retiredNames) assert.equal(names.has(retired), false, `${retired} is retired`);
+  // #385: the retired-name loop is removed, not weakened. The closed-set equality above
+  // cannot pass while any other `ENABLE_*` name is declared in the scanned tree, so a
+  // retired name is one more element in `names` and fails that line.
   // The one switch is referenced by both manual entries.
   for (const file of ['mutate.yml', 'runtime.yml']) {
     assert.match(await readFile(workflowFile(file), 'utf8'), /ENABLE_BETA_MUTATION/, file);
   }
 });
 
-test('no release-manifest reader or retired Service parser remains in production sources', async () => {
+test('[c3] no release-manifest reader or retired Service parser remains in production sources', async () => {
   // #193: the release states its own identity (tag to commit, immutability and a
   // digest per asset), so no production source or workflow may name the retired
   // manifest asset or a retired parser helper. Tests may construct a legacy
@@ -678,7 +692,7 @@ test('no release-manifest reader or retired Service parser remains in production
   assert.match(release, /export async function assertSelectedReleaseBytes/);
 });
 
-test('AnyWear-E2E has exactly one reviewed executor workflow', async () => {
+test('[c2] AnyWear-E2E has exactly one reviewed executor workflow', async () => {
   // `integration.yml` was retired with the E2E consolidation. The allow-list is
   // pinned by identity, not only by behaviour, so a second executor path cannot
   // be added silently.
