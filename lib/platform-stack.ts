@@ -19,7 +19,6 @@ import * as snsSubscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import { Construct } from 'constructs';
 import { AsyncRuntime } from './async-runtime';
 import type { ArtifactInputs } from './artifact-inputs';
-import { readIdentityPhase, type IdentityPhase } from './identity-phase';
 import { grantBetaDedicatedRoles } from './beta-role-grants';
 import { StageContract } from './stage-contract';
 import { BASE_EXPORTS } from './base-exports';
@@ -40,7 +39,6 @@ export const API_DISTRIBUTION_IDENTITY = Object.freeze(apiDistributionIdentity);
 export interface PlatformStackProps extends cdk.StackProps {
   stage: string;
   artifactInputs: ArtifactInputs;
-  identityPhase?: IdentityPhase;
   ecrImageRetention?: boolean;
   qWeatherApiHost?: string;
 }
@@ -83,7 +81,6 @@ export class PlatformStack extends cdk.Stack {
     const isNonProd = stage === 'dev' || stage === 'beta';
     const isProd = stage === 'prod';
     const isBeta = stage === 'beta';
-    const identityPhase = readIdentityPhase(props.identityPhase);
     const asyncRuntime = new AsyncRuntime(this, 'AsyncRuntime', {
       stage, production: isProd, retainState: isBeta, runtimePolicy: props.artifactInputs.runtimePolicy,
       ecrImageRetention: props.ecrImageRetention,
@@ -298,11 +295,15 @@ export class PlatformStack extends cdk.Stack {
       stringValue: qWeatherApiHost,
     });
 
+    // The imported stage pipeline role is mutable here: Platform owns its grants.
+    // The retired phase used to make the Beta import immutable so a "retired"
+    // Platform template wrote no policies; the phase is gone (#382), the live Base
+    // was always the mutable `roles-added` shape, and this import must keep
+    // synthesizing that same shape.
     const pipelineRole = iam.Role.fromRoleName(
       this,
       'GitHubActionsPipelineRole',
       `${stage}-github-actions-pipeline-role`,
-      { mutable: stage !== 'beta' || identityPhase !== 'retired' },
     );
     this.wardrobeBucket.grantReadWrite(pipelineRole);
     if (this.clientBucket && this.clientDistribution) {
@@ -437,44 +438,42 @@ export class PlatformStack extends cdk.Stack {
           assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
         });
         this.database.secret?.grantRead(this.lifecycleTaskRole);
-        if (identityPhase !== 'legacy') {
-          this.cleanupTaskRole = new iam.Role(this, 'CleanupTaskRole', {
-            roleName: 'beta-anywear-tester-cleanup-task', assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
-          });
-          this.database.secret?.grantRead(this.cleanupTaskRole);
-          this.cleanupTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
-            actions: ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:ChangeMessageVisibility'],
-            resources: [this.vtoDeadLetterQueue.queueArn, this.autoTaggingDeadLetterQueue.queueArn],
-          }));
-          // Issue #217: the versioned cleanup operation's `cleanupTesterRecords`
-          // deletes each captured user's objects under `wearable-items/<sub>/`
-          // and `base-photos/<sub>/` before it removes their rows; the task
-          // definition already passes `S3_BUCKET_NAME` as the wardrobe bucket.
-          // Issue #311 extends the same run-level cleanup to the VTO result
-          // objects under `outfit-generations/<sub>/` and the VTO staging
-          // objects under `task-attempts/vto/<vto_id>/`, so the grant names the
-          // four prefix patterns `wearable-items/*`, `base-photos/*`,
-          // `outfit-generations/*` and `task-attempts/vto/*`. The statement stays
-          // split: delete is scoped to those four prefixes, while `ListBucket`
-          // sits on the bucket ARN under an `s3:prefix` condition, so a
-          // `ListObjectsV2` for any of the four prefixes is admitted and a
-          // listing outside them is not.
-          this.cleanupTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
-            actions: ['s3:DeleteObject'],
-            resources: [
-              this.wardrobeBucket.arnForObjects('wearable-items/*'),
-              this.wardrobeBucket.arnForObjects('base-photos/*'),
-              this.wardrobeBucket.arnForObjects('outfit-generations/*'),
-              this.wardrobeBucket.arnForObjects('task-attempts/vto/*'),
-            ],
-          }));
-          this.cleanupTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
-            actions: ['s3:ListBucket'],
-            resources: [this.wardrobeBucket.bucketArn],
-            conditions: { StringLike: { 's3:prefix': ['wearable-items/*', 'base-photos/*', 'outfit-generations/*', 'task-attempts/vto/*'] } },
-          }));
-          new cdk.CfnOutput(this, 'CleanupTaskRoleArn', { value: this.cleanupTaskRole.roleArn });
-        }
+        this.cleanupTaskRole = new iam.Role(this, 'CleanupTaskRole', {
+          roleName: 'beta-anywear-tester-cleanup-task', assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
+        });
+        this.database.secret?.grantRead(this.cleanupTaskRole);
+        this.cleanupTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
+          actions: ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:ChangeMessageVisibility'],
+          resources: [this.vtoDeadLetterQueue.queueArn, this.autoTaggingDeadLetterQueue.queueArn],
+        }));
+        // Issue #217: the versioned cleanup operation's `cleanupTesterRecords`
+        // deletes each captured user's objects under `wearable-items/<sub>/`
+        // and `base-photos/<sub>/` before it removes their rows; the task
+        // definition already passes `S3_BUCKET_NAME` as the wardrobe bucket.
+        // Issue #311 extends the same run-level cleanup to the VTO result
+        // objects under `outfit-generations/<sub>/` and the VTO staging
+        // objects under `task-attempts/vto/<vto_id>/`, so the grant names the
+        // four prefix patterns `wearable-items/*`, `base-photos/*`,
+        // `outfit-generations/*` and `task-attempts/vto/*`. The statement stays
+        // split: delete is scoped to those four prefixes, while `ListBucket`
+        // sits on the bucket ARN under an `s3:prefix` condition, so a
+        // `ListObjectsV2` for any of the four prefixes is admitted and a
+        // listing outside them is not.
+        this.cleanupTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
+          actions: ['s3:DeleteObject'],
+          resources: [
+            this.wardrobeBucket.arnForObjects('wearable-items/*'),
+            this.wardrobeBucket.arnForObjects('base-photos/*'),
+            this.wardrobeBucket.arnForObjects('outfit-generations/*'),
+            this.wardrobeBucket.arnForObjects('task-attempts/vto/*'),
+          ],
+        }));
+        this.cleanupTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
+          actions: ['s3:ListBucket'],
+          resources: [this.wardrobeBucket.bucketArn],
+          conditions: { StringLike: { 's3:prefix': ['wearable-items/*', 'base-photos/*', 'outfit-generations/*', 'task-attempts/vto/*'] } },
+        }));
+        new cdk.CfnOutput(this, 'CleanupTaskRoleArn', { value: this.cleanupTaskRole.roleArn });
         this.lifecycleTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
           actions: ['ssm:GetParameter', 'ssm:GetParameters', 'ssm:PutParameter'],
           resources: betaAdmissionParameters.map((parameter) => parameter.parameterArn),
@@ -617,7 +616,7 @@ export class PlatformStack extends cdk.Stack {
           conditions: { ...regionCondition, StringLike: { 'aws:RequestTag/anywear-lifecycle-evidence-run-scope': '?*' } },
         }));
         // These exact grants need a managed policy to fit the role's aggregate inline quota.
-        if (identityPhase !== 'retired') new iam.ManagedPolicy(this, 'BetaPipelineTaskEvidencePolicy', {
+        new iam.ManagedPolicy(this, 'BetaPipelineTaskEvidencePolicy', {
           roles: [pipelineRole],
           statements: [
             new iam.PolicyStatement({
@@ -691,7 +690,7 @@ export class PlatformStack extends cdk.Stack {
       }
     }
 
-    if (stage === 'beta' && identityPhase !== 'legacy') {
+    if (stage === 'beta') {
       grantBetaDedicatedRoles(this, { platform: this, preSignUpLambda: preSignUpLambda!, syncLambda });
     }
 

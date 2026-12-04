@@ -33,10 +33,7 @@ function synthesize(variant: (typeof VARIANTS)[number]) {
     new RuntimeStack(app, variant.stackName, {
       stage: variant.stage,
       env: { account: '650880818323', region: PLATFORM_REGION },
-      platform: (scope: Stack) => platformInputs(scope, {
-        stage: variant.stage,
-        identityPhase: 'legacy',
-      }),
+      platform: (scope: Stack) => platformInputs(scope, { stage: variant.stage }),
     });
     app.synth();
     const manifestText = readFileSync(path.join(outdir, 'manifest.json'), 'utf8');

@@ -27,7 +27,6 @@ import { runSchemaBoundaryGate } from './schema-gate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const RUNTIME_STACK = runtimeStack;
-export const PHASE = 'roles-added';
 // The five template parameters a `deploy-runtime` passes. The first two identify
 // the release, the retained sizing profile comes from the live stack (the reviewed
 // default applies only when the stack has never carried it), and the final pair
@@ -63,18 +62,6 @@ const BOOTSTRAP_PARAMETER = 'ParameterKey=BootstrapVersion,UsePreviousValue=true
 // replacement. Every other resource is reported as a real change.
 export const DECLARED_DIAGNOSTIC_RESOURCE_TYPES = Object.freeze(['AWS::CDK::Metadata']);
 export const DECLARED_DIAGNOSTIC_EXCLUSION = 'declared CDK diagnostic metadata';
-
-export function assertRuntimePhase(operation, env = process.env) {
-  if (!['deploy-runtime', 'stop-runtime'].includes(operation)) {
-    throw new Error(`Runtime operation required; got ${operation}`);
-  }
-  // The live Runtime stack is at the recorded `roles-added` phase. Both other
-  // phases would change the template's cleanup surface, so they fail closed
-  // before any AWS call rather than synthesizing a different stack.
-  if (env.INFRA_IDENTITY_PHASE !== PHASE) {
-    throw new Error(`${operation} requires the recorded live identity phase ${PHASE}; got ${env.INFRA_IDENTITY_PHASE}`);
-  }
-}
 
 export function runtimeChangeSetName(env) {
   const name = `anywear-runtime-${env.GITHUB_RUN_ID}`;
@@ -112,7 +99,7 @@ export function runtimeDeployParameters({ liveParameters = [], deployValues, rel
 }
 
 /** The exact CDK deploy arguments for the Runtime change set. */
-export function runtimeCdkDeployArguments({ parameters, changeSetName, identityPhase, retentionProtection }) {
+export function runtimeCdkDeployArguments({ parameters, changeSetName, retentionProtection }) {
   const keys = Object.keys(parameters).sort();
   if (canonicalJson(keys) !== canonicalJson([...RUNTIME_DEPLOY_PARAMETER_KEYS].sort())) {
     throw new Error('The Runtime deploy must pass exactly the five reviewed parameters');
@@ -128,8 +115,8 @@ export function runtimeCdkDeployArguments({ parameters, changeSetName, identityP
   // makes a dropped parameter fail the deploy instead of inheriting a stale value.
   return ['cdk', 'deploy', RUNTIME_STACK, '--exclusively', '--require-approval', 'never', '--no-execute',
     '--change-set-name', changeSetName,
-    '-c', 'deployScope=runtime', '-c', 'stage=beta', '-c', 'legacyRoleSource=external',
-    '-c', `identityPhase=${identityPhase}`, '-c', `ecrImageRetention=${retentionProtection}`,
+    '-c', 'deployScope=runtime', '-c', 'stage=beta',
+    '-c', `ecrImageRetention=${retentionProtection}`,
     '--previous-parameters=false',
     ...RUNTIME_DEPLOY_PARAMETER_KEYS.flatMap((key) =>
       ['--parameters', `${RUNTIME_STACK}:${key}=${parameters[key]}`])];
@@ -220,8 +207,7 @@ export async function synthesizeRuntimeTemplate(env) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'anywear-runtime-identity-'));
   try {
     synthStage({ repository: ROOT, directory, stage: 'beta', deployScope: 'runtime',
-      inputs: { identityPhase: env.INFRA_IDENTITY_PHASE, ecrImageRetention: env.INFRA_RETENTION_PROTECTION === 'true',
-        legacyRoleSource: 'external' } });
+      inputs: { ecrImageRetention: env.INFRA_RETENTION_PROTECTION === 'true' } });
     const file = path.join(directory, `${RUNTIME_STACK}.template.json`);
     const template = JSON.parse(await readFile(file, 'utf8'));
     return { template, raw_sha256: sha256(canonicalJson(template)), normalised_sha256: canonicalDeployedTemplateHash(template) };
@@ -525,7 +511,6 @@ export async function repairApiOrigin(io, runtime, { timeoutMs = 900_000, interv
 export async function deployRuntime({ io, env, release,
   synthesize = synthesizeRuntimeTemplate, health = readRuntimeHealth, bake = runBakeGate,
   schemaGate = runSchemaBoundaryGate }) {
-  assertRuntimePhase('deploy-runtime', env);
   const base = await describeStack(io, BASE_STACK);
   if (!terminalStackStatuses.has(base?.StackStatus)) {
     throw new Error(`deploy-runtime requires a terminal Base stack; observed ${base?.StackStatus ?? 'unavailable'}`);
@@ -560,7 +545,7 @@ export async function deployRuntime({ io, env, release,
   const changeSetName = runtimeChangeSetName(env);
   await io.deployRuntimeChangeSet({
     parameters, changeSetName,
-    args: runtimeCdkDeployArguments({ parameters, changeSetName, identityPhase: env.INFRA_IDENTITY_PHASE,
+    args: runtimeCdkDeployArguments({ parameters, changeSetName,
       retentionProtection: env.INFRA_RETENTION_PROTECTION }),
   });
   const changeSet = await describeChangeSet(io, RUNTIME_STACK, changeSetName);
@@ -651,7 +636,6 @@ export async function deployRuntime({ io, env, release,
 
 /** `stop-runtime`: delete only the release slice; absent is the accepted no-op. */
 export async function stopRuntime({ io, env }) {
-  assertRuntimePhase('stop-runtime', env);
   const base = await describeStack(io, BASE_STACK);
   if (!terminalStackStatuses.has(base?.StackStatus)) {
     throw new Error(`stop-runtime requires a terminal Base stack; observed ${base?.StackStatus ?? 'unavailable'}`);

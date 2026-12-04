@@ -14,8 +14,6 @@ import { DEPLOYMENT_SQS_DEPTH_ATTRIBUTES } from '../lib/contracts.mjs';
 import runtimePolicies from './fixtures/runtime-policy.json';
 import * as path from 'node:path';
 import type { ArtifactInputs } from '../lib/artifact-inputs';
-import { readIdentityPhase } from '../lib/identity-phase';
-import type { IdentityPhase } from '../lib/identity-phase';
 const artifactInputs: ArtifactInputs = {
   lambdas: {
     'pre-sign-up': { path: path.resolve(__dirname, 'fixtures/placeholder.zip') },
@@ -30,15 +28,19 @@ const root = path.resolve(__dirname, '..');
 // Issue #166 removed the stopped topology: one Base template per stage. Issue
 // #254 moved the Beta API distribution origin from a synthesis argument to the
 // `ApiOriginDomainName` stack parameter, so a Beta synthesis needs no origin input.
-function synthesizePlatform(stage: string, identityPhase?: IdentityPhase): Record<string, any> {
+// Issue #382 removed the identity phase: the Platform stack has one synthesized
+// shape, the one the live Base already has.
+function synthesizePlatform(stage: string): Record<string, any> {
   const app = new cdk.App();
-  const stack = new PlatformStack(app, `AnyWearPlatformStack-${stage}`, { stage, artifactInputs, identityPhase });
+  const stack = new PlatformStack(app, `AnyWearPlatformStack-${stage}`, { stage, artifactInputs });
   return Template.fromStack(stack).toJSON();
 }
 
-function synthesizeFoundation(identityPhase?: IdentityPhase): Record<string, any> {
+function synthesizeFoundation(): Record<string, any> {
   const app = new cdk.App();
-  return Template.fromStack(new FoundationStack(app, 'AnyWearFoundationStack', { identityPhase, legacyRoleSource: 'cdk' })).toJSON();
+  return Template.fromStack(new FoundationStack(app, 'AnyWearFoundationStack', {
+    env: { account: '650880818323', region: 'ap-east-1' },
+  })).toJSON();
 }
 
 function synthesizeBilling(): Record<string, any> {
@@ -183,8 +185,12 @@ describe('Platform safety controls', () => {
         artifactInputs,
         stage: 'beta', env: { account: '650880818323', region: 'ap-east-1' },
       });
+      // Issue #382: the dedicated Beta roles are unconditional in the one
+      // synthesis path, so this assertion selects the pipeline role's policies
+      // explicitly; the runtime role carries its own reviewed reads.
       const policies = Object.values(Template.fromStack(stack).toJSON().Resources)
-        .filter((resource: any) => resource.Type === 'AWS::IAM::Policy') as any[];
+        .filter((resource: any) => resource.Type === 'AWS::IAM::Policy'
+          && resource.Properties.Roles?.includes('beta-github-actions-pipeline-role')) as any[];
       for (const action of readActions) {
         const grants = policies.flatMap((policy) => policy.Properties.PolicyDocument.Statement
           .filter((statement: any) => [statement.Action].flat().includes(action))
@@ -818,25 +824,26 @@ describe('Platform safety controls', () => {
     expect(JSON.stringify(lifecycleResources)).not.toContain('*');
   });
 
-  it('publishes exactly the 35 unconditional Beta stage-contract parameters without duplicates', () => {
+  it('publishes exactly the 36 Beta stage-contract parameters without duplicates', () => {
     const resources = Object.values(synthesizePlatform('beta').Resources) as any[];
     const parameters = resources.filter((resource) => resource.Type === 'AWS::SSM::Parameter');
     const names = parameters.map((parameter) => parameter.Properties.Name);
     expect(new Set(names).size).toBe(names.length);
-    // #213 removed the admission mode parameter: 42 -> 41 published parameters.
-    expect(parameters).toHaveLength(41);
+    // #213 removed the admission mode parameter, #382 made the cleanup role ARN
+    // unconditional: 41 -> 42 published parameters.
+    expect(parameters).toHaveLength(42);
     const stageContract = parameters.filter((parameter) => (
       parameter.Properties.Description?.startsWith('AnyWear-Infra AnyWearRuntimeStack-beta stage contract: ')));
-    expect(stageContract).toHaveLength(35);
+    expect(stageContract).toHaveLength(36);
     expect(stageContract.map((parameter) => parameter.Properties.Name).sort()).toEqual([
       'api_base_url', 'api_security_group_id', 'auto_tagging_dlq_name', 'auto_tagging_dlq_url', 'auto_tagging_queue_arn',
-      'auto_tagging_queue_name', 'auto_tagging_queue_url', 'cloudfront_prefix_list_id', 'database_host',
-      'database_port', 'database_secret_arn', 'ecs_cluster_arn', 'ecs_cluster_name', 'isolated_subnet_ids',
-      'load_balancer_security_group_id', 'one_shot_execution_role_arn', 'one_shot_log_group_arn',
-      'one_shot_log_group_name', 'one_shot_security_group_id', 'operations_topic_arn', 'private_subnet_ids',
-      'public_subnet_ids', 's3_bucket_arn', 'service_repository_arn', 'service_repository_name',
-      'service_repository_uri', 'verification_task_role_arn', 'vlm_config_arn', 'vpc_id', 'vto_dlq_name',
-      'vto_dlq_url', 'vto_queue_arn', 'vto_queue_name', 'vto_queue_url', 'worker_security_group_id',
+      'auto_tagging_queue_name', 'auto_tagging_queue_url', 'cleanup_task_role_arn', 'cloudfront_prefix_list_id',
+      'database_host', 'database_port', 'database_secret_arn', 'ecs_cluster_arn', 'ecs_cluster_name',
+      'isolated_subnet_ids', 'load_balancer_security_group_id', 'one_shot_execution_role_arn',
+      'one_shot_log_group_arn', 'one_shot_log_group_name', 'one_shot_security_group_id', 'operations_topic_arn',
+      'private_subnet_ids', 'public_subnet_ids', 's3_bucket_arn', 'service_repository_arn',
+      'service_repository_name', 'service_repository_uri', 'verification_task_role_arn', 'vlm_config_arn', 'vpc_id',
+      'vto_dlq_name', 'vto_dlq_url', 'vto_queue_arn', 'vto_queue_name', 'vto_queue_url', 'worker_security_group_id',
     ].map((name) => `/anywear/beta/${name}`).sort());
     expect(stageContract.filter((parameter) => parameter.Properties.Type === 'StringList')
       .map((parameter) => parameter.Properties.Name).sort())
@@ -848,11 +855,15 @@ describe('Platform safety controls', () => {
       .toBe('arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/doubao_vlm_config-FEH2DQ');
     expect(stageContract.find((parameter) => parameter.Properties.Name === '/anywear/beta/cloudfront_prefix_list_id')!
       .Properties.Value).toBe('pl-14b2577d');
-    // The cleanup role exists only outside the legacy phase, so neither the role
-    // nor its ARN parameter is in the legacy synth.
+    // The cleanup role and its ARN parameter are unconditional: the one synthesis
+    // path creates both (#382).
     expect(resources.some((resource) => resource.Type === 'AWS::IAM::Role'
-      && resource.Properties.RoleName === 'beta-anywear-tester-cleanup-task')).toBe(false);
-    expect(stageContract.some((parameter) => parameter.Properties.Name === '/anywear/beta/cleanup_task_role_arn')).toBe(false);
+      && resource.Properties.RoleName === 'beta-anywear-tester-cleanup-task')).toBe(true);
+    const cleanup = stageContract.filter((parameter) => parameter.Properties.Name === '/anywear/beta/cleanup_task_role_arn');
+    expect(cleanup).toHaveLength(1);
+    expect(cleanup[0].Properties.Type).toBe('String');
+    expect(cleanup[0].Properties.Value)
+      .toEqual({ 'Fn::GetAtt': [expect.stringMatching(/^CleanupTaskRole[A-F0-9]{8}$/), 'Arn'] });
     // The five reused published names and the one runtime-owned admission
     // parameter keep their existing single resource.
     for (const name of ['cognito_user_pool_id', 'cognito_client_id', 's3_bucket_name', 'qweather_api_host',
@@ -871,25 +882,6 @@ describe('Platform safety controls', () => {
     });
     expect(() => stageContractInputs('prod')).toThrow(/requires explicit vlmConfigArn and cloudFrontPrefixListId/);
     expect(() => stageContractInputs('dev')).toThrow(/requires explicit vlmConfigArn and cloudFrontPrefixListId/);
-  });
-
-  it('publishes the phase-dependent cleanup role ARN only while the identity phase creates the role', () => {
-    {
-      const legacy = Object.values(synthesizePlatform('beta').Resources) as any[];
-      const added = Object.values(synthesizePlatform('beta', 'roles-added').Resources) as any[];
-      const retired = Object.values(synthesizePlatform('beta', 'retired').Resources) as any[];
-      const contract = (resources: any[]) => resources.filter((resource) => resource.Type === 'AWS::SSM::Parameter'
-        && resource.Properties.Description?.startsWith('AnyWear-Infra AnyWearRuntimeStack-beta stage contract: '));
-      expect(contract(legacy)).toHaveLength(35);
-      expect(contract(added)).toHaveLength(36);
-      expect(contract(retired)).toHaveLength(36);
-      for (const resources of [added, retired]) {
-        const cleanup = contract(resources).filter((resource) => resource.Properties.Name === '/anywear/beta/cleanup_task_role_arn');
-        expect(cleanup).toHaveLength(1);
-        expect(cleanup[0].Properties.Type).toBe('String');
-        expect(cleanup[0].Properties.Value).toEqual({ 'Fn::GetAtt': [expect.stringMatching(/^CleanupTaskRole[A-F0-9]{8}$/), 'Arn'] });
-      }
-    }
   });
 
   it('keeps the live one-shot execution-role log-stream grant', () => {
@@ -983,53 +975,39 @@ describe('Platform safety controls', () => {
     });
   });
 
-  it('bootstraps stage roles and excludes E2E from Production trust', () => {
+  // Issue #382: the Dev/Beta/Prod pipeline identities stay outside this
+  // synthesis. Their only adoption path (the `legacyRoleSource=cdk` fixture) is
+  // deleted, so Foundation must neither create nor import them; the reason and the
+  // retirement entry point live in `lib/foundation-stack.ts`.
+  it('never creates the Dev/Beta/Prod pipeline roles', () => {
     const template = synthesizeFoundation();
-    const roles = Object.values(template.Resources).filter(
-      (resource: any) => resource.Type === 'AWS::IAM::Role'
-        && resource.Properties?.RoleName?.endsWith('-github-actions-pipeline-role'),
-    ) as any[];
-    expect(roles).toHaveLength(3);
-    const prod = roles.find((role) => role.Properties.RoleName === 'prod-github-actions-pipeline-role');
-    const beta = roles.find((role) => role.Properties.RoleName === 'beta-github-actions-pipeline-role');
-    const subjects = (role: any): string[] => role.Properties.AssumeRolePolicyDocument.Statement[0]
-      .Condition.StringEquals['token.actions.githubusercontent.com:sub'];
-    // Issue #266 step 24: every trust lists exactly one subject, the
-    // organization owner `anywear-ai@352675702`, with the repository half
-    // (`@<repository id>`) unchanged from the transfer-window list.
-    const subject = (repository: string, id: number, stage: string): string =>
-      `repo:anywear-ai@352675702/${repository}@${id}:environment:${stage}`;
-    expect(subjects(beta)).toHaveLength(3);
-    expect(subjects(beta)).toEqual([
-      subject('AnyWear-Service', 1158460323, 'beta'),
-      subject('AnyWear-E2E', 1317091305, 'beta'),
-      subject('AnyWear-Client', 1176104200, 'beta'),
+    const namedRoles = (Object.values(template.Resources) as any[])
+      .filter((resource) => resource.Type === 'AWS::IAM::Role' && typeof resource.Properties?.RoleName === 'string')
+      .map((resource) => resource.Properties.RoleName as string)
+      .sort();
+    expect(namedRoles.filter((name) => name.endsWith('-github-actions-pipeline-role'))).toEqual([]);
+    // The six dedicated Beta identities are the only named role trusts this stack
+    // owns; the CDK OIDC custom-resource role stays unnamed.
+    expect(namedRoles).toEqual([
+      'beta-client-publish-role',
+      'beta-e2e-qualification-role',
+      'beta-infra-deploy-role',
+      'beta-infra-runtime-role',
+      'beta-service-artifact-role',
+      'beta-service-data-role',
     ]);
-    expect(subjects(prod)).toEqual([subject('AnyWear-Service', 1158460323, 'prod')]);
-
-    const policies = Object.values(template.Resources).filter(
-      (resource: any) => resource.Type === 'AWS::IAM::Policy',
-    ) as any[];
-    const devPolicy = JSON.stringify(policies.find((policy) => (
-      JSON.stringify(policy.Properties.PolicyDocument.Statement).includes('secretsmanager:GetSecretValue')
-      && JSON.stringify(policy).includes('/anywear/dev/cloudfront_origin_header-*')
-    )));
-    expect(devPolicy).toContain('/anywear/dev/qweather_api_key-*');
-    expect(devPolicy).toContain('/anywear/dev/cloudfront_origin_header-*');
   });
 
   // Issue #266 step 24: every role trust carries exactly one subject, the
   // organization owner `anywear-ai@352675702`, with the repository half
   // (`@<repository id>`) unchanged from the step-8 transfer-window list. The
   // personal owner `git-malu@11473072` no longer authorizes any repository.
-  it('trusts only the new owner subject on all nine synthesized role trusts', () => {
-    const template = synthesizeFoundation('roles-added');
+  it('trusts only the new owner subject on all six synthesized role trusts', () => {
+    const template = synthesizeFoundation();
     const subjectsOf = (roleName: string): string[] => {
       const role = (Object.values(template.Resources) as any[]).find((resource) => (
         resource.Type === 'AWS::IAM::Role' && resource.Properties?.RoleName === roleName));
       expect(role).toBeDefined();
-      // A dedicated role binds its single subject as a string; a legacy role
-      // keeps the array form. Normalize both to the trusted set.
       return [role.Properties.AssumeRolePolicyDocument.Statement[0]
         .Condition.StringEquals['token.actions.githubusercontent.com:sub']].flat();
     };
@@ -1038,9 +1016,7 @@ describe('Platform safety controls', () => {
     // The six dedicated Beta identities, each bound to its one repository id.
     // Issue #344: `beta-client-publish-role`'s trust moved to the Infra environment
     // with the publication; the role's grants are unchanged and the Client holds no
-    // AWS principal. The legacy Beta pipeline trust below keeps its Client subject:
-    // that fixture is the Service source's `beta-github-actions-pipeline-role`, which
-    // is outside this issue.
+    // AWS principal.
     const dedicated: Record<string, string> = {
       'beta-infra-deploy-role': subject('AnyWear-Infra', 1409047265, 'beta'),
       'beta-infra-runtime-role': subject('AnyWear-Infra', 1409047265, 'beta'),
@@ -1049,38 +1025,15 @@ describe('Platform safety controls', () => {
       'beta-client-publish-role': subject('AnyWear-Infra', 1409047265, 'beta'),
       'beta-e2e-qualification-role': subject('AnyWear-E2E', 1317091305, 'beta'),
     };
-    // The three legacy pipeline identities keep their exact subject sets.
-    const legacy: Record<string, string[]> = {
-      'dev-github-actions-pipeline-role': [
-        subject('AnyWear-Service', 1158460323, 'dev'),
-        subject('AnyWear-E2E', 1317091305, 'dev'),
-      ],
-      'beta-github-actions-pipeline-role': [
-        subject('AnyWear-Service', 1158460323, 'beta'),
-        subject('AnyWear-E2E', 1317091305, 'beta'),
-        subject('AnyWear-Client', 1176104200, 'beta'),
-      ],
-      'prod-github-actions-pipeline-role': [subject('AnyWear-Service', 1158460323, 'prod')],
-    };
     for (const [roleName, expected] of Object.entries(dedicated)) {
       expect(subjectsOf(roleName)).toEqual([expected]);
     }
-    for (const [roleName, expected] of Object.entries(legacy)) {
-      expect(subjectsOf(roleName)).toEqual(expected);
-    }
     // No trust lists a second subject or the retired personal owner.
-    for (const roleName of [...Object.keys(dedicated), ...Object.keys(legacy)]) {
+    for (const roleName of Object.keys(dedicated)) {
       const subjects = subjectsOf(roleName);
       expect(subjects.every((value) => /^repo:anywear-ai@352675702\//.test(value))).toBe(true);
       expect(new Set(subjects).size).toBe(subjects.length);
     }
-    // The retired phase still trusts no repository, including the new owner.
-    const retired = synthesizeFoundation('retired');
-    const retiredBeta = (Object.values(retired.Resources) as any[]).find((resource) => (
-      resource.Type === 'AWS::IAM::Role' && resource.Properties?.RoleName === 'beta-github-actions-pipeline-role'));
-    expect(retiredBeta.Properties.AssumeRolePolicyDocument.Statement[0]
-      .Condition.StringEquals['token.actions.githubusercontent.com:sub'])
-      .toEqual(['anywear:retired:beta-github-actions-pipeline-role']);
   });
 });
 
@@ -1097,52 +1050,62 @@ describe('Explicit infrastructure identity cutover', () => {
   const actionsFor = (template: any, name: string): string[] => grantsFor(template, name).flatMap((statement) =>
     [statement.Action].flat());
 
-  it('fails closed for unknown phases and defaults to legacy', () => {
-    expect(readIdentityPhase(undefined)).toBe('legacy');
-    for (const value of [null, '', true, 'production', 'cutover']) expect(() => readIdentityPhase(value)).toThrow();
+  // Issue #382: a stale caller must fail in synthesis instead of being mapped to
+  // the one remaining shape. Both deleted context keys are refused by
+  // `bin/infra.js` before a template is written, in the #133 style.
+  it.each([
+    ['identityPhase', 'legacy', 'identityPhase was removed'],
+    ['identityPhase', 'retired', 'identityPhase was removed'],
+    ['legacyRoleSource', 'external', 'legacyRoleSource was removed'],
+    ['legacyRoleSource', 'cdk', 'legacyRoleSource was removed'],
+  ])('refuses the removed synthesis context %s=%s before writing a template', (key, value, message) => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'anywear-stale-context-'));
+    try {
+      let failure: any;
+      try {
+        execFileSync(process.execPath, [path.join(root, 'bin', 'infra.js')], {
+          cwd: root, stdio: 'pipe', timeout: 120_000,
+          env: { ...process.env, CDK_CONTEXT_JSON: JSON.stringify({ deployScope: 'egress', [key]: value }),
+            CDK_OUTDIR: directory, CDK_DEFAULT_ACCOUNT: '650880818323', CDK_DEFAULT_REGION: 'ap-east-1',
+            BILLING_REGION: 'us-east-1' },
+        });
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toBeDefined();
+      expect(failure.status).not.toBe(0);
+      expect(`${failure.stderr}${failure.stdout}`).toContain(message);
+      expect(readdirSync(directory).filter((file) => file.endsWith('.template.json'))).toEqual([]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+    }
   });
 
-  it('adds policies while retaining every legacy Beta resource and output', () => {
-    const legacy = synthesizePlatform('beta');
-    const added = synthesizePlatform('beta', 'roles-added');
-    for (const [id, resource] of Object.entries(legacy.Resources)) expect(added.Resources[id]).toEqual(resource);
-    for (const [key, value] of Object.entries(legacy.Outputs)) expect(added.Outputs[key]).toEqual(value);
-    expect(Object.keys(added.Outputs).filter(key => !legacy.Outputs[key])).toEqual(['CleanupTaskRoleArn']);
-    const newResources = Object.entries(added.Resources).filter(([id]) => !legacy.Resources[id]);
-    expect(newResources).toHaveLength(8);
-    expect(newResources.filter(([, resource]: [string, any]) => resource.Type === 'AWS::IAM::Policy')).toHaveLength(6);
-    const cleanup = newResources.find(([, resource]: [string, any]) => resource.Type === 'AWS::IAM::Role')![1] as any;
-    expect(cleanup.Properties.RoleName).toBe('beta-anywear-tester-cleanup-task');
-    const cleanupParameter = newResources
-      .filter(([, resource]: [string, any]) => resource.Type === 'AWS::SSM::Parameter') as [string, any][];
+  it('synthesizes the cleanup role and its stage-contract parameter once', () => {
+    const template = synthesizePlatform('beta');
+    const resources = Object.values(template.Resources) as any[];
+    const cleanupRole = resources.filter((resource) => resource.Type === 'AWS::IAM::Role'
+      && resource.Properties.RoleName === 'beta-anywear-tester-cleanup-task');
+    expect(cleanupRole).toHaveLength(1);
+    expect(template.Outputs.CleanupTaskRoleArn).toBeDefined();
+    const cleanupParameter = resources.filter((resource) => resource.Type === 'AWS::SSM::Parameter'
+      && resource.Properties.Name === '/anywear/beta/cleanup_task_role_arn');
     expect(cleanupParameter).toHaveLength(1);
-    expect(cleanupParameter[0][1].Properties.Name).toBe('/anywear/beta/cleanup_task_role_arn');
-    expect(cleanupParameter[0][1].Properties.Description).toBe(
+    // The deployed description keeps its historical sentence: changing it would
+    // change the Platform template, and #382 must leave the bytes identical.
+    expect(cleanupParameter[0].Properties.Description).toBe(
       'AnyWear-Infra AnyWearRuntimeStack-beta stage contract: dedicated cleanup task role ARN, '
         + 'published only while the identity phase creates it');
-  });
-
-  it('keeps the old Beta role identity but removes its trust and template-owned grants only at retirement', () => {
-    const before = synthesizeFoundation('roles-added');
-    const retired = synthesizeFoundation('retired');
-    const roleId = Object.entries(before.Resources).find(([, resource]: [string, any]) =>
-      resource.Type === 'AWS::IAM::Role' && resource.Properties.RoleName === 'beta-github-actions-pipeline-role')![0];
-    expect(retired.Resources[roleId].Properties.RoleName).toBe('beta-github-actions-pipeline-role');
-    expect(retired.Resources[roleId].Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringEquals
-      ['token.actions.githubusercontent.com:sub']).toEqual(['anywear:retired:beta-github-actions-pipeline-role']);
-    for (const [id, resource] of Object.entries(before.Resources) as [string, any][]) {
-      if (resource.Type === 'AWS::IAM::Role' && ['dev', 'prod'].some((stage) =>
-        resource.Properties.RoleName === `${stage}-github-actions-pipeline-role`)) expect(retired.Resources[id]).toEqual(resource);
-    }
-    expect(pipelinePolicies(synthesizePlatform('beta', 'retired'), 'beta')).toHaveLength(0);
-    for (const stage of ['dev', 'prod']) {
-      expect(synthesizePlatform(stage, 'retired')).toEqual(synthesizePlatform(stage, 'legacy'));
-    }
+    // The role's own policy and the six dedicated-role policies are the only
+    // resources the removed phase used to add.
+    const cleanupGrants = resources.filter((resource) => resource.Type === 'AWS::IAM::Policy'
+      && JSON.stringify(resource.Properties.Roles).includes('CleanupTaskRole'));
+    expect(cleanupGrants).toHaveLength(1);
   });
 
   it('separates artifact, data, Client, runtime and qualification capabilities', () => {
-    const template = synthesizePlatform('beta', 'roles-added');
-    const artifactActions = actionsFor(synthesizeFoundation('roles-added'), 'service-artifact');
+    const template = synthesizePlatform('beta');
+    const artifactActions = actionsFor(synthesizeFoundation(), 'service-artifact');
     expect(artifactActions).toContain('ecr:PutImage');
     expect(artifactActions.every((action) => action.startsWith('ecr:'))).toBe(true);
     for (const name of ['service-artifact', 'service-data', 'client-publish', 'e2e-qualification', 'infra-runtime']) {
@@ -1321,7 +1284,7 @@ describe('Explicit infrastructure identity cutover', () => {
     const env = { account: '650880818323', region: 'ap-east-1' };
     const app = new cdk.App({ context: cdkConfig.context });
     const template = Template.fromStack(new PlatformStack(app, 'AnyWearPlatformStack-beta', {
-      stage: 'beta', env, identityPhase: 'roles-added', artifactInputs,
+      stage: 'beta', env, artifactInputs,
     })).toJSON();
     const resolvePolicyArn = (value: any): any => {
       if (Array.isArray(value)) return value.map(resolvePolicyArn);
@@ -1381,7 +1344,7 @@ describe('Explicit infrastructure identity cutover', () => {
   });
 
   it('grants the cleanup task role exactly the #217 wardrobe-object statements and no Cognito action', () => {
-    const template = synthesizePlatform('beta', 'roles-added');
+    const template = synthesizePlatform('beta');
     const [roleId] = (Object.entries(template.Resources) as [string, any][]).find(([, resource]) => (
       resource.Type === 'AWS::IAM::Role' && resource.Properties.RoleName === 'beta-anywear-tester-cleanup-task'))!;
     expect(roleId).toMatch(/^CleanupTaskRole[A-F0-9]{8}$/);
@@ -1419,20 +1382,16 @@ describe('Explicit infrastructure identity cutover', () => {
       ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:ChangeMessageVisibility']);
     expect(statements[1].Resource.map((resource: any) => template.Resources[resource['Fn::GetAtt'][0]]
       .Properties.QueueName).sort()).toEqual(['beta-anywear-auto-tagging-dlq', 'beta-anywear-vto-dlq']);
-    // The fixed cleanup task role carries no Cognito action (nor SSM), at every
-    // phase that creates it.
-    for (const phase of ['roles-added', 'retired'] as const) {
-      const phased = synthesizePlatform('beta', phase);
-      const phasedRole = (Object.entries(phased.Resources) as [string, any][]).find(([, resource]) => (
-        resource.Type === 'AWS::IAM::Role' && resource.Properties.RoleName === 'beta-anywear-tester-cleanup-task'))![0];
-      const phasedPolicies = (Object.values(phased.Resources) as any[]).filter((resource) => (
-        resource.Type === 'AWS::IAM::Policy'
-          && JSON.stringify(resource.Properties.Roles) === JSON.stringify([{ Ref: phasedRole }])));
-      expect(phasedPolicies).toHaveLength(1);
-      expect(JSON.stringify(phasedPolicies[0])).not.toContain('cognito-idp:');
-      expect(JSON.stringify(phasedPolicies[0])).not.toContain('cognito:');
-      expect(JSON.stringify(phasedPolicies[0])).not.toContain('ssm:');
-    }
+    // The fixed cleanup task role carries no Cognito action and no SSM statement.
+    const phasedRole = (Object.entries(template.Resources) as [string, any][]).find(([, resource]) => (
+      resource.Type === 'AWS::IAM::Role' && resource.Properties.RoleName === 'beta-anywear-tester-cleanup-task'))![0];
+    const phasedPolicies = (Object.values(template.Resources) as any[]).filter((resource) => (
+      resource.Type === 'AWS::IAM::Policy'
+        && JSON.stringify(resource.Properties.Roles) === JSON.stringify([{ Ref: phasedRole }])));
+    expect(phasedPolicies).toHaveLength(1);
+    expect(JSON.stringify(phasedPolicies[0])).not.toContain('cognito-idp:');
+    expect(JSON.stringify(phasedPolicies[0])).not.toContain('cognito:');
+    expect(JSON.stringify(phasedPolicies[0])).not.toContain('ssm:');
   });
 
   // Issue #321: the `rearm-object-deletion` one-shot runs on the existing lifecycle
@@ -1444,7 +1403,7 @@ describe('Explicit infrastructure identity cutover', () => {
   // no `s3:prefix`; a conditioned grant would deny the probe. The two statements are
   // added to the four the role already carried.
   it('grants the lifecycle task exactly the re-arm wardrobe-bucket statements', () => {
-    const template = synthesizePlatform('beta', 'roles-added');
+    const template = synthesizePlatform('beta');
     const [roleId] = (Object.entries(template.Resources) as [string, any][]).find(([, resource]) => (
       resource.Type === 'AWS::IAM::Role' && resource.Properties.RoleName === 'beta-anywear-lifecycle-task'))!;
     expect(roleId).toMatch(/^LifecycleTaskRole[A-F0-9]{8}$/);
@@ -1501,7 +1460,7 @@ describe('Explicit infrastructure identity cutover', () => {
   });
 
   it('grants the E2E qualification role exactly the #217 read-only CloudTrail lookup', () => {
-    const template = synthesizePlatform('beta', 'roles-added');
+    const template = synthesizePlatform('beta');
     const e2ePolicies = (Object.entries(template.Resources) as [string, any][]).filter(([, resource]) => (
       resource.Type === 'AWS::IAM::Policy'
         && JSON.stringify(resource.Properties.Roles) === JSON.stringify(['beta-e2e-qualification-role'])));
@@ -1527,7 +1486,7 @@ describe('Explicit infrastructure identity cutover', () => {
   });
 
   it('constrains CDK assumption to the reviewed bootstrap roles and regions', () => {
-    const foundation = synthesizeFoundation('roles-added');
+    const foundation = synthesizeFoundation();
     const statements = (Object.values(foundation.Resources) as any[]).filter((resource) => resource.Type === 'AWS::IAM::Policy')
       .flatMap((resource) => resource.Properties.PolicyDocument.Statement);
     const assumptions = statements.filter((statement) => [statement.Action].flat().includes('sts:AssumeRole'));
@@ -1543,10 +1502,10 @@ describe('Explicit infrastructure identity cutover', () => {
     const env = { account: '650880818323', region: 'ap-east-1' };
     const app = new cdk.App({ context: cdkConfig.context });
     const foundationStack = new FoundationStack(app, 'AnyWearFoundationStack', {
-      env, identityPhase: 'roles-added', legacyRoleSource: 'cdk',
+      env,
     });
     const platformStack = new PlatformStack(app, 'AnyWearPlatformStack-beta', {
-      stage: 'beta', env, identityPhase: 'roles-added', artifactInputs,
+      stage: 'beta', env, artifactInputs,
     });
     const foundation = Template.fromStack(foundationStack).toJSON();
     const platform = Template.fromStack(platformStack).toJSON();
@@ -1665,8 +1624,8 @@ describe('Disposable Beta Egress stack', () => {
     try {
       execFileSync(process.execPath, [path.join(root, 'bin', 'infra.js')], {
         cwd: root, stdio: 'pipe', timeout: 120_000,
-        env: { ...process.env, CDK_CONTEXT_JSON: JSON.stringify({ deployScope: 'egress', identityPhase: 'retired',
-          legacyRoleSource: 'external', ecrImageRetention: 'true' }), CDK_OUTDIR: directory,
+        env: { ...process.env, CDK_CONTEXT_JSON: JSON.stringify({ deployScope: 'egress',
+          ecrImageRetention: 'true' }), CDK_OUTDIR: directory,
           CDK_DEFAULT_ACCOUNT: '650880818323', CDK_DEFAULT_REGION: 'ap-east-1', BILLING_REGION: 'us-east-1' },
       });
       const files = readdirSync(directory).filter((file) => file.endsWith('.template.json')).sort();
@@ -1704,11 +1663,11 @@ describe('Issue #166 runtime-role CloudFormation read surface', () => {
     const env = { account: '650880818323', region: 'ap-east-1' };
     const foundationApp = new cdk.App();
     const foundation = Template.fromStack(new FoundationStack(foundationApp, 'AnyWearFoundationStack', {
-      env, identityPhase: 'retired', legacyRoleSource: 'cdk',
+      env,
     })).toJSON();
     const baseApp = new cdk.App();
     const base = Template.fromStack(new PlatformStack(baseApp, 'AnyWearPlatformStack-beta', {
-      stage: 'beta', env, identityPhase: 'retired', artifactInputs,
+      stage: 'beta', env, artifactInputs,
     })).toJSON();
     return { foundation, base };
   }

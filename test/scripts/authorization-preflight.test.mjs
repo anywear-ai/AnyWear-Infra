@@ -17,7 +17,7 @@ const operationEnvironment = (operation, workflow = 'mutate') => ({ GITHUB_REPOS
   GITHUB_EVENT_NAME: 'workflow_dispatch',
   GITHUB_WORKFLOW_REF: `git-malu/AnyWear-Infra/.github/workflows/${workflow}.yml@refs/heads/main`,
   GITHUB_RUN_ID: '39100318242', GITHUB_RUN_ATTEMPT: '1', ENABLE_BETA_MUTATION: 'true',
-  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', INFRA_IDENTITY_PHASE: 'retired',
+  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', INFRA_IDENTITY_PHASE: 'roles-added',
   INFRA_RETENTION_PROTECTION: 'true', INFRA_OPERATION: operation, TESTER_EMAILS: '[]',
   // #226: every dispatch in this file is a human's, so the deploy chain's context
   // stays at the workflow defaults.
@@ -85,9 +85,12 @@ test('the plan comes from the reviewed reads table and the runtime session polic
 test('the runtime plan keeps the reviewed resource forms', () => {
   const plan = simulationRequests('runtime', operationEnvironment('migrate'));
   const ssm = plan.find((request) => request.pair === 'ssm/get-parameters');
-  assert.equal(ssm.resources.length, 38);
+  // #382: the 36 contract names are all unconditional, plus the tester allowlist
+  // and the two retired record names the runtime role still tolerates reading.
+  assert.equal(ssm.resources.length, 39);
   assert.ok(ssm.resources.includes('arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/tester_allowlist'));
   assert.ok(ssm.resources.includes('arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/api_base_url'));
+  assert.ok(ssm.resources.includes('arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/cleanup_task_role_arn'));
   const lambda = plan.find((request) => request.pair === 'lambda/get-function');
   assert.ok(lambda.resources.includes('arn:aws:lambda:ap-east-1:650880818323:function:AnyWearPlatformStack-beta-*'));
   const egress = 'arn:aws:cloudformation:ap-east-1:650880818323:stack/AnyWearEgressStack-beta/*';

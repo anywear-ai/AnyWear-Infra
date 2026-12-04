@@ -12,7 +12,6 @@ import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import { Construct } from 'constructs';
 import {
-  STAGE_CONTRACT_CONDITIONAL_PARAMETERS,
   STAGE_CONTRACT_PARAMETERS,
   STAGE_CONTRACT_STAGE,
   stageContractSchemaHash,
@@ -21,7 +20,6 @@ import {
 } from './contracts.mjs';
 
 export type Stage = 'beta' | 'prod';
-export type IdentityPhase = 'legacy' | 'roles-added' | 'retired';
 
 /**
  * `IDatabaseCluster` omits the attached secret even though the imported
@@ -42,24 +40,18 @@ const ZONES = ['ap-east-1a', 'ap-east-1b'];
  * `/anywear/<stage>/`; `output` is the exact `PublishOutput...` name the
  * historical reference-form baseline read before the SSM conversion. `index`
  * is set when the value was one element of a published `StringList` parameter.
- * `publication` records the phase-aware rule: the eight cleanup fixtures that
- * exist in every Platform phase are `always`; the cleanup task role exists only
- * at `identityPhase !== 'legacy'`. Values without `publication` are the reads
- * that exist in every phase, including the unconditional `api_base_url` the
- * Base stack publishes for the Client-facing API endpoint.
+ * Every definition is published in every Beta environment variant: the identity
+ * phase that once made the cleanup task role conditional is gone (#382).
  */
-export type PlatformPublication = 'always' | 'non-legacy';
 export type PlatformReference = {
   readonly parameter: string;
   readonly kind: 'String';
   readonly output?: string;
-  readonly publication?: PlatformPublication;
 } | {
   readonly parameter: string;
   readonly kind: 'List';
   readonly index: number;
   readonly output: string;
-  readonly publication?: PlatformPublication;
 };
 
 /**
@@ -193,42 +185,41 @@ export const PLATFORM_REFERENCES = {
   // The #86 cleanup-fixture identities. They identify the one-shot execution
   // surface (three IAM roles, the one-shot log group and its security group)
   // plus the cluster ARN and the two DLQ URLs the cleanup state machine passes
-  // to its tasks. Platform publishes eight of them in every phase; the cleanup
-  // task role exists only at `identityPhase !== 'legacy'`.
+  // to its tasks. Platform publishes all eight, including the cleanup task role.
   cleanupTaskRoleArn: {
-    parameter: 'cleanup_task_role_arn', kind: 'String', publication: 'non-legacy',
+    parameter: 'cleanup_task_role_arn', kind: 'String',
     output: 'PublishOutputFnGetAttCleanupTaskRoleF315C2CAArn2EB4E994',
   },
   verificationTaskRoleArn: {
-    parameter: 'verification_task_role_arn', kind: 'String', publication: 'always',
+    parameter: 'verification_task_role_arn', kind: 'String',
     output: 'PublishOutputFnGetAttVerificationTaskRoleF6CF2A5DArnB22041FB',
   },
   oneShotExecutionRoleArn: {
-    parameter: 'one_shot_execution_role_arn', kind: 'String', publication: 'always',
+    parameter: 'one_shot_execution_role_arn', kind: 'String',
     output: 'PublishOutputFnGetAttOneShotExecutionRoleE1BB48E7Arn39CA2DDF',
   },
   oneShotLogGroupArn: {
-    parameter: 'one_shot_log_group_arn', kind: 'String', publication: 'always',
+    parameter: 'one_shot_log_group_arn', kind: 'String',
     output: 'PublishOutputFnGetAttOneShotLogGroup31A8D153Arn0ADD13BC',
   },
   oneShotLogGroupName: {
-    parameter: 'one_shot_log_group_name', kind: 'String', publication: 'always',
+    parameter: 'one_shot_log_group_name', kind: 'String',
     output: 'PublishOutputRefOneShotLogGroup31A8D153831F5076',
   },
   oneShotSecurityGroupId: {
-    parameter: 'one_shot_security_group_id', kind: 'String', publication: 'always',
+    parameter: 'one_shot_security_group_id', kind: 'String',
     output: 'PublishOutputFnGetAttOneShotSecurityGroup6BBA5E34GroupIdB64CCD4A',
   },
   clusterArn: {
-    parameter: 'ecs_cluster_arn', kind: 'String', publication: 'always',
+    parameter: 'ecs_cluster_arn', kind: 'String',
     output: 'PublishOutputFnGetAttClusterEB0386A7Arn0CAA3DA3',
   },
   vtoDeadLetterQueueUrl: {
-    parameter: 'vto_dlq_url', kind: 'String', publication: 'always',
+    parameter: 'vto_dlq_url', kind: 'String',
     output: 'PublishOutputRefAsyncRuntimeVtoDeadLetterQueueE526C0CEC16C2935',
   },
   autoTaggingDeadLetterQueueUrl: {
-    parameter: 'auto_tagging_dlq_url', kind: 'String', publication: 'always',
+    parameter: 'auto_tagging_dlq_url', kind: 'String',
     output: 'PublishOutputRefAsyncRuntimeAutoTaggingDeadLetterQueueD5D55868858C7817',
   },
 } as const satisfies Record<string, PlatformReference>;
@@ -242,9 +233,8 @@ export const REUSED_PARAMETER_NAMES = [
 ] as const;
 
 /**
- * The typed stage-base contract from `lib/contracts.mjs`: 36 definitions (35
- * published in every Beta identity phase plus the phase-conditional
- * `cleanup_task_role_arn`).
+ * The typed stage-base contract from `lib/contracts.mjs`: 36 definitions, all
+ * published in every Beta environment variant.
  *
  * The contract names the Beta stage (`/anywear/beta/...`) and imports no CDK
  * module; the Service app is the producer of its own `CfnParameter`s.
@@ -253,19 +243,14 @@ export const REUSED_PARAMETER_NAMES = [
  */
 const STAGE_CONTRACT_DEFINITIONS = stageParameters();
 const STAGE_CONTRACT_NAME_SET = new Set(STAGE_CONTRACT_DEFINITIONS.map((definition) => definition.name));
-const CONDITIONAL_STAGE_CONTRACT_NAMES = new Set(STAGE_CONTRACT_DEFINITIONS
-  .filter((definition) => STAGE_CONTRACT_CONDITIONAL_PARAMETERS.includes(definition.parameter))
-  .map((definition) => definition.name));
 
 // The app declares its own parameters, so the contract surface is a build-time
 // invariant: a contract change that removes, renames or reclassifies a definition
 // must fail here instead of silently dropping a stage-base read.
 if (STAGE_CONTRACT_DEFINITIONS.length !== 36
-  || STAGE_CONTRACT_PARAMETERS.length !== 35
-  || STAGE_CONTRACT_CONDITIONAL_PARAMETERS.length !== 1
-  || CONDITIONAL_STAGE_CONTRACT_NAMES.size !== 1
+  || STAGE_CONTRACT_PARAMETERS.length !== 36
   || STAGE_CONTRACT_NAME_SET.size !== 36) {
-  throw new Error('The lib/contracts.mjs surface is not the reviewed 36/35/1 contract');
+  throw new Error('The lib/contracts.mjs surface is not the reviewed 36-name contract');
 }
 
 /** The 36 contract definitions plus the four reused Platform names. */
@@ -306,7 +291,6 @@ export const STAGE_CONTRACT_PARAMETER_NAMES: readonly string[] = [
 
 export interface PlatformInputsProps {
   stage: Stage;
-  identityPhase: IdentityPhase;
 }
 
 /**
@@ -314,10 +298,10 @@ export interface PlatformInputsProps {
  *
  * Every value is a `<stage>`-scoped SSM parameter published by the Base stack,
  * which CloudFormation resolves at deploy time; the release slice keeps no weak
- * `Fn::GetStackOutput` read. Cleanup-only values are declared only at the
- * `roles-added`/`retired` identity phases, matching the Base publication's
- * phase rules. The Runtime stack exists only while the environment runs, so
- * there is no stopped variant.
+ * `Fn::GetStackOutput` read. All cleanup values are declared unconditionally: the
+ * one synthesis path creates the cleanup task role and every other fixture. The
+ * Runtime stack exists only while the environment runs, so there is no stopped
+ * variant.
  */
 export interface PlatformInputs {
   stage: Stage;
@@ -347,11 +331,11 @@ export interface PlatformInputs {
    * its NAT route, so the value is the imported VPC's private subnets.
    */
   cleanupSubnets: ec2.ISubnet[];
-  cleanupTaskRole?: iam.IRole;
-  verificationTaskRole?: iam.IRole;
-  oneShotExecutionRole?: iam.IRole;
-  oneShotLogGroup?: logs.ILogGroup;
-  oneShotSecurityGroup?: ec2.ISecurityGroup;
+  cleanupTaskRole: iam.IRole;
+  verificationTaskRole: iam.IRole;
+  oneShotExecutionRole: iam.IRole;
+  oneShotLogGroup: logs.ILogGroup;
+  oneShotSecurityGroup: ec2.ISecurityGroup;
 }
 
 /** The full `/anywear/<stage>/...` name of a stage-base parameter. */
@@ -384,23 +368,10 @@ function importedLogGroup(scope: Construct, id: string, arn: string, name: strin
 
 export function platformInputs(scope: Construct, props: PlatformInputsProps): PlatformInputs {
   const stage = props.stage;
-  const phaseHasCleanupRoles = props.identityPhase !== 'legacy';
-  // The package owns the publication rule: the conditional cleanup task role
-  // exists only while the identity phase creates it, and the four reused names
-  // were published before the contract.
-  const publishedStageNames = new Set([
-    ...STAGE_CONTRACT_DEFINITIONS
-      .filter((definition) => phaseHasCleanupRoles || !CONDITIONAL_STAGE_CONTRACT_NAMES.has(definition.name))
-      .map((definition) => definition.name),
-    ...REUSED_PARAMETER_NAMES,
-  ]);
   /** A stage-base value resolved by CloudFormation from `/anywear/<stage>/...`. */
   const read = (reference: PlatformReference): string => {
     const definition = STAGE_INPUT_DEFINITIONS.get(reference.parameter);
     if (!definition) throw new Error(`Unknown stage-base parameter ${reference.parameter}`);
-    if (!publishedStageNames.has(definition.name)) {
-      throw new Error(`Stage-base parameter ${reference.parameter} is not published at ${props.identityPhase}`);
-    }
     // The absolute name is the package's Beta name; another stage keeps the same
     // reviewed suffix under its own `/anywear/<stage>/...` prefix.
     const parameterName = stage === STAGE_CONTRACT_STAGE
@@ -463,20 +434,16 @@ export function platformInputs(scope: Construct, props: PlatformInputsProps): Pl
     PLATFORM_REFERENCES.vtoDeadLetterQueueName, PLATFORM_REFERENCES.vtoDeadLetterQueueUrl);
   const autoTaggingDeadLetterQueue = deadLetterQueue('PlatformAutoTaggingDeadLetterQueue',
     PLATFORM_REFERENCES.autoTaggingDeadLetterQueueName, PLATFORM_REFERENCES.autoTaggingDeadLetterQueueUrl);
-  // These eight cleanup fixtures exist in every Platform phase. Their values
-  // are consumed only by CleanupOperation, but the parameters are declared at
-  // every identity phase to match the reviewed publication rule.
+  // These eight cleanup fixtures are unconditional stage-base parameters. Their
+  // values are consumed only by CleanupOperation, but the parameters are declared
+  // by every Base synthesis because the publication rule has one shape (#382).
   const verificationTaskRoleArn = read(PLATFORM_REFERENCES.verificationTaskRoleArn);
   const oneShotExecutionRoleArn = read(PLATFORM_REFERENCES.oneShotExecutionRoleArn);
   const oneShotLogGroupArn = read(PLATFORM_REFERENCES.oneShotLogGroupArn);
   const oneShotLogGroupName = read(PLATFORM_REFERENCES.oneShotLogGroupName);
   const oneShotSecurityGroupId = read(PLATFORM_REFERENCES.oneShotSecurityGroupId);
   const clusterArn = read(PLATFORM_REFERENCES.clusterArn);
-  // The cleanup task role is the only cleanup value Platform publishes solely
-  // at `identityPhase !== 'legacy'`.
-  const cleanupTaskRoleArn = phaseHasCleanupRoles
-    ? read(PLATFORM_REFERENCES.cleanupTaskRoleArn)
-    : undefined;
+  const cleanupTaskRoleArn = read(PLATFORM_REFERENCES.cleanupTaskRoleArn);
   const cluster = ecs.Cluster.fromClusterAttributes(scope, 'PlatformCluster', {
     clusterName: read(PLATFORM_REFERENCES.clusterName),
     clusterArn,
@@ -496,10 +463,8 @@ export function platformInputs(scope: Construct, props: PlatformInputsProps): Pl
   const workerSecurityGroup = securityGroup('PlatformWorkerSecurityGroup', PLATFORM_REFERENCES.workerSecurityGroupId);
   const loadBalancerSecurityGroup = securityGroup('PlatformLoadBalancerSecurityGroup',
     PLATFORM_REFERENCES.loadBalancerSecurityGroupId);
-  const oneShotSecurityGroup = phaseHasCleanupRoles
-    ? ec2.SecurityGroup.fromSecurityGroupId(scope, 'PlatformOneShotSecurityGroup',
-      oneShotSecurityGroupId, { allowAllOutbound: true, mutable: false })
-    : undefined;
+  const oneShotSecurityGroup = ec2.SecurityGroup.fromSecurityGroupId(scope, 'PlatformOneShotSecurityGroup',
+    oneShotSecurityGroupId, { allowAllOutbound: true, mutable: false });
   const operationsTopic = stage === 'beta'
     ? sns.Topic.fromTopicArn(scope, 'PlatformOperationsTopic', read(PLATFORM_REFERENCES.operationsTopicArn))
     : undefined;
@@ -511,8 +476,8 @@ export function platformInputs(scope: Construct, props: PlatformInputsProps): Pl
 
   // The Base VPC's private tier is the one private tier; the Egress stack owns
   // its NAT route while the environment runs. The list is consumed only by the
-  // cleanup operation, so it is built only when cleanup exists.
-  const cleanupSubnets = phaseHasCleanupRoles ? vpc.privateSubnets : [];
+  // cleanup operation.
+  const cleanupSubnets = vpc.privateSubnets;
 
   return {
     stage: props.stage,
@@ -535,13 +500,10 @@ export function platformInputs(scope: Construct, props: PlatformInputsProps): Pl
     cognitoClientId: read(PLATFORM_REFERENCES.userPoolClientId),
     qWeatherApiKeySecret,
     cleanupSubnets,
-    ...(phaseHasCleanupRoles ? {
-      cleanupTaskRole: importedRole(scope, 'PlatformCleanupTaskRole', cleanupTaskRoleArn!),
-      verificationTaskRole: importedRole(scope, 'PlatformVerificationTaskRole', verificationTaskRoleArn),
-      oneShotExecutionRole: importedRole(scope, 'PlatformOneShotExecutionRole', oneShotExecutionRoleArn),
-      oneShotLogGroup: importedLogGroup(scope, 'PlatformOneShotLogGroup',
-        oneShotLogGroupArn, oneShotLogGroupName),
-      oneShotSecurityGroup,
-    } : {}),
+    cleanupTaskRole: importedRole(scope, 'PlatformCleanupTaskRole', cleanupTaskRoleArn),
+    verificationTaskRole: importedRole(scope, 'PlatformVerificationTaskRole', verificationTaskRoleArn),
+    oneShotExecutionRole: importedRole(scope, 'PlatformOneShotExecutionRole', oneShotExecutionRoleArn),
+    oneShotLogGroup: importedLogGroup(scope, 'PlatformOneShotLogGroup', oneShotLogGroupArn, oneShotLogGroupName),
+    oneShotSecurityGroup,
   };
 }

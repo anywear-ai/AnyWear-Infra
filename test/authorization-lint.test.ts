@@ -51,10 +51,10 @@ const baseline = baselineJson as LintBaseline;
 function synthesize(): Array<{ name: string; stack: cdk.Stack; template: any }> {
   const foundationApp = new cdk.App();
   const foundation = new FoundationStack(foundationApp, 'AnyWearFoundationStack', {
-    env: { account: ACCOUNT, region: REGION }, identityPhase: 'roles-added', legacyRoleSource: 'cdk' });
+    env: { account: ACCOUNT, region: REGION } });
   const platformApp = new cdk.App();
   const platform = new PlatformStack(platformApp, 'AnyWearPlatformStack-beta', {
-    stage: 'beta', artifactInputs, identityPhase: 'roles-added',
+    stage: 'beta', artifactInputs,
     env: { account: ACCOUNT, region: REGION } });
   return [
     { name: 'AnyWearFoundationStack', stack: foundation, template: Template.fromStack(foundation).toJSON() },

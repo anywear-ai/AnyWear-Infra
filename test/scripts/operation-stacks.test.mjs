@@ -5,7 +5,7 @@ import { cdkDeploymentArguments, cdkDestroyArguments } from '../../scripts/runti
 
 const env = { GITHUB_SHA: '5'.repeat(40), GITHUB_REPOSITORY: 'git-malu/AnyWear-Infra', GITHUB_RUN_ID: '11', GITHUB_RUN_ATTEMPT: '1',
   GITHUB_WORKFLOW_REF: 'git-malu/AnyWear-Infra/.github/workflows/mutate.yml@refs/heads/main', INFRA_OPERATION: 'deploy-platform',
-  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', INFRA_IDENTITY_PHASE: 'retired', INFRA_RETENTION_PROTECTION: 'true' };
+  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', INFRA_IDENTITY_PHASE: 'roles-added', INFRA_RETENTION_PROTECTION: 'true' };
 const origin = 'beta-anywear-api-0123456789.ap-east-1.elb.amazonaws.com';
 
 test('the configured stack set is exactly Foundation, the Beta Base stack and Billing', () => {
@@ -57,7 +57,10 @@ test('cdk arguments load Service artifacts and pass the API origin parameter onl
     assert.ok(!args.includes('--parameters'), `${stack} must not take the API origin parameter`);
     assert.ok(!args.some(arg => arg.startsWith('ApiOriginDomainName=')), `${stack} must not take the API origin`);
   }
-  assert.ok(platform.includes(`identityPhase=${env.INFRA_IDENTITY_PHASE}`));
+  // #382: the removed switches never reach the CDK CLI. The two context keys are
+  // rejected by `bin/infra.ts` itself, so the operation passes neither.
+  assert.equal(platform.some((arg) => arg.startsWith('identityPhase=')), false);
+  assert.equal(platform.some((arg) => arg.startsWith('legacyRoleSource=')), false);
   assert.ok(platform.includes(`ecrImageRetention=${env.INFRA_RETENTION_PROTECTION}`));
   // The stop path destroys only the Egress stack through the same reviewed scope.
   const destroy = cdkDestroyArguments('AnyWearEgressStack-beta', env);

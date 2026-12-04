@@ -26,10 +26,7 @@ function templateFor(variant: (typeof VARIANTS)[number]): any {
   const stack = new RuntimeStack(app, variant.stackName, {
     stage: variant.stage,
     env: { account: '650880818323', region: PLATFORM_REGION },
-    platform: (scope: Stack) => platformInputs(scope, {
-      stage: variant.stage,
-      identityPhase: 'legacy',
-    }),
+    platform: (scope: Stack) => platformInputs(scope, { stage: variant.stage }),
   });
   return Template.fromStack(stack).toJSON();
 }

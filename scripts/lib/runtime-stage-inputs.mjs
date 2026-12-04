@@ -3,9 +3,8 @@ import { SSM_GET_PARAMETERS_LIMIT } from './stage-contract-parameters.mjs';
 
 // The exact `/anywear/beta/...` surface one `deploy-runtime` consumes. The list is
 // the reviewed Service release read set moved into this repository (#195): the 36
-// definitions the pinned contract publishes at the `roles-added` phase (the 35
-// unconditional names plus the conditional cleanup task role), the two reviewed
-// constants the deploy passes as plain `CfnParameter` values, and
+// contract definitions the Base publishes (all unconditional since #382), the two
+// reviewed constants the deploy passes as plain `CfnParameter` values, and
 // `qweather_api_host`, which the Runtime template resolves itself. The three
 // names `cognito_user_pool_id`, `cognito_client_id` and `s3_bucket_name` are both
 // contract names and reused Base names; they appear once.
@@ -114,9 +113,8 @@ export function runtimeEcsClusterName(values) {
 
 // Read the whole Runtime stage surface in bounded `ssm get-parameters` calls and
 // return its sorted `inputs[]` rows (name, SSM version, value sha256) together with
-// the values. A missing name fails closed: the `roles-added` phase
-// publishes every one of the 39 names, so an absent name is a wrong phase or a
-// Base that was never deployed.
+// the values. A missing name fails closed: the one synthesis path publishes all 39
+// names, so an absent name is a Base that was never deployed with this contract.
 export async function readRuntimeStageContract(io) {
   const byName = new Map();
   for (const batch of runtimeStageInputBatches()) {

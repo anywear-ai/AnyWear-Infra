@@ -11,9 +11,10 @@ const require = createRequire(import.meta.url);
 test('Node 24 CommonJS require() can load the ESM module', () => {
   const loaded = require('../../lib/contracts.mjs');
   assert.equal(loaded.STAGE_CONTRACT_STAGE, 'beta');
-  assert.equal(loaded.STAGE_CONTRACT_PARAMETERS.length, 35);
-  assert.equal(loaded.STAGE_CONTRACT_CONDITIONAL_PARAMETERS.length, 1);
-  assert.equal(loaded.STAGE_CONTRACT_READ_PARAMETERS.length, 36);
+  // Issue #382: one shape, 36 unconditional names; the two phase exports are gone.
+  assert.equal(loaded.STAGE_CONTRACT_PARAMETERS.length, 36);
+  assert.equal(loaded.STAGE_CONTRACT_CONDITIONAL_PARAMETERS, undefined);
+  assert.equal(loaded.STAGE_CONTRACT_READ_PARAMETERS, undefined);
   assert.equal(typeof loaded.stageParameters, 'function');
   // Issue #207: the record/gate-block validator is gone; the bake-control builders
   // and the template/task-definition identity are what a CommonJS consumer loads.

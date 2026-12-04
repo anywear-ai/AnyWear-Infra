@@ -148,6 +148,27 @@ test('mutate.yml keeps one preflight → verify → deploy → e2e-hold chain an
   assert.equal(/vars\.CLIENT_PUBLISH_ROLE_ARN/.test(await readFile(workflowFile('mutate.yml'), 'utf8')), false);
   assert.equal(Object.hasOwn(mutate.on.workflow_dispatch.inputs, 'release_version'), false,
     'release_version never shipped; no tag reaches Infra');
+  // Issue #382: the identity phase is no longer a switch. It survives one
+  // transition window as a single-value compatibility input so an in-flight
+  // Service deploy chain keeps dispatching; the platform accepts only
+  // `roles-added` and the credential-free preflight refuses every other value.
+  // P3 deletes the input and its env mapping, at which point this assertion
+  // becomes the absence assertion `Object.hasOwn(inputs, 'identity_phase') === false`.
+  const identityPhase = mutate.on.workflow_dispatch.inputs.identity_phase;
+  assert.deepEqual(identityPhase, {
+    description: 'Deprecated compatibility input; the identity phase is fixed at roles-added and P3 removes this input',
+    type: 'choice',
+    options: ['roles-added'],
+    default: 'roles-added',
+    required: false,
+  });
+  // Exactly one phase-shaped input exists, and it has exactly one allowed value.
+  assert.deepEqual(Object.keys(mutate.on.workflow_dispatch.inputs).filter(name => /phase|role_source/.test(name)),
+    ['identity_phase']);
+  assert.deepEqual(identityPhase.options, ['roles-added']);
+  assert.equal(mutate.env.INFRA_IDENTITY_PHASE, '${{ inputs.identity_phase }}');
+  assert.equal((await loadWorkflow('runtime.yml')).env.INFRA_IDENTITY_PHASE, 'roles-added',
+    'the read-only entry carries the one live identity phase for the window');
   assert.equal(mutate.env.DELIVERY_TRIGGER, '${{ inputs.delivery_trigger }}');
   assert.equal(mutate.env.DISPATCHED_BY, '${{ inputs.dispatched_by }}');
   // The entry event is readable from the run list: operation, trigger, artifact

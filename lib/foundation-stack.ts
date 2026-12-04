@@ -1,21 +1,14 @@
 import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import * as iam from 'aws-cdk-lib/aws-iam';
-import { readIdentityPhase, type IdentityPhase } from './identity-phase';
-import { readLegacyRoleSource, type LegacyRoleSource } from './legacy-role-source';
 
-export interface FoundationStackProps extends cdk.StackProps {
-  identityPhase?: IdentityPhase;
-  legacyRoleSource: LegacyRoleSource;
-}
+export interface FoundationStackProps extends cdk.StackProps {}
 
 export class FoundationStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: FoundationStackProps) {
     super(scope, id, props);
-    const identityPhase = readIdentityPhase(props?.identityPhase);
-    const legacyRoleSource = readLegacyRoleSource(props.legacyRoleSource);
-    if (legacyRoleSource === 'external' && (this.account !== '650880818323' || this.region !== 'ap-east-1')) {
-      throw new Error('External legacy roles require the reviewed account 650880818323 in ap-east-1');
+    if (this.account !== '650880818323' || this.region !== 'ap-east-1') {
+      throw new Error('The Foundation stack synthesizes only for account 650880818323 in ap-east-1');
     }
 
     // Setup GitHub OIDC Trust Provider
@@ -38,62 +31,24 @@ export class FoundationStack extends cdk.Stack {
     // `(owner id, repository id)` pair is trusted exactly once.
     const ownerSubject = (repository: string, id: number, stage: string) =>
       `repo:anywear-ai@352675702/${repository}@${id}:environment:${stage}`;
-    const serviceSubject = (stage: 'dev' | 'beta' | 'prod') => ownerSubject('AnyWear-Service', 1158460323, stage);
-    const e2eSubject = (stage: 'dev' | 'beta') => ownerSubject('AnyWear-E2E', 1317091305, stage);
-    const clientSubject = ownerSubject('AnyWear-Client', 1176104200, 'beta');
 
-    // The deployed Foundation owns only its OIDC provider/helpers. Existing
-    // Dev/Beta pipeline identities stay outside it; no adoption or Prod creation.
-    if (legacyRoleSource === 'cdk') for (const stage of ['dev', 'beta', 'prod'] as const) {
-      const subjects = stage === 'beta' && identityPhase === 'retired' ? [
-        // Preserve the role identity with an unmatchable retired subject. No
-        // repository is trusted, including the new Infra repository.
-        'anywear:retired:beta-github-actions-pipeline-role',
-      ] : [
-        serviceSubject(stage),
-        ...(stage === 'prod' ? [] : [e2eSubject(stage)]),
-        ...(stage === 'beta' ? [clientSubject] : []),
-      ];
-      const role = new iam.Role(this, `${stage}GitHubActionsRole`, {
-        roleName: `${stage}-github-actions-pipeline-role`,
-        assumedBy: new iam.WebIdentityPrincipal(githubProvider.openIdConnectProviderArn, {
-          StringEquals: {
-            'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
-            'token.actions.githubusercontent.com:sub': subjects,
-          },
-        }),
-      });
-      if (stage === 'beta' && identityPhase === 'retired') continue;
-      // Beta billing controls are deployed in the account's billing home
-      // region, while the application platform remains in ap-east-1.
-      const cdkRoleRegions = stage === 'beta'
-        ? [this.region, process.env.BILLING_REGION || 'us-east-1']
-        : [this.region];
-      role.addToPolicy(new iam.PolicyStatement({
-        actions: ['sts:AssumeRole'],
-        resources: cdkRoleRegions.map((region) => (
-          `arn:aws:iam::${this.account}:role/cdk-*-role-${this.account}-${region}`
-        )),
-      }));
-      role.addToPolicy(new iam.PolicyStatement({
-        actions: ['ssm:GetParameter'],
-        resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter/anywear/${stage}/*`],
-      }));
-      const secretResources = [
-        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/anywear/${stage}/cloudfront_origin_header-*`,
-      ];
-      if (stage === 'dev') {
-        secretResources.push(
-          `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/anywear/dev/qweather_api_key-*`,
-        );
-      }
-      role.addToPolicy(new iam.PolicyStatement({
-        actions: ['secretsmanager:GetSecretValue'],
-        resources: secretResources,
-      }));
-    }
+    // The Dev/Beta/Prod pipeline roles are outside this synthesis, and this stack
+    // must never adopt them. Beta was created by the pre-extraction Service CDK
+    // (`AnyWear-Service` 426effd, 2026-08-14; the live Beta role was created
+    // 2026-10-01) and the `external` migration left it outside the current
+    // Foundation instead of importing it. It is still referenced by live IAM state:
+    // the Beta role keeps the Platform-owned evidence and pipeline policies. The
+    // Dev role is a resource of the older AnyWearInfraStack-dev. Neither trust is
+    // currently assumable — the Beta statement is Deny-only for the pre-transfer
+    // subjects and the Dev one names the pre-transfer owner — and Production has no
+    // pipeline role.
+    //
+    // Retirement is a separate effective-IAM write, not a synthesis mode: inventory
+    // every policy and trust attachment, remove them with an independently
+    // authorized IAM writer, and read the effective authorization back after old
+    // sessions and consumers cease. Entry point:
+    // docs/runbooks/cutover-and-recovery.md#retirement-and-final-qualification.
 
-    if (identityPhase === 'legacy') return;
     const betaSubject = (repository: string, id: number) => ownerSubject(repository, id, 'beta');
     const createRole = (constructId: string, name: string, subject: string) => new iam.Role(this, constructId, {
       roleName: `beta-${name}-role`,

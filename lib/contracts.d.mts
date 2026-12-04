@@ -24,19 +24,13 @@ export interface StageParameter {
 /** The stage the contract names apply to. */
 export declare const STAGE_CONTRACT_STAGE: 'beta';
 
-/** The 35 `/anywear/beta/...` names published in every Beta identity phase. */
+/** The 36 `/anywear/beta/...` names the Base publishes in every environment variant. */
 export declare const STAGE_CONTRACT_PARAMETERS: readonly string[];
 
-/** The one name published only while the identity phase creates the cleanup task role. */
-export declare const STAGE_CONTRACT_CONDITIONAL_PARAMETERS: readonly string[];
-
-/** All 36 names a deployment may read: the unconditional 35 plus the conditional one. */
-export declare const STAGE_CONTRACT_READ_PARAMETERS: readonly string[];
-
 /**
- * The typed stage-parameter definitions, sorted by absolute SSM name. Includes
- * the conditional `cleanup_task_role_arn`; filter with
- * `STAGE_CONTRACT_CONDITIONAL_PARAMETERS` for a legacy identity phase.
+ * The typed stage-parameter definitions, sorted by absolute SSM name. Every
+ * definition is published; the identity phase that once made one conditional is
+ * gone (#382).
  */
 export declare function stageParameters(): readonly StageParameter[];
 
