@@ -5,7 +5,7 @@ import { cdkDeploymentArguments, cdkDestroyArguments } from '../../scripts/runti
 
 const env = { GITHUB_SHA: '5'.repeat(40), GITHUB_REPOSITORY: 'git-malu/AnyWear-Infra', GITHUB_RUN_ID: '11', GITHUB_RUN_ATTEMPT: '1',
   GITHUB_WORKFLOW_REF: 'git-malu/AnyWear-Infra/.github/workflows/mutate.yml@refs/heads/main', INFRA_OPERATION: 'deploy-platform',
-  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', INFRA_IDENTITY_PHASE: 'roles-added', INFRA_RETENTION_PROTECTION: 'true' };
+  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', INFRA_RETENTION_PROTECTION: 'true' };
 const origin = 'beta-anywear-api-0123456789.ap-east-1.elb.amazonaws.com';
 
 test('the configured stack set is exactly Foundation, the Beta Base stack and Billing', () => {

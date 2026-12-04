@@ -17,7 +17,7 @@ const operationEnvironment = (operation, workflow = 'mutate') => ({ GITHUB_REPOS
   GITHUB_EVENT_NAME: 'workflow_dispatch',
   GITHUB_WORKFLOW_REF: `git-malu/AnyWear-Infra/.github/workflows/${workflow}.yml@refs/heads/main`,
   GITHUB_RUN_ID: '39100318242', GITHUB_RUN_ATTEMPT: '1', ENABLE_BETA_MUTATION: 'true',
-  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', INFRA_IDENTITY_PHASE: 'roles-added',
+  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1',
   INFRA_RETENTION_PROTECTION: 'true', INFRA_OPERATION: operation, TESTER_EMAILS: '[]',
   // #226: every dispatch in this file is a human's, so the deploy chain's context
   // stays at the workflow defaults.
@@ -210,7 +210,7 @@ test('the deploy, change-set and destroy paths run zero simulations', async () =
   const deployEnv = operationEnvironment('deploy-egress');
   const deployIo = await createRuntimeIo(deployEnv, { purpose: 'operation', run, assume });
   await deployIo.deploy('AnyWearEgressStack-beta');
-  const changeSetEnv = { ...operationEnvironment('deploy-runtime'), INFRA_IDENTITY_PHASE: 'roles-added',
+  const changeSetEnv = { ...operationEnvironment('deploy-runtime'),
     SERVICE_ARTIFACT_TAG: 'service-artifacts-4f2ba555', SERVICE_COMMIT: '4f2ba555'.padEnd(40, '0') };
   const changeSetIo = await createRuntimeIo(changeSetEnv, { purpose: 'operation', run, assume });
   await changeSetIo.deployRuntimeChangeSet({ args: ['cdk', 'deploy', 'AnyWearRuntimeStack-beta', '--no-execute'] });
@@ -227,7 +227,7 @@ test('the deploy, change-set and destroy paths run zero simulations', async () =
 // weakened. `deploy-runtime` still simulates the bake reads before the change set
 // (and the schema-journal probe runs the same plan before the change set exists).
 test('the schema-journal probe still fails closed when the runtime role denies a bake read', async () => {
-  const env = { ...operationEnvironment('deploy-runtime'), INFRA_IDENTITY_PHASE: 'roles-added',
+  const env = { ...operationEnvironment('deploy-runtime'),
     SERVICE_ARTIFACT_TAG: 'service-artifacts-4f2ba555', SERVICE_COMMIT: '4f2ba555'.padEnd(40, '0') };
   const revision = { digest: `sha256:${'c'.repeat(64)}`, commit: 'd'.repeat(40) };
   for (const denied of ['cloudwatch:DescribeAlarms', 'logs:FilterLogEvents']) {

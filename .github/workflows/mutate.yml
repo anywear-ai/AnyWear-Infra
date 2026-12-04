@@ -50,17 +50,6 @@ on:
         description: SHA-256 of the Client run's dist/bundle-manifest.json for publish-client only; 64 lowercase hex, empty otherwise
         type: string
         default: ''
-      # Issue #382: the identity phase is one fact, not a switch. This input stays
-      # for one transition window as a single-value compatibility surface so a
-      # Service deploy chain still sending it keeps dispatching; the platform
-      # accepts only `roles-added` and the credential-free preflight refuses every
-      # other value. P3 removes the input and this env mapping together.
-      identity_phase:
-        description: Deprecated compatibility input; the identity phase is fixed at roles-added and P3 removes this input
-        type: choice
-        options: [roles-added]
-        default: roles-added
-        required: false
       retention_protection:
         description: Retention protection; only deploy-* and restore-release may vary it
         type: boolean
@@ -131,7 +120,6 @@ env:
   TESTER_EMAILS: ${{ inputs.tester_emails }}
   OBJECT_DELETION_MANIFEST_ID: ${{ inputs.object_deletion_manifest_id }}
   OBJECT_DELETION_EXPECTED_GENERATION: ${{ inputs.object_deletion_expected_generation }}
-  INFRA_IDENTITY_PHASE: ${{ inputs.identity_phase }}
   INFRA_RETENTION_PROTECTION: ${{ inputs.retention_protection }}
   GH_TELEMETRY: disabled
 jobs:

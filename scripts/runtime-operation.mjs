@@ -47,11 +47,11 @@ export function validateOperationInputs(env = process.env) {
     || env.GITHUB_REF !== 'refs/heads/main' || !SHA.test(env.GITHUB_SHA ?? '') || env.GITHUB_EVENT_NAME !== 'workflow_dispatch'
     || !boundary.readOnly && env.ENABLE_BETA_MUTATION !== 'true') throw new Error('Protected Infra main executor and activation required');
   if (env.AWS_ACCOUNT_ID !== account || env.AWS_REGION !== region) throw new Error('Unexpected account/region');
-  // Issue #382: the identity phase is one fact, not a switch. The compatibility
-  // input still maps to this env var for the one transition window, but any other
-  // value is refused here, before the process acquires a credential, instead of
-  // synthesizing a different stack. P3 replaces this with a presence throw.
-  if (env.INFRA_IDENTITY_PHASE !== undefined && env.INFRA_IDENTITY_PHASE !== 'roles-added') {
+  // Issue #382: the identity phase is one fact, not a switch, and the dispatch
+  // input and its env mapping are deleted. Any value a stale sender still exports
+  // fails here, before the process acquires a credential, instead of synthesizing
+  // a different stack.
+  if (env.INFRA_IDENTITY_PHASE !== undefined) {
     throw new Error('INFRA_IDENTITY_PHASE was removed: the identity phase is fixed at roles-added');
   }
   if (!['true', 'false'].includes(env.INFRA_RETENTION_PROTECTION)) throw new Error('Explicit retention protection required');
