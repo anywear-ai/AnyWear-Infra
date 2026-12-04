@@ -165,12 +165,10 @@ export class StageContract extends Construct {
     // `private_subnet_ids`; there is no stopped-state fallback.
     stringList('isolated_subnet_ids', isolatedSubnets.map((subnet) => subnet.subnetId),
       'shared Beta isolated subnet ids for workload tasks with no egress');
-    // The published description is a deployed value, so it keeps its historical
-    // sentence: #382 deletes the phase from the code without changing the
-    // template bytes (the acceptance proof compares them with `c680f22`). A later
-    // reviewed Platform deploy may reword it as its own change.
+    // The description states the name's current meaning: the one Beta synthesis
+    // always creates the cleanup role, so the contract publishes it unconditionally.
     string('cleanup_task_role_arn', cleanupTaskRole.roleArn,
-      'dedicated cleanup task role ARN, published only while the identity phase creates it');
+      'dedicated cleanup task role ARN; AnyWearPlatformStack-beta always creates the role');
     // `lib/contracts.mjs` is the single source of the published surface. Drift
     // here is a stage-contract change that must update the contract (and its
     // declared surface), never a local edit.

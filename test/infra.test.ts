@@ -1091,11 +1091,11 @@ describe('Explicit infrastructure identity cutover', () => {
     const cleanupParameter = resources.filter((resource) => resource.Type === 'AWS::SSM::Parameter'
       && resource.Properties.Name === '/anywear/beta/cleanup_task_role_arn');
     expect(cleanupParameter).toHaveLength(1);
-    // The deployed description keeps its historical sentence: changing it would
-    // change the Platform template, and #382 must leave the bytes identical.
+    // The description states the parameter's current meaning (#383): an SSM reader
+    // meets this string, and a reword is one Platform template property.
     expect(cleanupParameter[0].Properties.Description).toBe(
-      'AnyWear-Infra AnyWearRuntimeStack-beta stage contract: dedicated cleanup task role ARN, '
-        + 'published only while the identity phase creates it');
+      'AnyWear-Infra AnyWearRuntimeStack-beta stage contract: dedicated cleanup task role ARN; '
+        + 'AnyWearPlatformStack-beta always creates the role');
     // The role's own policy and the six dedicated-role policies are the only
     // resources the removed phase used to add.
     const cleanupGrants = resources.filter((resource) => resource.Type === 'AWS::IAM::Policy'
