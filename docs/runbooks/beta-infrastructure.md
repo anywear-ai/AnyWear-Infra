@@ -234,11 +234,10 @@ Because one dispatch surface now hosts several operations, the per-operation
 input scope is enforced in `scripts/runtime-operation.mjs` preflight rather than
 by file presence: the tester payload belongs only to `add-testers`/`set-testers`,
 there is no admission-mode or bound input, and retention protection may vary only
-for `deploy-*`/`restore-release` (every other operation runs `true`). The deleted
-identity phase is not an input: `mutate.yml` keeps `identity_phase` for one
-transition window as a single-value `roles-added` compatibility input, and the
-preflight refuses every other value before any credential (#382; P3 deletes it).
-The retained sizing profile is preserved
+for `deploy-*`/`restore-release` (every other operation runs `true`). The identity
+phase is not an input: `mutate.yml` declares no `identity_phase`, and any value an
+old sender still exports fails in the credential-free preflight before any
+credential (#382). The retained sizing profile is preserved
 rather than set: `deploy-runtime` reads the live `BetaApiSizingProfile` and passes
 it back unchanged, and no dispatch input carries a sizing value.
 Non-deployment operations fixing `true` source context does not change

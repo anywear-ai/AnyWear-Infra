@@ -27,7 +27,7 @@ function assertContext(infraSha, env) {
     || env.GITHUB_WORKFLOW_REF !== `${env.GITHUB_REPOSITORY}/.github/workflows/mutate.yml@refs/heads/main`) {
     throw new Error('Restore requires the reviewed Infra executor source');
   }
-  // Issue #382: recovery used to require `INFRA_IDENTITY_PHASE=retired`, which
+  // Issue #382: recovery used to require the retired identity phase, which
   // synthesized the retired Base shape and would have removed the Platform-owned
   // policies from the external Beta pipeline role during a "restore". The identity
   // phase is now one fact, so retention protection is the only context switch; every

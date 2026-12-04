@@ -18,32 +18,31 @@ const env = {
   GITHUB_EVENT_NAME: 'workflow_dispatch',
   GITHUB_WORKFLOW_REF: 'git-malu/AnyWear-Infra/.github/workflows/mutate.yml@refs/heads/main',
   AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', ENABLE_BETA_MUTATION: 'true',
-  INFRA_OPERATION: 'deploy-egress', INFRA_IDENTITY_PHASE: 'roles-added', INFRA_RETENTION_PROTECTION: 'true',
+  INFRA_OPERATION: 'deploy-egress', INFRA_RETENTION_PROTECTION: 'true',
 };
 const stackAbsence = stackName => Object.assign(new Error(`aws: [ERROR]: An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id ${stackName} does not exist`), {
   stderr: `aws: [ERROR]: An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id ${stackName} does not exist`,
 });
 
-// Issue #382: the identity phase is one fact. The one transition-window input
-// still maps to `INFRA_IDENTITY_PHASE`, but only `roles-added` is accepted; any
-// other value is refused in the credential-free preflight, before a session.
-test('a present identity phase other than roles-added is refused before any credential', () => {
+// Issue #382: the identity phase is one fact, not a switch. The dispatch input and
+// its env mapping are deleted, so any value at all is refused in the
+// credential-free preflight, before a session; only its absence passes.
+test('a present identity phase is refused before any credential', () => {
   const accepted = { ...env, INFRA_OPERATION: 'deploy-egress', TESTER_EMAILS: '[]' };
   assert.doesNotThrow(() => validateOperationInputs(accepted));
-  assert.doesNotThrow(() => validateOperationInputs({ ...accepted, INFRA_IDENTITY_PHASE: 'roles-added' }));
-  // The input's absence is the normal path for a caller that never sends it.
+  // The input's absence is the only accepted state.
   assert.doesNotThrow(() => validateOperationInputs({ ...accepted, INFRA_IDENTITY_PHASE: undefined }));
-  for (const value of ['legacy', 'retired', 'invalid', '']) {
+  for (const value of ['roles-added', 'legacy', 'retired', 'invalid', '', 'true']) {
     assert.throws(() => validateOperationInputs({ ...accepted, INFRA_IDENTITY_PHASE: value }),
       /INFRA_IDENTITY_PHASE was removed: the identity phase is fixed at roles-added/, value);
   }
-  // The two operations that used to rely on the retired default context pass with
-  // no phase input at all: `state` (read-only) and `publish-client`.
+  // The two operations that must run with no phase input at all pass: `state`
+  // (read-only) and `publish-client`.
   assert.doesNotThrow(() => validateOperationInputs({ ...env, INFRA_OPERATION: 'state',
     GITHUB_WORKFLOW_REF: 'git-malu/AnyWear-Infra/.github/workflows/runtime.yml@refs/heads/main',
-    INFRA_IDENTITY_PHASE: undefined, TESTER_EMAILS: '[]' }));
+    TESTER_EMAILS: '[]' }));
   assert.doesNotThrow(() => validateOperationInputs({ ...env, INFRA_OPERATION: 'publish-client',
-    INFRA_IDENTITY_PHASE: undefined, TESTER_EMAILS: '[]', DELIVERY_TRIGGER: 'manual',
+    TESTER_EMAILS: '[]', DELIVERY_TRIGGER: 'manual',
     CLIENT_RUN_ID: '40123456789', CLIENT_RUN_ATTEMPT: '1', CLIENT_BUNDLE_DIGEST: 'd'.repeat(64) }));
 });
 
@@ -163,7 +162,7 @@ const verifyEnv = {
   GITHUB_EVENT_NAME: 'workflow_dispatch',
   GITHUB_WORKFLOW_REF: 'git-malu/AnyWear-Infra/.github/workflows/mutate.yml@refs/heads/main',
   AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', ENABLE_BETA_MUTATION: 'true',
-  INFRA_OPERATION: 'deploy-runtime', INFRA_IDENTITY_PHASE: 'roles-added', INFRA_RETENTION_PROTECTION: 'true',
+  INFRA_OPERATION: 'deploy-runtime', INFRA_RETENTION_PROTECTION: 'true',
   DELIVERY_TRIGGER: 'manual', DISPATCHED_BY: '',
   SERVICE_ARTIFACT_TAG: `service-artifacts-${serviceCommit}`, SERVICE_COMMIT: serviceCommit,
 };

@@ -15,7 +15,7 @@ const env = {
   GITHUB_EVENT_NAME: 'workflow_dispatch',
   GITHUB_WORKFLOW_REF: 'git-malu/AnyWear-Infra/.github/workflows/mutate.yml@refs/heads/main',
   AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', ENABLE_BETA_MUTATION: 'true',
-  INFRA_OPERATION: 'deploy-platform', INFRA_IDENTITY_PHASE: 'roles-added', INFRA_RETENTION_PROTECTION: 'true',
+  INFRA_OPERATION: 'deploy-platform', INFRA_RETENTION_PROTECTION: 'true',
   SERVICE_ARTIFACT_TAG: 'beta-test', SERVICE_COMMIT: 'b'.repeat(40),
 };
 

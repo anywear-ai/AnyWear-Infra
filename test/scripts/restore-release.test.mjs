@@ -195,12 +195,6 @@ test('restore refuses without retention protection and reaches deployment with i
     env: { ...env, INFRA_RETENTION_PROTECTION: 'false' } }), /Restore requires retention protection/));
   assert.equal(refused.deployCount, 0, 'a refused context deploys nothing');
 
-  // A stale phase-shaped value is inert: the module reads no identity phase, so it
-  // cannot select a retired Base shape that would remove the Platform-owned grants.
-  const stale = mockIo();
-  await captureStdout(() => runRestoreRelease({ io: stale, infraSha, env: { ...env, INFRA_IDENTITY_PHASE: 'retired' } }));
-  assert.equal(stale.deployCount, 1, 'the stale phase value does not refuse or change the deploy');
-
   const deployed = mockIo();
   const { value: result } = await captureStdout(() => runRestoreRelease({ io: deployed, infraSha, env }));
   assert.equal(deployed.deployCount, 1);

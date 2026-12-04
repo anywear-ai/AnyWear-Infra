@@ -23,7 +23,7 @@ const env = (overrides = {}) => ({
   GITHUB_EVENT_NAME: 'workflow_dispatch',
   GITHUB_WORKFLOW_REF: 'git-malu/AnyWear-Infra/.github/workflows/mutate.yml@refs/heads/main',
   AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', ENABLE_BETA_MUTATION: 'true',
-  INFRA_OPERATION: 'deploy-runtime', INFRA_IDENTITY_PHASE: 'roles-added', INFRA_RETENTION_PROTECTION: 'true',
+  INFRA_OPERATION: 'deploy-runtime', INFRA_RETENTION_PROTECTION: 'true',
   SERVICE_ARTIFACT_TAG: `service-artifacts-${serviceCommit}`, SERVICE_COMMIT: serviceCommit,
   TESTER_EMAILS: '[]', DELIVERY_TRIGGER: 'manual', DISPATCHED_BY: '',
   CLIENT_RUN_ID: '', CLIENT_RUN_ATTEMPT: '', CLIENT_BUNDLE_DIGEST: '', ...overrides,
@@ -32,9 +32,6 @@ const operationEnv = (operation, overrides = {}) => {
   const release = RELEASE_IDENTITY_OPERATIONS.includes(operation);
   return env({
     INFRA_OPERATION: operation,
-    // #382: every operation carries the one identity phase. The phase is no longer
-    // a per-operation variable, so the same value reaches every preflight.
-    INFRA_IDENTITY_PHASE: 'roles-added',
     SERVICE_ARTIFACT_TAG: release ? `service-artifacts-${serviceCommit}` : '',
     SERVICE_COMMIT: release ? serviceCommit : '',
     // The re-arm operation requires its own composed input pair; without it the

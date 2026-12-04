@@ -149,13 +149,12 @@ surface is per workflow, so `retention_protection`,
 `scripts/runtime-operation.mjs` enforces their per-operation scope in preflight,
 before any credential. Only a
 `deploy-*` operation or `restore-release` may vary retention
-protection; every other operation runs the `true` context. `identity_phase`
-survives one transition window as a deprecated single-value compatibility input:
-the only accepted value is `roles-added`, and the credential-free preflight
-refuses any other value before credentials (#382; P3 removes the input). Only
-`add-testers` and `set-testers` accept a tester payload. Only `deploy-platform`,
-`deploy-runtime`, `restore-release` and `migrate` take a Service artifact
-identity. Only `rearm-object-deletion` accepts `object_deletion_manifest_id` and
+protection; every other operation runs the `true` context. The identity phase is
+not an input: `mutate.yml` declares no `identity_phase`, and a value an old
+sender still exports fails in the credential-free preflight before any credential
+(#382). Only `add-testers` and `set-testers` accept a tester payload. Only
+`deploy-platform`, `deploy-runtime`, `restore-release` and `migrate` take a
+Service artifact identity. Only `rearm-object-deletion` accepts `object_deletion_manifest_id` and
 `object_deletion_expected_generation` — the values the worker's
 `Object deletion manifest standing state` line reports for the oldest abandoned
 manifest — and every other operation refuses them; the credential-free preflight

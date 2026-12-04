@@ -97,7 +97,7 @@ const env = (overrides = {}) => ({
   GITHUB_EVENT_NAME: 'workflow_dispatch',
   GITHUB_WORKFLOW_REF: 'anywear-ai/AnyWear-Infra/.github/workflows/mutate.yml@refs/heads/main',
   AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', ENABLE_BETA_MUTATION: 'true',
-  INFRA_OPERATION: 'publish-client', INFRA_IDENTITY_PHASE: 'roles-added', INFRA_RETENTION_PROTECTION: 'true',
+  INFRA_OPERATION: 'publish-client', INFRA_RETENTION_PROTECTION: 'true',
   SERVICE_ARTIFACT_TAG: '', SERVICE_COMMIT: '', TESTER_EMAILS: '[]',
   DELIVERY_TRIGGER: 'publish', DISPATCHED_BY: 'https://github.com/anywear-ai/AnyWear-Client/actions/runs/40123456790',
   CLIENT_RUN_ID: runId, CLIENT_RUN_ATTEMPT: attempt, CLIENT_BUNDLE_DIGEST: digest,
