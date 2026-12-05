@@ -50,9 +50,9 @@ const clientEnv = (overrides = {}) => operationEnv('publish-client', {
   CLIENT_RUN_ID: clientRunId, CLIENT_RUN_ATTEMPT: '2', CLIENT_BUNDLE_DIGEST: clientBundleDigest, ...overrides });
 
 test('delivery-runtime accepts deploy with a run URL and manual without one', () => {
-  // `publish` is the Client chain's event and joins the closed enum; `release` stays
-  // representable and refused everywhere.
-  assert.deepEqual(DELIVERY_TRIGGERS, ['deploy', 'release', 'manual', 'publish']);
+  // `publish` is the Client chain's event, and `release` is not declared: a version
+  // tag proves a qualification record and never reaches this workflow.
+  assert.deepEqual(DELIVERY_TRIGGERS, ['deploy', 'manual', 'publish']);
   assert.deepEqual(DELIVERY_TRIGGER_OPERATIONS, ['deploy-runtime', 'publish-client']);
   assert.deepEqual(validateDeliveryInput(env({ DELIVERY_TRIGGER: 'deploy', DISPATCHED_BY: dispatchedBy })),
     { delivery_trigger: 'deploy', dispatched_by: dispatchedBy });
@@ -63,13 +63,14 @@ test('delivery-runtime accepts deploy with a run URL and manual without one', ()
   assert.doesNotThrow(() => validateOperationInputs(env()));
 });
 
-test('deploy-runtime refuses release in the credential-free preflight', () => {
-  // A tag-shaped dispatch reaches this workflow only by misuse; the refusal names
-  // why before any credential or environment exists.
+test('deploy-runtime refuses an undeclared release trigger in the credential-free preflight', () => {
+  // `release` is no longer a declared value; a pre-change payload that still carries it
+  // fails the enum refusal, which names the three accepted triggers.
+  assert.equal(DELIVERY_TRIGGERS.includes('release'), false);
   assert.throws(() => validateOperationInputs(env({ DELIVERY_TRIGGER: 'release', DISPATCHED_BY: dispatchedBy })),
-    /delivery_trigger=release is refused: the release chain never deploys/);
+    /deploy-runtime requires an explicit delivery trigger: deploy, manual, publish/);
   assert.throws(() => validateDeliveryInput(env({ DELIVERY_TRIGGER: 'release', DISPATCHED_BY: dispatchedBy })),
-    /delivery_trigger=release is refused/);
+    /requires an explicit delivery trigger/);
 });
 
 test('deploy-runtime requires a run URL for deploy and none for manual', () => {
@@ -96,7 +97,7 @@ test('publish-client accepts publish with a run URL and manual without one', () 
     CLIENT_RUN_ID: clientRunId, CLIENT_RUN_ATTEMPT: '2', CLIENT_BUNDLE_DIGEST: clientBundleDigest })));
   for (const trigger of ['deploy', 'release']) {
     assert.throws(() => validateDeliveryInput(clientEnv({ DELIVERY_TRIGGER: trigger })),
-      trigger === 'release' ? /delivery_trigger=release is refused/ : /refuses delivery_trigger=deploy/, trigger);
+      trigger === 'release' ? /requires an explicit delivery trigger/ : /refuses delivery_trigger=deploy/, trigger);
   }
   assert.throws(() => validateDeliveryInput(clientEnv({ DISPATCHED_BY: '' })),
     /delivery_trigger=publish requires the dispatching run URL as dispatched_by/);

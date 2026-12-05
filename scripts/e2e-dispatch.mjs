@@ -61,11 +61,6 @@ export function gatePayload(env = process.env) {
   if (!DELIVERY_TRIGGER_OPERATIONS.includes(env.INFRA_OPERATION)) {
     throw new Error(`Only ${DELIVERY_TRIGGER_OPERATIONS.join(' and ')} dispatches a gate run`);
   }
-  // The ADR's exact refusal, whatever the operation: a version tag never deploys and
-  // never publishes, so it dispatches no gate run either.
-  if (env.DELIVERY_TRIGGER === 'release') {
-    throw new Error('delivery_trigger=release is refused: the release chain never deploys');
-  }
   const dispatchedBy = dispatchingRunUrl(env);
   // Issue #344: the Client publication dispatches the post-publication `smoke`
   // inside its own held run. It is the same row a manual Runtime deployment sends:

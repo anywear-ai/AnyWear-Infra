@@ -130,7 +130,7 @@ says when to use each, including the hand stop and start of Beta.
 | Entry | Trigger | Purpose |
 | --- | --- | --- |
 | [check.yml](.github/workflows/check.yml) | PR / push `main` | CDK build and tests, contract/workflow tests, live-Foundation comparison and both source matrices; no dispatch surface |
-| [runtime.yml](.github/workflows/runtime.yml) | manual `operation: state` | `state`: fixed AWS read-only state/SSM status, usable with the stage switch closed, no tasks, no mutation and no artifact |
+| [runtime.yml](.github/workflows/runtime.yml) | manual dispatch | `state`: fixed AWS read-only state/SSM status, usable with the stage switch closed, no tasks, no mutation and no artifact |
 | [mutate.yml](.github/workflows/mutate.yml) | manual `operation` (14 options) | `deploy-foundation`, `deploy-billing`, `deploy-platform`, `deploy-egress`, `delete-egress`, `deploy-runtime`, `stop-runtime`, `restore-release`, `migrate`, `admission-status`, `add-testers`, `set-testers`, `rearm-object-deletion`, `publish-client`. Every run is one `preflight` → `verify` → `deploy` chain, and a `deploy-runtime` or `publish-client` run adds `e2e-hold` after a successful `deploy`; the release bytes travel as `service-release-bytes-<run_id>-<run_attempt>` and the published digests as the `verify` output, while a Client publication travels as `client-publish-bytes-<run_id>-<run_attempt>` and its recomputed digest as `verify`'s `client_bundle_digest` output. `delivery_trigger` and `dispatched_by` are accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client` (`publish`/`manual`), and the hold dispatches the E2E gate run and, for `delivery_trigger=deploy` or `publish`, reads it to a terminal state under a 55-minute ceiling, recording exactly one `passed`, `failed` or `unobserved` outcome (`manual` dispatches a `smoke` and does not wait); `unobserved` means the dispatched run could not be read, so no verdict was formed and the step fails. The run's job and step conclusions are the verdict |
 | [schedule.yml](.github/workflows/schedule.yml) | daily `03:17 UTC` / manual `operation` (`reconcile`, `smoke`, `full`) | The scheduled entry: dispatches AnyWear-E2E `beta-e2e.yml` — `reconcile` as `trigger=scheduled`, `smoke` as `deploy-smoke`, `full` as `release-gate` with the expected commits — and holds the created run under the same 55-minute ceiling and three-outcome recorder, recording one `passed`, `failed` or `unobserved` outcome. It shares `anywear-infra-runtime`, declares no `environment`, no `id-token` and no AWS credential, and mints exactly one `AnyWear-E2E` `actions: write` App token |
 | [production.yml](.github/workflows/production.yml) | `workflow_call` only | Future Production scaffold with its tested pre-AWS blocker; not a dispatch entry until a separately reviewed onboarding PR completes its contract |
@@ -162,9 +162,10 @@ validates both, like the tester payload and the Egress EIP allocation. Only
 `deploy-runtime` and `publish-client` take a chain's context: a merge sends
 `delivery_trigger=deploy` with the dispatching run's HTTPS URL as `dispatched_by`,
 a Client `main` push sends `delivery_trigger=publish` with the same shape, a human
-sends the `manual` default with no run URL, and `release` is refused everywhere in
-the credential-free preflight so a tag-shaped dispatch fails loudly. The other
-twelve operations refuse a trigger that names an entry event. `publish-client`
+sends the `manual` default with no run URL. No value names the release chain: a
+version tag proves a qualification record and changes nothing in Beta, so the chain
+has no dispatch value and a tag-shaped dispatch is rejected at the dispatch layer.
+The other twelve operations refuse a trigger that names an entry event. `publish-client`
 alone requires `client_run_id`, `client_run_attempt` and `client_bundle_digest` —
 the Client publisher run it proves and the SHA-256 of that run's
 `dist/bundle-manifest.json` — and every other operation refuses them. There is no

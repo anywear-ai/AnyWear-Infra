@@ -253,15 +253,14 @@ writer or establish runtime acceptance.
 
 A `deploy-runtime` run accepts two context inputs that no other operation takes
 except `publish-client`: `delivery_trigger` (choice
-`deploy | release | manual | publish`, default `manual`, required) and
+`deploy | manual | publish`, default `manual`, required) and
 `dispatched_by` (string, default `''`). The Service deploy chain sends
 `deploy` with its own HTTPS run URL, the Client publication chain sends `publish`
 with its run URL, and a human sends the `manual` default with no
-URL. `release` is refused in the credential-free preflight with
-`delivery_trigger=release is refused: the release chain never deploys`, so a
-tag-shaped dispatch fails before any job holds a token, an `environment` or an
-OIDC identity. The other twelve operations refuse a trigger that names an entry
-event. `release_version` does not exist: no tag reaches Infra, so the input has no
+URL. No value names the release chain: a version tag proves a qualification record
+and changes nothing in Beta, so the chain has no dispatch value and a tag-shaped
+dispatch is rejected at the dispatch layer before a run exists. The other twelve
+operations refuse a trigger that names an entry event. `release_version` does not exist: no tag reaches Infra, so the input has no
 producer and no tag-to-commit proof runs here.
 
 A `publish-client` run additionally takes the Client publication identity:
@@ -592,15 +591,16 @@ gh workflow run mutate.yml --repo anywear-ai/AnyWear-Infra --ref main \
   -f service_artifact_tag="$SERVICE_ARTIFACT_TAG" -f service_commit="$SERVICE_COMMIT"
 ```
 
-For state-only observation dispatch `runtime.yml` with `operation=state`; it works
+For state-only observation dispatch `runtime.yml`; it takes no value and works
 with the stage switch closed. For mutation select `mutate.yml` and its operation,
 adding identity/retention only for `deploy-*`/`restore-release`, tester payload
 only for `add-testers`/`set-testers`, and the artifact identity only for
 `deploy-platform`, `deploy-runtime`, `restore-release` and `migrate`. There is no
 admission-mode input. A hand-dispatched `deploy-runtime` leaves both context
 inputs at their defaults (`delivery_trigger=manual`, empty `dispatched_by`): the
-`deploy` value and its run URL belong to the Service deploy chain, and
-`delivery_trigger=release` is refused.
+`deploy` value and its run URL belong to the Service deploy chain, and no value
+names the release chain: a version tag proves a qualification record and changes
+nothing in Beta, so a tag-shaped dispatch is rejected at the dispatch layer.
 A deployment that changes a configured stack needs no separate observation
 dispatch: the run's own conclusions, the `beta` Environment deployment and the
 stack's CloudFormation events are the deployment's evidence. Read-only `state`

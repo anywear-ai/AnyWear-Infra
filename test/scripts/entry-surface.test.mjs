@@ -121,12 +121,11 @@ test('[c1] mutate.yml keeps one preflight → verify → deploy → e2e-hold cha
 
   assert.deepEqual(mutate.on.workflow_dispatch.inputs.operation.options, mutateOperations);
   assert.equal(mutate.on.workflow_dispatch.inputs.operation.required, true);
-  // #226/#344: the two chain context inputs. `release` is representable and refused
-  // everywhere; `publish` is the Client publication chain's event and belongs to
-  // `publish-client` alone.
+  // #226/#344: the two chain context inputs. No value names the release chain: a
+  // version tag proves a qualification record, so the chain has no dispatch value.
   const deliveryTrigger = mutate.on.workflow_dispatch.inputs.delivery_trigger;
   assert.equal(deliveryTrigger.type, 'choice');
-  assert.deepEqual(deliveryTrigger.options, ['deploy', 'release', 'manual', 'publish']);
+  assert.deepEqual(deliveryTrigger.options, ['deploy', 'manual', 'publish']);
   assert.equal(deliveryTrigger.default, 'manual');
   assert.equal(deliveryTrigger.required, true);
   assert.equal(mutate.on.workflow_dispatch.inputs.dispatched_by.type, 'string');
@@ -632,10 +631,11 @@ test('[c1] runtime.yml keeps state runnable with the switch closed and publishes
   assert.equal(holdsIdToken(preflight), false);
 
   // `state` works with the stage switch closed.
-  assert.equal(state.if, "github.ref == 'refs/heads/main' && inputs.operation == 'state'");
+  assert.equal(state.if, "github.ref == 'refs/heads/main'");
   assert.equal(/ENABLE_BETA_MUTATION/.test(state.if), false, 'state must run with the switch closed');
-  assert.deepEqual(runtime.on.workflow_dispatch.inputs.operation.options, ['state']);
-  assert.equal(runtime.on.workflow_dispatch.inputs.operation.required, true);
+  assert.equal(runtime.on.workflow_dispatch, null, 'the dispatch takes no typed value');
+  assert.equal(runtime.env.INFRA_OPERATION, 'state', 'the executed operation is a reviewed literal');
+  assert.equal(JSON.stringify(runtime).includes('${{ inputs.'), false, 'no declared value reads a dispatch input');
   assert.equal(Object.hasOwn(runtime.jobs, 'observe'), false);
   assert.equal(Object.hasOwn(runtime.jobs, 'record'), false);
   const deployStep = state.steps.find(step => step.uses === './.github/actions/deploy-operation');

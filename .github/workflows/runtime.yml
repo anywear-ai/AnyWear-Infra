@@ -1,12 +1,7 @@
 name: Beta state
-run-name: Beta ${{ inputs.operation }} at ${{ github.sha }}
+run-name: Beta state at ${{ github.sha }}
 on:
   workflow_dispatch:
-    inputs:
-      operation:
-        type: choice
-        options: [state]
-        required: true
 permissions:
   contents: read
 concurrency:
@@ -27,7 +22,7 @@ env:
   # evaluated before any environment exists, so an environment-scoped value would
   # never open the gate.
   ENABLE_BETA_MUTATION: ${{ vars.ENABLE_BETA_MUTATION }}
-  INFRA_OPERATION: ${{ inputs.operation }}
+  INFRA_OPERATION: state
   TESTER_EMAILS: '[]'
   INFRA_RETENTION_PROTECTION: 'true'
   GH_TELEMETRY: disabled
@@ -56,7 +51,7 @@ jobs:
   # operation with the record it produced; `state` is the read-only entry.
   state:
     needs: preflight
-    if: github.ref == 'refs/heads/main' && inputs.operation == 'state'
+    if: github.ref == 'refs/heads/main'
     environment: beta
     runs-on: ubuntu-latest
     timeout-minutes: 60
