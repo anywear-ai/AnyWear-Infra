@@ -1,10 +1,11 @@
 import { spawnSync } from 'node:child_process';
+import {
+  auditCommand,
+  evaluateAuditReport,
+  formatAuditVerdict,
+} from './lib/audit-advisories.mjs';
 
-const isWindows = process.platform === 'win32';
-const command = isWindows ? (process.env.ComSpec ?? 'cmd.exe') : 'npm';
-const args = isWindows
-  ? ['/d', '/s', '/c', 'npm audit --omit=dev --audit-level low --json']
-  : ['audit', '--omit=dev', '--audit-level', 'low', '--json'];
+const { command, args } = auditCommand();
 const result = spawnSync(
   command,
   args,
@@ -26,43 +27,15 @@ try {
 }
 
 const vulnerabilities = report.vulnerabilities ?? {};
+const { findings, failing } = evaluateAuditReport(report);
+const verdict = formatAuditVerdict({ findings, failing });
 
-function collectAdvisoryIds(packageName, seen = new Set()) {
-  if (seen.has(packageName)) return new Set();
-  seen.add(packageName);
+// The report block always prints, including every advisory below the threshold;
+// only a failing subset adds the second block and exits non-zero.
+for (const line of verdict.report) console.log(line);
 
-  const vulnerability = vulnerabilities[packageName];
-  const advisoryIds = new Set();
-  for (const cause of vulnerability?.via ?? []) {
-    if (typeof cause === 'string') {
-      for (const id of collectAdvisoryIds(cause, seen)) advisoryIds.add(id);
-      continue;
-    }
-
-    const githubId = typeof cause.url === 'string'
-      ? cause.url.match(/GHSA-[\w-]+/)?.[0]
-      : undefined;
-    advisoryIds.add(githubId ?? `npm:${String(cause.source ?? 'unknown')}`);
-  }
-  return advisoryIds;
-}
-
-const failures = [];
-for (const packageName of Object.keys(vulnerabilities)) {
-  const advisoryIds = collectAdvisoryIds(packageName);
-  if (advisoryIds.size === 0) {
-    failures.push(`${packageName}: no advisory identifier was reported`);
-    continue;
-  }
-
-  for (const advisoryId of advisoryIds) {
-    failures.push(`${packageName}: ${advisoryId}`);
-  }
-}
-
-if (failures.length > 0) {
-  console.error('Unapproved production dependency advisories:');
-  for (const failure of failures) console.error(`- ${failure}`);
+if (failing.length > 0) {
+  for (const line of verdict.failure) console.error(line);
   process.exit(1);
 }
 
