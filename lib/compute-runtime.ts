@@ -29,6 +29,9 @@ export interface ComputeRuntimeProps {
   vtoDeadLetterQueue: sqs.IQueue;
   autoTaggingQueue: sqs.IQueue;
   autoTaggingDeadLetterQueue: sqs.IQueue;
+  /** Issue #7: the third durable task family's queue pair, resolved from Platform. */
+  imageDerivativesQueue: sqs.IQueue;
+  imageDerivativesDeadLetterQueue: sqs.IQueue;
   cognitoUserPoolId: string;
   cognitoClientId: string;
   qWeatherApiKeySecret: secretsmanager.ISecret;
@@ -171,6 +174,8 @@ export class ComputeRuntime extends Construct {
     props.vtoQueue.grantConsumeMessages(workerTaskRole);
     props.autoTaggingQueue.grantSendMessages(workerTaskRole);
     props.autoTaggingQueue.grantConsumeMessages(workerTaskRole);
+    props.imageDerivativesQueue.grantSendMessages(workerTaskRole);
+    props.imageDerivativesQueue.grantConsumeMessages(workerTaskRole);
     // ECS task scale-in protection: the container agent signs these two calls
     // with the task role's credentials on the task's behalf. The task ARN has no
     // service segment, so the cluster's task ARNs are the narrowest stable
@@ -197,6 +202,7 @@ export class ComputeRuntime extends Construct {
       TASK_TRANSPORT: 'sqs',
       SQS_VTO_QUEUE_URL: props.vtoQueue.queueUrl,
       SQS_AUTO_TAGGING_QUEUE_URL: props.autoTaggingQueue.queueUrl,
+      SQS_IMAGE_DERIVATIVES_QUEUE_URL: props.imageDerivativesQueue.queueUrl,
       SERVICE_COMMIT_SHA: serviceCommit.valueAsString,
       IMAGE_DIGEST: imageDigest.valueAsString,
     };
@@ -439,6 +445,33 @@ export class ComputeRuntime extends Construct {
       });
       addAction(alarm);
     }
+    // Issue #7: the image-derivatives family gets the same two queue alarms every
+    // durable-task queue carries, but they are worker alarms, not bake signals:
+    // `deploymentAlarmNames` still enumerates exactly the six deployment-gate
+    // signals, so a standing derivative failure cannot fail an unrelated deploy.
+    // The calibration is the gate's own reviewed SQS table — the 150-second age
+    // limit and an empty DLQ — so the new queue cannot drift to a different
+    // "stalled" definition; the five-minute period and the two-period anti-flap
+    // setting match the two gate age alarms above.
+    const imageDerivativesAgeAlarm = new cloudwatch.Alarm(this, 'ImageDerivativesAgeAlarm', {
+      ...alarmProps,
+      alarmName: deploymentAlarmName(props.stage, 'image_derivatives_oldest_message')[0],
+      metric: props.imageDerivativesQueue.metricApproximateAgeOfOldestMessage(),
+      threshold: sqsOldestMessageAgeSeconds,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      evaluationPeriods: 2,
+    });
+    addAction(imageDerivativesAgeAlarm);
+    const imageDerivativesDlqAlarm = new cloudwatch.Alarm(this, 'ImageDerivativesDlqAlarm', {
+      ...alarmProps,
+      alarmName: deploymentAlarmName(props.stage, 'image_derivatives_dlq_depth')[0],
+      metric: props.imageDerivativesDeadLetterQueue.metricApproximateNumberOfMessagesVisible(),
+      // The gate's `sqs_dlq_depth.max_depth` is 0, so one visible dead letter is
+      // already past it; the sibling vto and auto-tagging alarms use the same 1.
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+    });
+    addAction(imageDerivativesDlqAlarm);
     const apiCpuAlarm = new cloudwatch.Alarm(this, 'ApiCpuAlarm', {
       ...alarmProps,
       alarmName: `${props.stage}-anywear-api-high-cpu`,

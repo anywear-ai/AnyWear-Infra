@@ -18,6 +18,7 @@ import {
   stageParameters,
   type StageParameter,
 } from './contracts.mjs';
+import { imageDerivativesQueueNames } from './task-queues';
 
 export type Stage = 'beta' | 'prod';
 
@@ -317,6 +318,13 @@ export interface PlatformInputs {
   vtoDeadLetterQueue: sqs.IQueue;
   autoTaggingQueue: sqs.IQueue;
   autoTaggingDeadLetterQueue: sqs.IQueue;
+  /**
+   * Issue #7: the third durable task family's queue pair. Unlike VTO and
+   * auto-tagging it is not a stage-contract parameter, so the Runtime stack
+   * resolves the deterministic Platform names instead.
+   */
+  imageDerivativesQueue: sqs.IQueue;
+  imageDerivativesDeadLetterQueue: sqs.IQueue;
   cluster: ecs.ICluster;
   apiSecurityGroup: ec2.ISecurityGroup;
   workerSecurityGroup: ec2.ISecurityGroup;
@@ -434,6 +442,23 @@ export function platformInputs(scope: Construct, props: PlatformInputsProps): Pl
     PLATFORM_REFERENCES.vtoDeadLetterQueueName, PLATFORM_REFERENCES.vtoDeadLetterQueueUrl);
   const autoTaggingDeadLetterQueue = deadLetterQueue('PlatformAutoTaggingDeadLetterQueue',
     PLATFORM_REFERENCES.autoTaggingDeadLetterQueueName, PLATFORM_REFERENCES.autoTaggingDeadLetterQueueUrl);
+  // Issue #7: the image-derivatives queue pair is created by `AsyncRuntime` beside
+  // the two stage-contract families, but it does not extend the reviewed 36-name
+  // stage contract. The Runtime stack therefore resolves the deterministic
+  // Platform names from the one reviewed convention (`lib/task-queues.ts`),
+  // exactly as it resolves the QWeather secret by name; the Platform
+  // `ImageDerivativesQueueUrl` and `ImageDerivativesDlqUrl` outputs publish the
+  // deployed URLs for readback. The account and region are the two constants this
+  // file already composes stage-base ARNs from.
+  const imageDerivativesNames = imageDerivativesQueueNames(stage);
+  const queueFromName = (id: string, name: string): sqs.IQueue => sqs.Queue.fromQueueAttributes(scope, id, {
+    queueArn: `arn:aws:sqs:${PLATFORM_REGION}:650880818323:${name}`,
+    queueName: name,
+    queueUrl: `https://sqs.${PLATFORM_REGION}.amazonaws.com/650880818323/${name}`,
+  });
+  const imageDerivativesQueue = queueFromName('PlatformImageDerivativesQueue', imageDerivativesNames.queue);
+  const imageDerivativesDeadLetterQueue = queueFromName('PlatformImageDerivativesDeadLetterQueue',
+    imageDerivativesNames.deadLetterQueue);
   // These eight cleanup fixtures are unconditional stage-base parameters. Their
   // values are consumed only by CleanupOperation, but the parameters are declared
   // by every Base synthesis because the publication rule has one shape (#382).
@@ -491,6 +516,8 @@ export function platformInputs(scope: Construct, props: PlatformInputsProps): Pl
     vtoDeadLetterQueue,
     autoTaggingQueue,
     autoTaggingDeadLetterQueue,
+    imageDerivativesQueue,
+    imageDerivativesDeadLetterQueue,
     cluster,
     apiSecurityGroup,
     workerSecurityGroup,

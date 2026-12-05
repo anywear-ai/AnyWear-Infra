@@ -24,5 +24,18 @@
     "maxAttempts": 3,
     "maxReceives": 9,
     "terminalRedriveSeconds": 1
+  },
+  "image-derivatives": {
+    "queueVisibilitySeconds": 300,
+    "receiveVisibilitySeconds": 120,
+    "dbLeaseMs": 180000,
+    "sqsHeartbeatMs": 30000,
+    "retryDelayBaseMs": 1000,
+    "retryDelayMaxMs": 60000,
+    "outboxRetryDelayMs": 5000,
+    "outboxMaxAttempts": 5,
+    "maxAttempts": 3,
+    "maxReceives": 9,
+    "terminalRedriveSeconds": 1
   }
 }

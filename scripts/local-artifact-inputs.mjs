@@ -17,7 +17,7 @@ export const RUNTIME_POLICY_FILE = 'runtime-policy.json';
 
 export function loadLocalArtifactInputs(directory) {
   const policy = parseJson(readFileSync(path.join(directory, RUNTIME_POLICY_FILE)));
-  exact(policy, ['vto', 'auto-tagging'], 'runtime policy');
+  exact(policy, ['vto', 'auto-tagging', 'image-derivatives'], 'runtime policy');
   for (const item of Object.values(policy)) {
     exact(item, POLICY_KEYS, 'task runtime policy');
     for (const key of POLICY_KEYS) integer(item[key], `runtime policy ${key}`);
