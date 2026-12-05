@@ -3,6 +3,7 @@ import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { Construct } from 'constructs';
 import type { RuntimePolicy } from './artifact-inputs';
+import { imageDerivativesQueueNames } from './task-queues';
 
 export interface AsyncRuntimeProps {
   stage: string;
@@ -22,6 +23,8 @@ export class AsyncRuntime extends Construct {
   readonly vtoDeadLetterQueue: sqs.Queue;
   readonly autoTaggingQueue: sqs.Queue;
   readonly autoTaggingDeadLetterQueue: sqs.Queue;
+  readonly imageDerivativesQueue: sqs.Queue;
+  readonly imageDerivativesDeadLetterQueue: sqs.Queue;
 
   constructor(scope: Construct, id: string, props: AsyncRuntimeProps) {
     super(scope, id);
@@ -50,6 +53,15 @@ export class AsyncRuntime extends Construct {
       'AutoTaggingDeadLetterQueue',
       `${props.stage}-anywear-auto-tagging-dlq`,
     );
+    // Issue #7: the image-derivatives family is a durable task like VTO and
+    // auto-tagging, so it gets the same one-queue-one-DLQ pair. Its settings come
+    // from the Service release's runtime policy, so the queue budget is the
+    // Service's decision, not a CDK constant.
+    const imageDerivativesNames = imageDerivativesQueueNames(props.stage);
+    this.imageDerivativesDeadLetterQueue = this.createDeadLetterQueue(
+      'ImageDerivativesDeadLetterQueue',
+      imageDerivativesNames.deadLetterQueue,
+    );
     this.vtoQueue = this.createTaskQueue(
       'VtoQueue',
       `${props.stage}-anywear-vto`,
@@ -61,6 +73,12 @@ export class AsyncRuntime extends Construct {
       `${props.stage}-anywear-auto-tagging`,
       props.runtimePolicy['auto-tagging'],
       this.autoTaggingDeadLetterQueue,
+    );
+    this.imageDerivativesQueue = this.createTaskQueue(
+      'ImageDerivativesQueue',
+      imageDerivativesNames.queue,
+      props.runtimePolicy['image-derivatives'],
+      this.imageDerivativesDeadLetterQueue,
     );
   }
 

@@ -76,6 +76,8 @@ export class RuntimeStack extends cdk.Stack {
       vtoDeadLetterQueue: platform.vtoDeadLetterQueue,
       autoTaggingQueue: platform.autoTaggingQueue,
       autoTaggingDeadLetterQueue: platform.autoTaggingDeadLetterQueue,
+      imageDerivativesQueue: platform.imageDerivativesQueue,
+      imageDerivativesDeadLetterQueue: platform.imageDerivativesDeadLetterQueue,
       cluster: platform.cluster,
       apiSecurityGroup: platform.apiSecurityGroup,
       workerSecurityGroup: platform.workerSecurityGroup,
@@ -113,6 +115,7 @@ export class RuntimeStack extends cdk.Stack {
         taggingQueueUrl: platform.autoTaggingQueue.queueUrl,
         vtoDlqUrl: platform.vtoDeadLetterQueue.queueUrl,
         taggingDlqUrl: platform.autoTaggingDeadLetterQueue.queueUrl,
+        imageDerivativesDlqUrl: platform.imageDerivativesDeadLetterQueue.queueUrl,
       };
       this.cleanupOperation = new CleanupOperation(this, 'CleanupOperation', cleanupProps);
     }
