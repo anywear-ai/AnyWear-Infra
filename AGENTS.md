@@ -282,8 +282,12 @@ git diff --check
 ```
 
 `npm run check` runs CDK build/tests and Node contract/workflow tests. The
-production dependency audit allows no exception: any advisory it reports fails
-the run, and the repair is a dependency version change, not a suppression.
+production dependency audit runs `npm audit --omit=dev --audit-level high`
+and prints every advisory it finds as `<package>: <advisory id>` with its
+resolved severity; only a `high` or `critical` advisory fails the run, so a
+`low` or `moderate` advisory stays visible without blocking a merge. There is
+no suppression, exception map or per-advisory allowlist: the repair for a
+failing advisory is a dependency version change.
 Original deployed CFN templates and physical inventories remain an independent
 release check.
 
