@@ -94,15 +94,17 @@ test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
     const { template } = synthesize(variant);
     const resources = Object.entries(template.Resources) as Array<[string, any]>;
     const alarms = resources.filter(([, resource]) => resource.Type === 'AWS::CloudWatch::Alarm');
-    // Issue #321 adds two worker alarms to the same nine names #220 left: eleven
-    // named alarms, no alarm added, removed or renamed for any other signal. The
-    // autoscaling policies' own alarms are unnamed and outside this set.
+    // Issue #321 added two worker alarms to the same nine names #220 left; issue
+    // #7 adds the image-derivatives queue pair. Thirteen named alarms, and every
+    // bake signal still names one of them. The autoscaling policies' own alarms
+    // are unnamed and outside this set.
     const expectedSuffixes = ['vto-dlq-not-empty', 'auto-tagging-dlq-not-empty', 'vto-oldest-message',
-      'auto-tagging-oldest-message', 'api-high-cpu', 'alb-5xx', 'api-p95-latency',
+      'auto-tagging-oldest-message', 'image-derivatives-oldest-message', 'image-derivatives-dlq-not-empty',
+      'api-high-cpu', 'alb-5xx', 'api-p95-latency',
       'ecs-running-not-desired', 'outbox-oldest-age',
       'object-deletion-abandoned', 'object-deletion-reaper-tick'];
     const named = alarms.filter(([, alarm]) => typeof alarm.Properties.AlarmName === 'string');
-    expect(named).toHaveLength(11);
+    expect(named).toHaveLength(13);
     const byName = new Map(named.map(([, alarm]) => [alarm.Properties.AlarmName, alarm]));
     expect([...byName.keys()].sort()).toEqual(expectedSuffixes.map((suffix) => `${variant.stage}-anywear-${suffix}`).sort());
     // Every alarm the bake's six signals name is one of them, so `describe-alarms`
@@ -125,6 +127,34 @@ test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
       expect(alarm.Properties.EvaluationPeriods).toBe(2);
       expect(alarm.Properties.TreatMissingData).toBe('notBreaching');
     }
+
+    // Issue #7: the image-derivatives queue pair carries the same two alarms on
+    // the same gate calibration, but they stay worker alarms — `deploymentAlarmNames`
+    // above still names exactly the six bake signals.
+    const imageDerivativesQueue = `${variant.stage}-anywear-image-derivatives`;
+    const imageDerivativesDlq = `${variant.stage}-anywear-image-derivatives-dlq`;
+    const derivativesAgeAlarm = byName.get(`${variant.stage}-anywear-image-derivatives-oldest-message`);
+    expect(derivativesAgeAlarm).toBeDefined();
+    expect(derivativesAgeAlarm.Properties.Threshold).toBe(sqsThreshold);
+    expect(derivativesAgeAlarm.Properties.Period).toBe(300);
+    expect(derivativesAgeAlarm.Properties.EvaluationPeriods).toBe(2);
+    expect(derivativesAgeAlarm.Properties.ComparisonOperator).toBe('GreaterThanThreshold');
+    expect(derivativesAgeAlarm.Properties.TreatMissingData).toBe('notBreaching');
+    expect(derivativesAgeAlarm.Properties.Namespace).toBe('AWS/SQS');
+    expect(derivativesAgeAlarm.Properties.MetricName).toBe('ApproximateAgeOfOldestMessage');
+    expect(derivativesAgeAlarm.Properties.Dimensions)
+      .toEqual([{ Name: 'QueueName', Value: imageDerivativesQueue }]);
+    expect(derivativesAgeAlarm.Properties.AlarmActions === undefined).toBe(variant.stage !== 'beta');
+    const derivativesDlqAlarm = byName.get(`${variant.stage}-anywear-image-derivatives-dlq-not-empty`);
+    expect(derivativesDlqAlarm).toBeDefined();
+    expect(derivativesDlqAlarm.Properties.Threshold).toBe(1);
+    expect(derivativesDlqAlarm.Properties.ComparisonOperator).toBe('GreaterThanOrEqualToThreshold');
+    expect(derivativesDlqAlarm.Properties.TreatMissingData).toBe('notBreaching');
+    expect(derivativesDlqAlarm.Properties.Namespace).toBe('AWS/SQS');
+    expect(derivativesDlqAlarm.Properties.MetricName).toBe('ApproximateNumberOfMessagesVisible');
+    expect(derivativesDlqAlarm.Properties.Dimensions)
+      .toEqual([{ Name: 'QueueName', Value: imageDerivativesDlq }]);
+    expect(derivativesDlqAlarm.Properties.AlarmActions === undefined).toBe(variant.stage !== 'beta');
 
     // The outbox alarm keeps its name, metric, statistic, period, evaluation
     // periods, comparison and missing-data treatment; only the threshold moved.
@@ -237,6 +267,28 @@ test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
     expect(filterByMetric('ObjectDeletionAbandonedCount').Properties.MetricTransformations[0].MetricValue)
       .toBe('$.objectDeletionAbandoned');
     expect(filterByMetric('ObjectDeletionReaperTick').Properties.MetricTransformations[0].MetricValue).toBe('1');
+  },
+);
+
+test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
+  '%s injects the image-derivatives queue URL beside the two older task queues',
+  (name, variant) => {
+    const { template } = synthesize(variant);
+    const queueName = `${variant.stage}-anywear-image-derivatives`;
+    for (const family of [`${variant.stage}-anywear-api`, `${variant.stage}-anywear-worker`]) {
+      const definition = Object.values(template.Resources).find((resource: any) => (
+        resource.Type === 'AWS::ECS::TaskDefinition' && resource.Properties.Family === family)) as any;
+      expect(definition).toBeDefined();
+      const environment = definition.Properties.ContainerDefinitions[0].Environment;
+      expect(environment).toEqual(expect.arrayContaining([
+        { Name: 'SQS_IMAGE_DERIVATIVES_QUEUE_URL',
+          Value: `https://sqs.ap-east-1.amazonaws.com/650880818323/${queueName}` },
+      ]));
+      // The two older URLs stay, so one release reads all three family URLs.
+      for (const older of ['SQS_VTO_QUEUE_URL', 'SQS_AUTO_TAGGING_QUEUE_URL']) {
+        expect(environment.some((entry: any) => entry.Name === older)).toBe(true);
+      }
+    }
   },
 );
 

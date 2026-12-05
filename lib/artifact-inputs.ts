@@ -9,6 +9,7 @@ export interface RuntimePolicyEntry {
 export interface RuntimePolicy {
   vto: RuntimePolicyEntry;
   'auto-tagging': RuntimePolicyEntry;
+  'image-derivatives': RuntimePolicyEntry;
 }
 export interface ArtifactInputs {
   lambdas: { 'pre-sign-up': { path: string }; 'post-confirmation': { path: string } };

@@ -434,7 +434,7 @@ describe('Platform safety controls', () => {
     const resources = Object.values(synthesizePlatform('dev').Resources) as any[];
 
     expect(resources.filter((resource) => resource.Type === 'AWS::RDS::DBCluster')).toHaveLength(0);
-    expect(resources.filter((resource) => resource.Type === 'AWS::SQS::Queue')).toHaveLength(4);
+    expect(resources.filter((resource) => resource.Type === 'AWS::SQS::Queue')).toHaveLength(6);
     expect(resources.filter((resource) => resource.Type === 'AWS::ECR::Repository')).toHaveLength(1);
     expect(resources.filter((resource) => resource.Type === 'AWS::ECS::Cluster')).toHaveLength(0);
     expect(resources.filter((resource) => resource.Type === 'AWS::ECS::Service')).toHaveLength(0);
@@ -447,7 +447,7 @@ describe('Platform safety controls', () => {
 
     expect(resources.filter((resource) => resource.Type === 'AWS::RDS::DBCluster')).toHaveLength(1);
     expect(resources.filter((resource) => resource.Type === 'AWS::ECR::Repository')).toHaveLength(1);
-    expect(resources.filter((resource) => resource.Type === 'AWS::SQS::Queue')).toHaveLength(4);
+    expect(resources.filter((resource) => resource.Type === 'AWS::SQS::Queue')).toHaveLength(6);
     expect(resources.filter((resource) => resource.Type === 'AWS::ECS::Cluster')).toHaveLength(1);
     expect(resources.filter((resource) => resource.Type === 'AWS::ECS::Service')).toHaveLength(0);
     expect(resources.filter((resource) => resource.Type === 'AWS::ElasticLoadBalancingV2::LoadBalancer')).toHaveLength(0);
@@ -458,6 +458,17 @@ describe('Platform safety controls', () => {
       .map((resource) => resource.Properties?.RoleName);
     expect(roleNames).toContain('beta-anywear-migration-task');
     expect(roleNames).toContain('beta-anywear-verification-task');
+  });
+
+  it('publishes the image-derivatives queue URL on every stage and its DLQ URL on Beta', () => {
+    for (const stage of ['dev', 'beta', 'prod']) {
+      const template = synthesizePlatform(stage);
+      expect(template.Outputs.ImageDerivativesQueueUrl).toBeDefined();
+      expect(template.Outputs.ImageDerivativesQueueUrl.Value)
+        .toEqual({ Ref: expect.stringMatching(/^AsyncRuntimeImageDerivativesQueue[A-F0-9]{8}$/) });
+      // The dead-letter URLs stay Beta-only, exactly like the two older families.
+      expect(template.Outputs.ImageDerivativesDlqUrl === undefined).toBe(stage !== 'beta');
+    }
   });
 
   it('uses the dedicated QWeather API host for every stage by default', () => {

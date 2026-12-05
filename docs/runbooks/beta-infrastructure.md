@@ -1039,6 +1039,7 @@ No threshold has a stage branch: Beta and Production synthesize the same values.
 | --- | --- | --- | --- | --- | --- |
 | `<stage>-anywear-vto-oldest-message` | 150 s (was 300 s) | 300 s × 2 | two consecutive five-minute SQS periods above 150 s: about 10 minutes plus SQS publication lag | `sqs_oldest_message_age.max_seconds = 150` | threshold equal; detection deliberately later |
 | `<stage>-anywear-auto-tagging-oldest-message` | 150 s (was 300 s) | 300 s × 2 | same | same | threshold equal; detection deliberately later |
+| `<stage>-anywear-image-derivatives-oldest-message` | 150 s | 300 s × 2 | same | `sqs_oldest_message_age.max_seconds = 150` | threshold shared; worker alarm only — no bake signal names this queue |
 | `<stage>-anywear-outbox-oldest-age` | 150000 ms (was 300000 ms) | 60 s × 2 | about 1–2 minutes; immediately (subject to the two-period rule) when a non-empty backlog is reported without an age | `outbox_oldest_age.max_age_milliseconds = 150000` | threshold equal; detection inside the bake window |
 
 **The 150001 ms sentinel.** The outbox alarm reads `AnyWear/Worker`
@@ -1062,9 +1063,14 @@ evaluate mostly empty windows, and `TreatMissingData: notBreaching` would punch
 holes in detection; `evaluationPeriods: 2` is the pre-existing anti-flap
 calibration, and dropping it to 1 would page on a single five-minute statistic. The
 bake is the **deployment-window** control: it refuses a stalled queue within one
-300-second window. These three alarms are the **continuing surface** an operator
+300-second window. These four alarms are the **continuing surface** an operator
 watches between deployments, and their roughly ten-minute SQS latency is that
-surface's recorded property, not a defect.
+surface's recorded property, not a defect. The image-derivatives pair (issue #7) is
+a **worker alarm**: the bake's `sqs_oldest_message_age` and `sqs_dlq_depth` signals
+name only the VTO and auto-tagging queues, so a derivative backlog or its
+`<stage>-anywear-image-derivatives-dlq-not-empty` page never fails an unrelated deploy.
+Its threshold comes from the same gate table, so a later recalibration reaches it on
+the next Runtime deploy.
 
 **The object-deletion ledger's standing state and its two alarms (issue #321)**
 

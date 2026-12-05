@@ -50,6 +50,8 @@ export class PlatformStack extends cdk.Stack {
   readonly vtoDeadLetterQueue: sqs.Queue;
   readonly autoTaggingQueue: sqs.Queue;
   readonly autoTaggingDeadLetterQueue: sqs.Queue;
+  readonly imageDerivativesQueue: sqs.Queue;
+  readonly imageDerivativesDeadLetterQueue: sqs.Queue;
   readonly wardrobeBucket: s3.Bucket;
   readonly clientBucket?: s3.Bucket;
   readonly clientDistribution?: cloudfront.Distribution;
@@ -90,6 +92,8 @@ export class PlatformStack extends cdk.Stack {
     this.vtoDeadLetterQueue = asyncRuntime.vtoDeadLetterQueue;
     this.autoTaggingQueue = asyncRuntime.autoTaggingQueue;
     this.autoTaggingDeadLetterQueue = asyncRuntime.autoTaggingDeadLetterQueue;
+    this.imageDerivativesQueue = asyncRuntime.imageDerivativesQueue;
+    this.imageDerivativesDeadLetterQueue = asyncRuntime.imageDerivativesDeadLetterQueue;
 
     if (stage === 'beta') {
       this.operationsTopic = new sns.Topic(this, 'OperationsTopic', {
@@ -713,9 +717,13 @@ export class PlatformStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'ServiceRepositoryName', { value: this.repository.repositoryName });
     new cdk.CfnOutput(this, 'VtoQueueUrl', { value: this.vtoQueue.queueUrl });
     new cdk.CfnOutput(this, 'AutoTaggingQueueUrl', { value: this.autoTaggingQueue.queueUrl });
+    // Issue #7: the third durable task family's queue URL is published on every
+    // stage like the two above; the dead-letter URL joins the Beta-only pair.
+    new cdk.CfnOutput(this, 'ImageDerivativesQueueUrl', { value: this.imageDerivativesQueue.queueUrl });
     if (stage === 'beta') {
       new cdk.CfnOutput(this, 'VtoDlqUrl', { value: this.vtoDeadLetterQueue.queueUrl });
       new cdk.CfnOutput(this, 'AutoTaggingDlqUrl', { value: this.autoTaggingDeadLetterQueue.queueUrl });
+      new cdk.CfnOutput(this, 'ImageDerivativesDlqUrl', { value: this.imageDerivativesDeadLetterQueue.queueUrl });
     }
     if (this.database && this.cluster && this.oneShotSecurityGroup && this.migrationTaskRole && this.verificationTaskRole && this.oneShotExecutionRole && this.oneShotLogGroup) {
       new cdk.CfnOutput(this, 'DatabaseEndpoint', { value: this.database.clusterEndpoint.socketAddress });

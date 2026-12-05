@@ -73,7 +73,7 @@ test('the threshold table and comparison strings are stage-free; only names carr
 // that reads it cannot disagree, and they are deliberately absent from the six
 // gate signals and their comparisons: the 300-second bake cannot observe an
 // hours-long failure and must not fail every deploy on standing debt.
-test('the worker alarm thresholds and their deployed names are the reviewed stage-free pair', () => {
+test('the worker alarm thresholds and their deployed names are the reviewed stage-free set', () => {
   assert.deepEqual(Object.keys(WORKER_ALARM_THRESHOLDS), [
     'object_deletion_abandoned', 'object_deletion_reaper_tick',
   ]);
@@ -104,6 +104,13 @@ test('the worker alarm thresholds and their deployed names are the reviewed stag
   assert.deepEqual(deploymentAlarmName('beta', 'object_deletion_abandoned'), ['beta-anywear-object-deletion-abandoned']);
   assert.deepEqual(deploymentAlarmName('beta', 'object_deletion_reaper_tick'), ['beta-anywear-object-deletion-reaper-tick']);
   assert.deepEqual(deploymentAlarmName('prod', 'object_deletion_reaper_tick'), ['prod-anywear-object-deletion-reaper-tick']);
+  // Issue #7 adds the third durable task family's queue alarms to the same worker
+  // table: they are calibrated from the gate's SQS thresholds but no bake signal
+  // names them, so the six-signal surface does not move.
+  assert.deepEqual(deploymentAlarmName('beta', 'image_derivatives_oldest_message'),
+    ['beta-anywear-image-derivatives-oldest-message']);
+  assert.deepEqual(deploymentAlarmName('beta', 'image_derivatives_dlq_depth'),
+    ['beta-anywear-image-derivatives-dlq-not-empty']);
   assert.throws(() => deploymentAlarmName('Beta', 'object_deletion_abandoned'), /Invalid deployment stage/);
   // The worker alarms are not gate signals: the six-name list, the gate threshold
   // table and the six alarm names keep exactly their old surface.
