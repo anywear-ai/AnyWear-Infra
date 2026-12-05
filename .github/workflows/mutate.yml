@@ -20,13 +20,14 @@ on:
         default: ''
       # The deploy chain's context (#226) and the Client publication chain's (#344).
       # Only `deploy-runtime` accepts `deploy` and only `publish-client` accepts
-      # `publish`; both accept the `manual` default with no run URL, and `release`
-      # is refused in the credential-free preflight everywhere so a tag-shaped
-      # dispatch fails loudly.
+      # `publish`; both accept the `manual` default with no run URL. No value names the
+      # release chain: a version tag proves a qualification record and changes nothing
+      # in Beta, so the chain has no dispatch value and a tag-shaped dispatch is
+      # rejected at the dispatch layer.
       delivery_trigger:
-        description: Entry event; deploy (the Service deploy chain) for deploy-runtime, publish (the Client publication chain) for publish-client, or manual. release is refused
+        description: "Entry event; deploy (the Service deploy chain) for deploy-runtime, publish (the Client publication chain) for publish-client, or manual. No value names the release chain: a version tag proves a qualification record and changes nothing in Beta, so the chain has no dispatch value and a tag-shaped dispatch is rejected at the dispatch layer"
         type: choice
-        options: [deploy, release, manual, publish]
+        options: [deploy, manual, publish]
         default: manual
         required: true
       dispatched_by:

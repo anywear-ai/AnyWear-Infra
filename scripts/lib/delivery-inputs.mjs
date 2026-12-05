@@ -8,11 +8,12 @@ import { matches, HASH } from './json-contract.mjs';
 // twelve operations refuse a trigger that carries context, so a chain-shaped
 // dispatch to the wrong operation fails loudly instead of being ignored.
 //
-// `release` is representable and refused everywhere: a version tag proves a
-// qualification record and changes nothing in Beta, so it has no operation here.
-// Keeping the value in the enum makes the forbidden path a refusal with a message
-// rather than an input the workflow cannot accept at all.
-export const DELIVERY_TRIGGERS = Object.freeze(['deploy', 'release', 'manual', 'publish']);
+// `DELIVERY_TRIGGERS` is the accepted entry-event set: `deploy` from the Service
+// deploy chain, `publish` from the Client publication chain, and `manual` for a
+// hand dispatch. No value names the release chain: a version tag proves a
+// qualification record and changes nothing in Beta, so the chain has no dispatch
+// value and a tag-shaped dispatch is rejected at the dispatch layer.
+export const DELIVERY_TRIGGERS = Object.freeze(['deploy', 'manual', 'publish']);
 // The two operations that may carry an entry event. `deploy-runtime` takes the
 // Service deploy chain's `deploy`; `publish-client` takes the Client publication
 // chain's `publish`. Both also accept a manual dispatch, which carries none.
@@ -53,11 +54,6 @@ export function validateDeliveryInput(env = process.env, operation = env.INFRA_O
       throw new Error(`Only ${DELIVERY_TRIGGER_OPERATIONS.join(' and ')} take a dispatching run; ${operation} accepts no dispatched_by`);
     }
     return null;
-  }
-  // The exact refusal the ADR records, and the reason a tag-shaped dispatch to this
-  // workflow fails loudly instead of running a deploy or a publication.
-  if (deliveryTrigger === 'release') {
-    throw new Error('delivery_trigger=release is refused: the release chain never deploys');
   }
   if (!DELIVERY_TRIGGERS.includes(deliveryTrigger)) {
     throw new Error(`${operation} requires an explicit delivery trigger: ${DELIVERY_TRIGGERS.join(', ')}`);

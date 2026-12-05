@@ -117,10 +117,10 @@ test('a Client publication dispatches smoke/deploy-smoke and nothing else', () =
   // A manual publication keeps the same no-wait shape.
   assert.deepEqual(gatePayload(publishEnv({ DELIVERY_TRIGGER: 'manual', DISPATCHED_BY: '' })), payload);
   // The deploy chain's event belongs to the Runtime deployment, not to a publication.
-  assert.throws(() => gatePayload(publishEnv({ DELIVERY_TRIGGER: 'deploy', DISPATCHED_BY: dispatchedBy })),
-    /publish-client requires delivery_trigger=publish or manual/);
-  assert.throws(() => gatePayload(publishEnv({ DELIVERY_TRIGGER: 'release' })),
-    /delivery_trigger=release is refused/);
+  for (const trigger of ['deploy', 'release']) {
+    assert.throws(() => gatePayload(publishEnv({ DELIVERY_TRIGGER: trigger, DISPATCHED_BY: dispatchedBy })),
+      /publish-client requires delivery_trigger=publish or manual/, trigger);
+  }
   // The dispatch is the same REST call with this run's URL as the key.
   const args = dispatchArguments(payload);
   assert.deepEqual(inputFields(args), payload);
@@ -226,12 +226,12 @@ test('a fallback listing failure is retried and named when the attempts are exha
   assert.deepEqual(waits, [FALLBACK_WAIT_MS], 'the wait runs between the two attempts');
 });
 
-test('the hook refuses a missing token, a release trigger and an unknown operation before any call', async () => {
+test('the hook refuses a missing token, an undeclared trigger and an unknown operation before any call', async () => {
   const gh = fakeGh();
   await assert.rejects(dispatchGateRun({ env: dispatchEnv({ GH_TOKEN: '' }), run: gh.run, out: gh.out }),
     /write-scoped AnyWear-E2E App token/);
   await assert.rejects(dispatchGateRun({ env: dispatchEnv({ DELIVERY_TRIGGER: 'release', DISPATCHED_BY: dispatchedBy }),
-    run: gh.run, out: gh.out }), /delivery_trigger=release is refused/);
+    run: gh.run, out: gh.out }), /requires an explicit delivery trigger/);
   await assert.rejects(dispatchGateRun({ env: dispatchEnv({ INFRA_OPERATION: 'migrate' }),
     run: gh.run, out: gh.out }), /Only deploy-runtime and publish-client dispatches a gate run/);
   assert.deepEqual(gh.calls, [], 'no GitHub or AWS call precedes the refusal');
@@ -450,7 +450,7 @@ test('a payload failure publishes not_submitted before the dispatch runs', async
     const gh = fakeGh();
     await assert.rejects(dispatchGateRun({ env: dispatchEnv({ GITHUB_OUTPUT: output,
       DELIVERY_TRIGGER: 'release', DISPATCHED_BY: dispatchedBy }), run: gh.run, out: gh.out }),
-    /delivery_trigger=release is refused/);
+    /requires an explicit delivery trigger/);
     assert.deepEqual(gh.calls, [], 'the payload is built before any request');
     assert.equal(await readFile(output, 'utf8'), 'receipt=not_submitted\n',
       'the recorder reads a refusal, not an unknown dispatch');
