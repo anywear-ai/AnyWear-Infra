@@ -1386,13 +1386,19 @@ describe('Explicit infrastructure identity cutover', () => {
           'outfit-generations/*', 'task-attempts/vto/*'] } } },
     ]);
     // The pre-#217 grants are retained ahead of the two S3 statements: the
-    // database-secret read and the two-dead-letter-queue statement.
+    // database-secret read and the three-dead-letter-queue statement.
     expect(statements).toHaveLength(4);
     expect(statements[0].Action).toContain('secretsmanager:GetSecretValue');
     expect(statements[1].Action).toEqual(
       ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:ChangeMessageVisibility']);
-    expect(statements[1].Resource.map((resource: any) => template.Resources[resource['Fn::GetAtt'][0]]
-      .Properties.QueueName).sort()).toEqual(['beta-anywear-auto-tagging-dlq', 'beta-anywear-vto-dlq']);
+    const deadLetterQueueNames = statements[1].Resource.map((resource: any) => template.Resources[resource['Fn::GetAtt'][0]]
+      .Properties.QueueName).sort();
+    // Issue #7 adds the image-derivatives dead-letter queue to the same drain
+    // statement: the cleanup sweep must be able to receive, delete and extend the
+    // visibility of a dead letter from every durable task family.
+    expect(deadLetterQueueNames).toEqual([
+      'beta-anywear-auto-tagging-dlq', 'beta-anywear-image-derivatives-dlq', 'beta-anywear-vto-dlq',
+    ]);
     // The fixed cleanup task role carries no Cognito action and no SSM statement.
     const phasedRole = (Object.entries(template.Resources) as [string, any][]).find(([, resource]) => (
       resource.Type === 'AWS::IAM::Role' && resource.Properties.RoleName === 'beta-anywear-tester-cleanup-task'))![0];

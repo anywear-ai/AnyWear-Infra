@@ -34,6 +34,11 @@ export interface CleanupOperationProps {
   taggingQueueUrl: string;
   vtoDlqUrl: string;
   taggingDlqUrl: string;
+  /**
+   * Issue #7: the cleanup sweep drains the third durable task family's dead
+   * letters beside the VTO and auto-tagging queues.
+   */
+  imageDerivativesDlqUrl: string;
 }
 
 export class CleanupOperation extends Construct {
@@ -86,6 +91,7 @@ export class CleanupOperation extends Construct {
       'CleanupTaskDefinition', 'beta-anywear-cleanup', props.cleanupTaskRole,
       ['node', 'dist/ops/beta-cleanup-operation.js'], {
         ...commonEnvironment, SQS_VTO_DLQ_URL: props.vtoDlqUrl, SQS_AUTO_TAGGING_DLQ_URL: props.taggingDlqUrl,
+        SQS_IMAGE_DERIVATIVES_DLQ_URL: props.imageDerivativesDlqUrl,
       },
     );
 

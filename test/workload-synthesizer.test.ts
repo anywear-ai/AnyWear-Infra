@@ -292,6 +292,23 @@ test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
   },
 );
 
+test('the beta cleanup task definition carries the third dead-letter queue URL', () => {
+  const { template } = synthesize(VARIANTS[0]);
+  const definition = Object.values(template.Resources).find((resource: any) => (
+    resource.Type === 'AWS::ECS::TaskDefinition'
+      && resource.Properties.Family === 'beta-anywear-cleanup')) as any;
+  expect(definition).toBeDefined();
+  const environment = Object.fromEntries(definition.Properties.ContainerDefinitions[0].Environment
+    .map((entry: any) => [entry.Name, entry.Value]));
+  // Issue #7: the Service's cleanup sweep throws `dlq_scope_invalid` unless this
+  // variable is the exact third dead-letter queue URL, so the task definition
+  // must carry it beside the two older dead-letter URLs.
+  expect(environment.SQS_IMAGE_DERIVATIVES_DLQ_URL)
+    .toBe('https://sqs.ap-east-1.amazonaws.com/650880818323/beta-anywear-image-derivatives-dlq');
+  expect(environment).toHaveProperty('SQS_VTO_DLQ_URL');
+  expect(environment).toHaveProperty('SQS_AUTO_TAGGING_DLQ_URL');
+});
+
 test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
   '%s uses supported metric math for the ALB 5xx alarm',
   (name, variant) => {

@@ -115,6 +115,7 @@ export class RuntimeStack extends cdk.Stack {
         taggingQueueUrl: platform.autoTaggingQueue.queueUrl,
         vtoDlqUrl: platform.vtoDeadLetterQueue.queueUrl,
         taggingDlqUrl: platform.autoTaggingDeadLetterQueue.queueUrl,
+        imageDerivativesDlqUrl: platform.imageDerivativesDeadLetterQueue.queueUrl,
       };
       this.cleanupOperation = new CleanupOperation(this, 'CleanupOperation', cleanupProps);
     }

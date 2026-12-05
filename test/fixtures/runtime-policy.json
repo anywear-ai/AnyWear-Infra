@@ -27,8 +27,8 @@
   },
   "image-derivatives": {
     "queueVisibilitySeconds": 300,
-    "receiveVisibilitySeconds": 300,
-    "dbLeaseMs": 360000,
+    "receiveVisibilitySeconds": 120,
+    "dbLeaseMs": 180000,
     "sqsHeartbeatMs": 30000,
     "retryDelayBaseMs": 1000,
     "retryDelayMaxMs": 60000,

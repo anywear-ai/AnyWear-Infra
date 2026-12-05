@@ -448,7 +448,10 @@ export class PlatformStack extends cdk.Stack {
         this.database.secret?.grantRead(this.cleanupTaskRole);
         this.cleanupTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
           actions: ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:ChangeMessageVisibility'],
-          resources: [this.vtoDeadLetterQueue.queueArn, this.autoTaggingDeadLetterQueue.queueArn],
+          // Issue #7 adds the third durable task family's dead-letter queue; the
+          // cleanup sweep drains every family's dead letters under the one task role.
+          resources: [this.vtoDeadLetterQueue.queueArn, this.autoTaggingDeadLetterQueue.queueArn,
+            this.imageDerivativesDeadLetterQueue.queueArn],
         }));
         // Issue #217: the versioned cleanup operation's `cleanupTesterRecords`
         // deletes each captured user's objects under `wearable-items/<sub>/`
