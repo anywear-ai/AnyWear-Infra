@@ -1147,6 +1147,56 @@ test('the Beta runbook records the schema carry-forward and the non-reader actio
   }
 });
 
+// Issue #421 review B-1: three older statements presented the read-only refusal as
+// unconditional, which the delivered trigger-scoped carry-forward falsifies. This
+// test asserts each statement's own scoping — not the presence of the new bullet or
+// table — so deleting any one exception clause fails it. The three blocks are found
+// by their lead-ins and wrapped lines are matched whitespace-tolerantly.
+test('the Beta runbook scopes the read-only refusal to every case but the carry-forward', () => {
+  const markdown = readFileSync(new URL('../../docs/runbooks/beta-infrastructure.md', import.meta.url), 'utf8');
+  const lines = markdown.split('\n');
+
+  // Site 1: the `deploy-runtime` / `stop-runtime` operation row. Its refusal
+  // sentence stops the run, and the exception sentence scopes that stop to every
+  // case but the deploy chain's owed minimum.
+  const operationRow = lines.find((line) => line.startsWith('| `deploy-runtime` / `stop-runtime` |'));
+  assert.ok(operationRow, 'the deploy-runtime / stop-runtime operation row');
+  const refusalAt = operationRow.indexOf('stops the run with the stack');
+  const exceptionAt = operationRow.indexOf('the two owed reasons are the one exception');
+  assert.ok(refusalAt >= 0, 'the row still states the read-only refusal');
+  assert.ok(exceptionAt > refusalAt, 'the exception is appended after the refusal it scopes');
+  assert.match(operationRow, /`below-minimum-version` and\/or `below-minimum-migration-count`/);
+  assert.match(operationRow, /with the sealed asset validated, is carried forward in the same run/);
+  assert.match(operationRow, /only a manual dispatch or a refusal of any other kind stops the run/);
+  assert.match(operationRow, /the two owed reasons are the one exception/);
+
+  // Site 2: the section's opening paragraph. The gate still refuses, except on the
+  // deploy chain; a refusal that is not carried is what leaves the stack untouched.
+  const heading = lines.findIndex((line) => line.startsWith('### Schema-boundary gate and applied evidence'));
+  assert.ok(heading >= 0, 'the schema-boundary section heading');
+  let openingStart = heading + 1;
+  while (openingStart < lines.length && lines[openingStart].trim() === '') openingStart += 1;
+  let openingEnd = openingStart;
+  while (openingEnd < lines.length && lines[openingEnd].trim() !== '') openingEnd += 1;
+  const opening = lines.slice(openingStart, openingEnd).join('\n');
+  assert.match(opening, /except on the Service deploy chain's\s+`delivery_trigger=deploy`/);
+  assert.match(opening, /is carried forward in the same run before synthesis/);
+  assert.match(opening, /a refusal that is not carried leaves the Runtime stack's\s+`LastUpdatedTime`/);
+
+  // Site 3: the consequence bullet. A refused run still has no change set, and the
+  // one exception is the re-read that still refuses after the migration ran.
+  const consequenceStart = lines.findIndex((line) => line.startsWith('- **The consequence.**'));
+  assert.ok(consequenceStart >= 0, 'the consequence bullet');
+  let consequenceEnd = consequenceStart + 1;
+  while (consequenceEnd < lines.length && !lines[consequenceEnd].startsWith('- **')
+    && !lines[consequenceEnd].startsWith('## ') && !lines[consequenceEnd].startsWith('### ')) {
+    consequenceEnd += 1;
+  }
+  const consequence = lines.slice(consequenceStart, consequenceEnd).join('\n');
+  assert.match(consequence, /The one exception is a re-read that still\s+refuses after the carry-forward/);
+  assert.match(consequence, /applied journal may have advanced, and no change set\s+exists/);
+});
+
 // Issue #316: the settle window's value and its measured basis ship together. The
 // subsection is a real `###` heading (the runbook's two links resolve to its
 // anchor), so it is found as a heading and runs to the next heading or bold
