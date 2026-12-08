@@ -672,7 +672,7 @@ describe('Platform safety controls', () => {
     ]);
   });
 
-  it('expires only unpromoted task attempts after seven days', () => {
+  it('expires unpromoted task attempts after seven days', () => {
     const template = synthesizePlatform('beta');
     const bucket = Object.values(template.Resources).find(
       (resource: any) => resource.Type === 'AWS::S3::Bucket',
