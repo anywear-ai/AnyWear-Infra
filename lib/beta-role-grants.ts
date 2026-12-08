@@ -203,6 +203,15 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
     actions: ['cloudformation:DescribeStacks', 'cloudformation:GetTemplate', 'cloudformation:ListStackResources'],
     resources: [arn('cloudformation', 'stack', 'AnyWearEgressStack-beta/*')],
   }));
+  // Issue #415: `deploy-agent` settles the one agent service and the three-signal
+  // bake reads the same service under this role, so the runtime principal alone
+  // gains `ecs:DescribeServices` on `beta-anywear-agent`. It is deliberately not
+  // added to the shared `services` list: `describeRuntime` is also used by the
+  // deploy, data and E2E roles, and widening those is out of scope.
+  runtime.addToPrincipalPolicy(new iam.PolicyStatement({
+    actions: ['ecs:DescribeServices'],
+    resources: [arn('ecs', 'service', 'beta-anywear/beta-anywear-agent')],
+  }));
   // Issue #195: `deploy-runtime` reads the change set back as its AC 4 evidence
   // and executes it. The CDK CLI creates the change set through the bootstrap
   // deploy role; this restricted session only describes, executes or deletes it.

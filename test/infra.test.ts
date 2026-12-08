@@ -1807,6 +1807,48 @@ describe('Issue #166 runtime-role CloudFormation read surface', () => {
 // running gap of 0 or 1, so the contract's 120 seconds is encoded as two
 // consecutive 60-second periods above zero — not as a threshold of 120 next to a
 // 0/1 signal, which could never fire.
+// Issue #415: `deploy-agent` settles and bakes `beta-anywear-agent` under
+// `beta-infra-runtime-role`. Only that role gains `ecs:DescribeServices` on the
+// agent service; the deploy, data and E2E roles keep the two Service names from
+// the shared `describeRuntime`.
+describe('Issue #415 runtime-role agent service read surface', () => {
+  const runtimeRole = 'beta-infra-runtime-role';
+  const serviceArn = (name: string) => `arn:aws:ecs:ap-east-1:650880818323:service/beta-anywear/${name}`;
+  // The synthesized `arn()` is an `Fn::Join`; render it the way the deployed
+  // template resolves the partition/region/account refs.
+  const render = (value: any): string => {
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value)) return value.map(render).join(',');
+    if (value?.['Fn::Join']) {
+      const [separator, parts] = value['Fn::Join'];
+      return parts.map((part: any) => {
+        if (part?.Ref === 'AWS::Partition') return 'aws';
+        if (part?.Ref === 'AWS::Region') return 'ap-east-1';
+        if (part?.Ref === 'AWS::AccountId') return '650880818323';
+        return part;
+      }).join(separator);
+    }
+    return JSON.stringify(value);
+  };
+  const grantsFor = (template: any, name: string): any[] => (Object.values(template.Resources) as any[])
+    .filter((resource) => resource.Type === 'AWS::IAM::Policy' && resource.Properties.Roles?.includes(name))
+    .flatMap((policy) => policy.Properties.PolicyDocument.Statement);
+  const servicesFor = (template: any, name: string): string[] => grantsFor(template, name)
+    .filter((statement) => [statement.Action].flat().includes('ecs:DescribeServices'))
+    .flatMap((statement) => [statement.Resource].flat().map(render));
+
+  it('grants the runtime role the agent service and keeps it off the other roles', () => {
+    const template = synthesizePlatform('beta');
+    expect(servicesFor(template, runtimeRole).sort())
+      .toEqual([serviceArn('beta-anywear-agent'), serviceArn('beta-anywear-api'), serviceArn('beta-anywear-worker')]);
+    for (const role of ['beta-infra-deploy-role', 'beta-service-data-role', 'beta-e2e-qualification-role']) {
+      expect(servicesFor(template, role).sort())
+        .toEqual([serviceArn('beta-anywear-api'), serviceArn('beta-anywear-worker')]);
+      expect(servicesFor(template, role)).not.toContain(serviceArn('beta-anywear-agent'));
+    }
+  });
+});
+
 describe('Agent Runtime stack (Issue #415)', () => {
   function synthesizeAgent(): Record<string, any> {
     const app = new cdk.App();

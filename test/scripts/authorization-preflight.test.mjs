@@ -94,6 +94,19 @@ test('the runtime plan keeps the reviewed resource forms', () => {
   assert.ok(ssm.resources.includes('arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/cleanup_task_role_arn'));
   const lambda = plan.find((request) => request.pair === 'lambda/get-function');
   assert.ok(lambda.resources.includes('arn:aws:lambda:ap-east-1:650880818323:function:AnyWearPlatformStack-beta-*'));
+  // Issue #415: `deploy-agent` reads the agent service at settle and in the bake,
+  // so the runtime plan simulates the third service, not only the two Service
+  // names. The agent plan is asserted explicitly beside the universal plan.
+  const expectedServices = [
+    'arn:aws:ecs:ap-east-1:650880818323:service/beta-anywear/beta-anywear-agent',
+    'arn:aws:ecs:ap-east-1:650880818323:service/beta-anywear/beta-anywear-api',
+    'arn:aws:ecs:ap-east-1:650880818323:service/beta-anywear/beta-anywear-worker',
+  ];
+  assert.deepEqual(plan.find((request) => request.pair === 'ecs/describe-services').resources.sort(),
+    expectedServices);
+  const agentPlan = simulationRequests('runtime', operationEnvironment('deploy-agent'));
+  assert.deepEqual(agentPlan.find((request) => request.pair === 'ecs/describe-services').resources.sort(),
+    expectedServices);
   const egress = 'arn:aws:cloudformation:ap-east-1:650880818323:stack/AnyWearEgressStack-beta/*';
   for (const pair of ['cloudformation/describe-stacks', 'cloudformation/get-template',
     'cloudformation/list-stack-resources']) {

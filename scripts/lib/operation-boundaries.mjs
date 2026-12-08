@@ -474,12 +474,20 @@ export function sessionPolicy(kind, env, purpose = 'operation', resources = unde
       .concat(boundary.readOnly ? [] : simulate))];
     if (allowedFamilies.length) {
       const definitions = allowedFamilies.map(family => arn('ecs', `task-definition/beta-anywear-${family}:*`));
+      // Issue #415: the execution role comes from the same per-family table the
+      // registration allow-list uses, so `deploy-agent` passes the Platform-owned
+      // `beta-anywear-agent-oneshot-execution` role while every Service family
+      // keeps the generic one-shot execution role. The agent families' task roles
+      // already match the `beta-anywear-<family>-task` form; only the execution
+      // role differed, which refused `RegisterTaskDefinition` at run 48044828173.
+      const taskRoles = [...new Set(allowedFamilies.map(oneShotTaskRole))]
+        .map(role => `arn:aws:iam::650880818323:role/beta-anywear-${role}-task`);
+      const executionRoles = [...new Set(allowedFamilies.map(oneShotExecutionRole))]
+        .map(role => `arn:aws:iam::650880818323:role/${role}`);
       statements.push(statement(['ecs:RegisterTaskDefinition', 'ecs:RunTask'], definitions),
         statement('ecs:DeregisterTaskDefinition'),
-        statement('iam:PassRole', [...new Set(allowedFamilies.map(oneShotTaskRole))]
-          .map(role => `arn:aws:iam::650880818323:role/beta-anywear-${role}-task`)
-          .concat('arn:aws:iam::650880818323:role/beta-anywear-one-shot-execution'),
-        { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } }));
+        statement('iam:PassRole', [...taskRoles, ...executionRoles],
+          { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } }));
     }
     if (purpose === 'operation' && changedStackNames(env.INFRA_OPERATION).includes('AnyWearPlatformStack-beta')) {
       statements.push(statement('logs:PutRetentionPolicy', ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync', 'AnyWearPlatformStack-beta-*']

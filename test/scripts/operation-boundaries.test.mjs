@@ -269,6 +269,56 @@ test('session policies carry only the operation\'s own families', () => {
   }
 });
 
+// Issue #415 run 48044828173: `deploy-agent` registered
+// `beta-anywear-agent-bootstrap`, but the runtime session's `iam:PassRole`
+// statement only named the Service execution role, so `RegisterTaskDefinition`
+// was refused with "no session policy allows the iam:PassRole action". The whole
+// agent surface of that session is pinned here so the next denial cannot be a
+// second one-shot family or a task-definition ARN the session forgot.
+test('the deploy-agent runtime session passes the agent task and execution roles', () => {
+  const policyOf = (operation) => JSON.parse(sessionPolicy('runtime', env(operation)));
+  const statementFor = (operation, action) => policyOf(operation).Statement
+    .find((statement) => [statement.Action].flat().includes(action));
+  const resourcesOf = (statement) => [statement?.Resource ?? []].flat().sort();
+
+  const agentPassRole = statementFor('deploy-agent', 'iam:PassRole');
+  assert.ok(agentPassRole, 'deploy-agent must carry an iam:PassRole statement');
+  assert.deepEqual(resourcesOf(agentPassRole), [
+    'arn:aws:iam::650880818323:role/beta-anywear-agent-bootstrap-task',
+    'arn:aws:iam::650880818323:role/beta-anywear-agent-migrate-task',
+    'arn:aws:iam::650880818323:role/beta-anywear-agent-oneshot-execution',
+    'arn:aws:iam::650880818323:role/beta-anywear-agent-verify-task',
+  ]);
+  assert.deepEqual(agentPassRole.Condition,
+    { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } });
+
+  // The same session registers exactly the three agent families' task definitions
+  // and keeps the family-scoped deregister and the schema-journal log read.
+  assert.deepEqual(resourcesOf(statementFor('deploy-agent', 'ecs:RegisterTaskDefinition')), [
+    'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-bootstrap:*',
+    'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-migrate:*',
+    'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-verify:*',
+  ]);
+  assert.ok(statementFor('deploy-agent', 'ecs:DeregisterTaskDefinition'), 'deregister stays granted');
+  assert.ok(statementFor('deploy-agent', 'logs:GetLogEvents'), 'the schema-journal log read stays granted');
+  const agentPolicy = sessionPolicy('runtime', env('deploy-agent'));
+  assert.ok(agentPolicy.length < 2048, `the deploy-agent session policy is ${agentPolicy.length} bytes`);
+
+  // A non-agent operation keeps the generic execution role and never gains the
+  // agent one.
+  for (const [operation, taskRole] of [['migrate', 'beta-anywear-migration-task'],
+    ['deploy-runtime', 'beta-anywear-verification-task']]) {
+    const passRole = statementFor(operation, 'iam:PassRole');
+    assert.deepEqual(resourcesOf(passRole), [
+      `arn:aws:iam::650880818323:role/${taskRole}`,
+      'arn:aws:iam::650880818323:role/beta-anywear-one-shot-execution',
+    ].sort(), `${operation} keeps the Service execution role`);
+    assert.equal(resourcesOf(passRole)
+      .includes('arn:aws:iam::650880818323:role/beta-anywear-agent-oneshot-execution'), false,
+    `${operation} must not gain the agent execution role`);
+  }
+});
+
 // Issue #195: the bake runs only inside `deploy-runtime`, and its two new grants
 // are installed by a Platform deploy. The read table, the session policy and the
 // call allow-list are scoped together so no other operation requires them and
