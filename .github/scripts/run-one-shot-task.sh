@@ -223,7 +223,7 @@ environment="$(jq -n \
   'if ($role | startswith("agent-")) then
     # Issue #415: the agent one-shot configuration surface is exactly these
     # values. The image resolves its own connection fields from the agent secret;
-    # only the bootstrap also receives the Aurora master secret's ARN.
+    # only the bootstrap also receives the ARN of the Aurora master secret.
     [{name:"STAGE",value:$stage},
      {name:"AWS_REGION",value:$region},
      {name:"AGENT_COMMIT_SHA",value:$commit},
