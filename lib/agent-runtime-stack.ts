@@ -225,12 +225,19 @@ export class AgentRuntimeStack extends cdk.Stack {
       // The one agent service's count half. The bake's tolerance is a *positive
       // desired-minus-running gap sustained for 120 seconds*
       // (`longest_gap_seconds >= 120`), so the deployed alarm encodes the same
-      // thing: the expression is 0 or a positive gap, and the alarm needs two
-      // consecutive 60-second periods above 0 — exactly the contract's 120 seconds
-      // — before it fires. A threshold of the contract's 120 next to a 0/1 gap would
-      // never fire.
+      // thing: the difference is zero or negative when the service is at its
+      // desired count, and a positive value is the gap. Two consecutive 60-second
+      // periods above 0 are exactly the contract's 120 seconds before it fires.
+      // A threshold of the contract's 120 next to a 0/1 gap would never fire.
+      //
+      // The expression is deliberately a bare difference: CloudWatch metric math
+      // rejects the aggregate form `MAX([desired - running, 0])` that the first
+      // deployment used, because MAX received one time series and one scalar
+      // (`Unsupported operand type(s) for MAX: '[Array[TimeSeries, Scalar]]'`).
+      // No aggregate is needed — `GreaterThanThreshold 0` already ignores a
+      // negative value (running above desired during a rollout).
       metric: new cloudwatch.MathExpression({
-        expression: 'MAX([desired - running, 0])',
+        expression: 'desired - running',
         usingMetrics: {
           desired: containerInsights('DesiredTaskCount'),
           running: containerInsights('RunningTaskCount'),
