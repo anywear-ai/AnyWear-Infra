@@ -672,7 +672,7 @@ describe('Platform safety controls', () => {
     ]);
   });
 
-  it('expires only unpromoted task attempts after seven days', () => {
+  it('expires unpromoted task attempts after seven days', () => {
     const template = synthesizePlatform('beta');
     const bucket = Object.values(template.Resources).find(
       (resource: any) => resource.Type === 'AWS::S3::Bucket',
@@ -1878,6 +1878,14 @@ describe('Agent Runtime stack (Issue #415)', () => {
     const periods = (running.Properties.Metrics as any[])
       .filter((row) => row.MetricStat).map((row) => row.MetricStat.Period);
     expect(periods).toEqual([60, 60]);
+    // Issue #415 run 48055796855: `MAX([desired - running, 0])` mixed a time
+    // series with a scalar and CloudFormation refused to create the alarm. The
+    // expression is a single time-series difference now; pin it so the template
+    // cannot drift back to the rejected form.
+    const expressions = (running.Properties.Metrics as any[])
+      .filter((row) => typeof row.Expression === 'string').map((row) => row.Expression);
+    expect(expressions).toEqual(['desired - running']);
+    expect(JSON.stringify(running.Properties.Metrics)).not.toContain('MAX(');
     expect(running.Properties.Period).toBeUndefined();
     expect(running.Properties.ComparisonOperator).toBe('GreaterThanThreshold');
     expect(JSON.stringify(running.Properties.Metrics)).toContain('DesiredTaskCount');

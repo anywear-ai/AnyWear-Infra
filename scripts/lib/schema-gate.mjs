@@ -198,6 +198,72 @@ export const SCHEMA_BOUNDARY_REASONS = Object.freeze([
   'below-minimum-migration-count',
 ]);
 
+// Issue #421: the two stages one gate run can refuse at. The default is the
+// pre-mutation read every dispatch performs; `after-carry-forward` is the single
+// re-read the delivery path makes after it applied the release's own migration, so
+// its closing states what that run already did instead of claiming nothing ran.
+export const SCHEMA_GATE_STAGES = Object.freeze(['before-mutation', 'after-carry-forward']);
+export const SCHEMA_GATE_STAGE_BEFORE_MUTATION = SCHEMA_GATE_STAGES[0];
+export const SCHEMA_GATE_STAGE_AFTER_CARRY_FORWARD = SCHEMA_GATE_STAGES[1];
+// The closing sentence each stage's non-reader refusal ends with. Only the gate's
+// own comparison and asset refusals take it; the reader rule keeps its own text.
+export const SCHEMA_REFUSAL_CLOSINGS = Object.freeze({
+  [SCHEMA_GATE_STAGE_BEFORE_MUTATION]: 'nothing was synthesised or changed',
+  [SCHEMA_GATE_STAGE_AFTER_CARRY_FORWARD]:
+    'the beta-anywear-migrate task ran in this run, the applied journal may have advanced, and no change set exists',
+});
+
+// Issue #421: the two owed-minimum reasons are the only refusals a schema
+// carry-forward can repair — they prove the live applied journal is a matching
+// prefix of the release's journal and the recorded version is not ahead of the
+// release. Every other non-reader reason is a disagreement a migration cannot fix.
+export const SCHEMA_OWED_REFUSAL_REASONS = Object.freeze([
+  'below-minimum-version',
+  'below-minimum-migration-count',
+]);
+
+// The owed refusal's one action. It names the release this run is deploying (so
+// the operator needs no reading of the gate's source to find the artifact), the
+// first owed migration id and the second dispatch. `owedMigrations` is empty only
+// when the applied journal already contains the whole release journal and the
+// recorded version alone is below the minimum.
+function owedMinimumAction({ release, owedMigrations = [] }) {
+  const first = owedMigrations[0];
+  const owed = first
+    ? ` and the first owed migration ${first} (this release's declaration)`
+    : ' (the applied journal already contains this release journal; the recorded version is the shortfall)';
+  return `dispatch AnyWear-Infra mutate.yml with operation=migrate, `
+    + `service_artifact_tag=${release.tag}, service_commit=${release.service_commit}${owed}, `
+    + 'then dispatch deploy-runtime again';
+}
+
+// Issue #421: one frozen operator action per non-reader boundary reason, carried
+// on the message the operator reads. The seven reader exits keep their own closed
+// phrase list above; these six never claim a migration repairs a disagreement, so
+// only the two owed reasons name the `operation=migrate` dispatch.
+export const SCHEMA_REFUSAL_ACTIONS = Object.freeze({
+  'asset-invalid': () => 're-publish the sealed artifact with a valid service-schema.json',
+  'live-version-unproven': () =>
+    "establish the Beta database's applied journal before dispatching migrate",
+  'below-minimum-version': owedMinimumAction,
+  'journal-entry-differs': () =>
+    "review the release's edited migration against the applied journal and publish a forward fix",
+  'applied-beyond-release': () =>
+    'deploy the release whose journal the database has applied, or publish a reviewed forward fix',
+  'below-minimum-migration-count': owedMinimumAction,
+});
+
+/** Render the one operator action a non-reader refusal carries. */
+export function schemaRefusalAction(reason, context = {}) {
+  const render = SCHEMA_REFUSAL_ACTIONS[reason];
+  if (typeof render !== 'function') throw new Error(`Unknown non-reader schema boundary reason ${reason}`);
+  const action = render(context);
+  if (typeof action !== 'string' || action.length === 0) {
+    throw new Error(`The operator action for ${reason} is not a sentence`);
+  }
+  return action;
+}
+
 // The closed operator-action list for exits 5-11 (#257): every named reader
 // message carries exactly one of these phrases verbatim, never sentence-
 // capitalised.
@@ -629,13 +695,25 @@ export function compareSchemaBoundary({ asset, applied, reader, assetSha256 }) {
  * 2. Resolve the live evidence with the reader rule.
  * 3. Compare, push exactly one `schema-boundary` event, and return the v6 body
  *    or throw the named refusal carrying every violation.
+ *
+ * Issue #421: `stage` is the explicit point a refusal is reported from. The
+ * default is the pre-mutation read; the delivery path's post-migration re-read
+ * passes `after-carry-forward` so its closing states the migration task already
+ * ran. Only the gate's own non-reader refusals take the stage-aware closing; the
+ * reader rule's messages are unchanged.
  */
 export async function runSchemaBoundaryGate({ io, env, release, deployedRevision,
   directory = SELECTED_RELEASE_DIRECTORY,
+  stage = SCHEMA_GATE_STAGE_BEFORE_MUTATION,
   loadAsset = loadSchemaAsset, probe = probeAppliedSchema, readLog = readAppliedSchemaLog,
   compare = compareSchemaBoundary, assetValidator = validateSchemaAsset }) {
+  if (!SCHEMA_GATE_STAGES.includes(stage)) throw new Error(`Unknown schema gate stage ${stage}`);
+  const closing = SCHEMA_REFUSAL_CLOSINGS[stage];
   const releaseIdentity = { tag: release?.releaseTag ?? 'unavailable',
     service_commit: release?.serviceCommit ?? 'unavailable' };
+  // The one `Operator action: <action>` clause plus the stage's closing sentence.
+  const refusalClause = (reason, context = {}) =>
+    `Operator action: ${schemaRefusalAction(reason, context)}; ${closing}`;
   let loaded;
   let assetSha256 = 'unavailable';
   try {
@@ -648,8 +726,9 @@ export async function runSchemaBoundaryGate({ io, env, release, deployedRevision
       `a strictly valid travelled ${SCHEMA_ASSET_NAME} (schema_version 1, record_type anywear_service_schema)`,
       detail)];
     throw new SchemaBoundaryError('asset-invalid',
-      `${SCHEMA_ASSET_NAME} was refused before any AWS call: ${detail}`, violations,
-      { reader: null, readers: [], applied_rows: [] });
+      `${SCHEMA_ASSET_NAME} was refused before any AWS call: ${detail}; ${refusalClause('asset-invalid')}`,
+      violations,
+      { reader: null, readers: [], applied_rows: [], asset_valid: false });
   }
   const evidence = await readSchemaBoundaryEvidence({ io, release, deployedRevision, probe, readLog });
   const compared = compare({ asset: loaded.asset, applied: evidence.applied,
@@ -660,9 +739,15 @@ export async function runSchemaBoundaryGate({ io, env, release, deployedRevision
   };
   if (compared.violations.length) {
     const reason = compared.violations[0].reason;
-    const detail = describeViolations(compared.violations);
+    // The release migration ids the applied journal does not contain, by index:
+    // the deliverable a refused operator owes, and the carry-forward's payload.
+    const owedMigrations = loaded.asset.migrations
+      .slice(evidence.applied.applied.length).map((migration) => migration.id);
+    const detail = `${describeViolations(compared.violations)}; `
+      + refusalClause(reason, { release: releaseIdentity, owedMigrations });
     throw new SchemaBoundaryError(reason, detail, compared.violations,
-      { reader: evidence.reader, readers: evidence.readers, applied_rows: evidence.applied.applied });
+      { reader: evidence.reader, readers: evidence.readers, applied_rows: evidence.applied.applied,
+        asset_valid: true, owed_migrations: owedMigrations });
   }
   // The verdict is a run fact: the step log names the boundary the deployment is
   // admitted against. No record carries it (#207).

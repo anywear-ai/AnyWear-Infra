@@ -201,18 +201,48 @@ async function waitForTerminalStack(io, stackName, { timeoutMs = 3_600_000, inte
 }
 
 /**
- * Reject any change set that would replace or remove a resource.
+ * The agent change set's refusal rule (Issue #415).
  *
- * `deploy-runtime` only classifies; the new path refuses, because the agent stack's
- * first deployment must be a pure `Add`, and later deployments must be `Modify`.
- * The change set is deleted before the refusal so no executable set is left behind.
+ * An ECS task definition's `ContainerDefinitions` is update-requiring-replacement
+ * in CloudFormation, so **every** image bump replaces `AWS::ECS::TaskDefinition`
+ * and rolls the service to the new revision. Refusing that replacement would
+ * refuse every agent deployment after the first — the second publication and a
+ * redeploy of the previous pair included — so the one allowed replacement is the
+ * agent stack's own task definition under `Add`/`Modify`. Every `Remove`, and
+ * every replacement of any other resource (the service, the alarms, the log
+ * group, anything stateful), is still refused. The classification is printed row
+ * by row for the operator, and a refusal deletes the change set before throwing.
  */
+const AGENT_TASK_DEFINITION_LOGICAL_ID = 'AgentTaskDefinition';
+
+function isAgentTaskDefinitionReplacement(change) {
+  return (change.action_type === 'Modify' || change.action_type === 'Add')
+    && change.resource_type === 'AWS::ECS::TaskDefinition'
+    && typeof change.logical_id === 'string'
+    && change.logical_id.startsWith(AGENT_TASK_DEFINITION_LOGICAL_ID);
+}
+
 export async function judgeAgentChangeSet(io, classification, changeSetName) {
-  const offenders = (classification.resource_changes ?? []).filter((change) => (
-    change.replacement === 'True' || change.replacement === 'Conditional' || change.action_type === 'Remove'));
+  const changes = classification.resource_changes ?? [];
+  for (const change of changes) {
+    process.stdout.write(`${JSON.stringify({
+      event: 'agent-change-set-row',
+      action: change.action_type,
+      logical_id: change.logical_id,
+      resource_type: change.resource_type,
+      replacement: change.replacement,
+    })}\n`);
+  }
+  const offenders = changes.filter((change) => {
+    if (change.action_type === 'Remove') return true;
+    if (change.replacement !== 'True' && change.replacement !== 'Conditional') return false;
+    // Only CloudFormation's definite `Replacement: True` on the agent task
+    // definition is the normal image-bump shape; `Conditional` stays refused.
+    return !(change.replacement === 'True' && isAgentTaskDefinitionReplacement(change));
+  });
   if (offenders.length) {
     await deleteAgentChangeSet(io, changeSetName);
-    const rows = (classification.resource_changes ?? []).map((change) => (
+    const rows = changes.map((change) => (
       `${change.action_type}/${change.logical_id} replacement=${change.replacement}`));
     throw new Error(`deploy-agent refuses the agent change set ${changeSetName}: it contains ${offenders.length} resource(s) that would be replaced or removed (${rows.join(', ')}), so the change set was deleted and nothing was executed`);
   }

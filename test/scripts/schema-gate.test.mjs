@@ -11,12 +11,15 @@ import {
   ONE_SHOT_LOG_GROUP,
   SCHEMA_BOUNDARY_EVENT,
   SCHEMA_BOUNDARY_REASONS,
+  SCHEMA_GATE_STAGE_AFTER_CARRY_FORWARD,
+  SCHEMA_GATE_STAGES,
   SCHEMA_JOURNAL_ACTION,
   SCHEMA_LOG_MAX_ATTEMPTS,
   SCHEMA_LOG_MAX_MESSAGES,
   SCHEMA_LOG_MAX_PAGES,
   SCHEMA_LOG_PAGE_LIMIT,
   SCHEMA_LOG_RETRY_MS,
+  SCHEMA_OWED_REFUSAL_REASONS,
   SCHEMA_READER_APPLIED_JOURNAL_INVALID_EXIT,
   SCHEMA_READER_CONFIGURATION_INVALID_EXIT,
   SCHEMA_READER_CONNECTION_FAILED_EXIT,
@@ -27,6 +30,7 @@ import {
   SCHEMA_READER_REFUSAL_ACTIONS,
   SCHEMA_READER_SECRET_UNAVAILABLE_EXIT,
   SCHEMA_READER_SOURCES,
+  SCHEMA_REFUSAL_ACTIONS,
   SCHEMA_VERIFY_COMMAND,
   SCHEMA_VERIFY_CONNECT_TIMEOUT_EXIT,
   SCHEMA_VERIFY_FAMILY,
@@ -36,6 +40,7 @@ import {
   readAppliedSchemaLog,
   readSchemaBoundaryEvidence,
   runSchemaBoundaryGate,
+  schemaRefusalAction,
   validateAppliedSchemaRecord,
   schemaBoundaryPrefixHash,
 } from '../../scripts/lib/schema-gate.mjs';
@@ -857,6 +862,168 @@ test('the fallback read admits the deployed-image reader and returns its boundar
 });
 
 // ---------------------------------------------------------------------------
+// Issue #421: the frozen operator action each non-reader refusal carries
+// ---------------------------------------------------------------------------
+// The reader rule owns eleven reasons — the nine exit-coded rows and the two
+// unnamed ones — so everything else is a non-reader reason with its own action.
+const readerRuleReasons = Object.freeze([...SCHEMA_READER_EXITS.map((entry) => entry.reason),
+  'reader-unavailable', 'reader-evidence-unavailable']);
+const nonReaderReasons = Object.freeze(SCHEMA_BOUNDARY_REASONS
+  .filter((reason) => !readerRuleReasons.includes(reason)));
+const releaseIdentity = { tag: release.releaseTag, service_commit: SERVICE_SHA };
+// The owed boundary: 23 applied rows (last 0022_next_marvel_zombies) at schema
+// version 19. It proves both owed minima and nothing else.
+const owedApplied = appliedVariant((value) => {
+  value.applied_schema_version = 19;
+  value.applied = value.applied.slice(0, 23);
+});
+const owedMigrations = migrations.slice(23).map((migration) => migration.id);
+
+// Drive the real gate runner to its named refusal with only the transport
+// injected, the way the gate-runner tests above do.
+async function gateRefusal({ applied = live, bytes = assetBytes, deployed = deployedRevision } = {}) {
+  const directory = await assetDirectory(bytes);
+  let raised;
+  await assert.rejects(runSchemaBoundaryGate({ io: {}, env: {}, release,
+    deployedRevision: deployed, directory, probe: gateProbe([taskOf(0)]),
+    readLog: async () => applied }),
+  (error) => { raised = error; return error instanceof SchemaBoundaryError; });
+  return raised;
+}
+
+test('every non-reader boundary reason carries its one frozen operator action', async () => {
+  assert.deepEqual([...nonReaderReasons], ['asset-invalid', 'live-version-unproven', 'below-minimum-version',
+    'journal-entry-differs', 'applied-beyond-release', 'below-minimum-migration-count']);
+  assert.equal(readerRuleReasons.length, 11, 'the reader rule owns eleven reasons, nine exit-coded');
+  assert.deepEqual([...SCHEMA_OWED_REFUSAL_REASONS],
+    ['below-minimum-version', 'below-minimum-migration-count']);
+  assert.ok(Object.isFrozen(SCHEMA_REFUSAL_ACTIONS));
+  assert.deepEqual(Object.keys(SCHEMA_REFUSAL_ACTIONS).sort(), [...nonReaderReasons].sort());
+
+  // The four non-owed refusals, each driven through the real gate: the asset
+  // failure, the unproven journal, the differing entry and the ahead database.
+  const cases = [
+    {
+      reason: 'asset-invalid',
+      bytes: Buffer.from(`${JSON.stringify({ ...asset, minimum_version: 23 })}\n`),
+      applied: live,
+      action: 're-publish the sealed artifact with a valid service-schema.json',
+    },
+    {
+      reason: 'live-version-unproven',
+      applied: appliedVariant((value) => { value.applied_schema_version = null; }),
+      action: "establish the Beta database's applied journal before dispatching migrate",
+    },
+    {
+      reason: 'journal-entry-differs',
+      applied: appliedVariant((value) => { value.applied[5].hash = 'f'.repeat(64); }),
+      action: "review the release's edited migration against the applied journal and publish a forward fix",
+    },
+    {
+      reason: 'applied-beyond-release',
+      applied: appliedVariant((value) => {
+        value.applied.push(appliedRow(27, '0026_newer_fly', value.applied.at(-1).created_at + 1000, 'f'.repeat(64)));
+      }),
+      action: 'deploy the release whose journal the database has applied, or publish a reviewed forward fix',
+    },
+  ];
+  for (const entry of cases) {
+    const raised = await gateRefusal({ applied: entry.applied, bytes: entry.bytes });
+    assert.equal(raised.reason, entry.reason, entry.reason);
+    assert.equal(raised.evidence.asset_valid, entry.reason !== 'asset-invalid', entry.reason);
+    assert.equal(raised.message.split('Operator action: ').length - 1, 1, `${entry.reason}: one action clause`);
+    assert.ok(raised.message.includes(`Operator action: ${entry.action}`), `${entry.reason}: ${raised.message}`);
+    assert.ok(raised.message.includes('nothing was synthesised or changed'), entry.reason);
+    // Migrating cannot repair these, so no `operation=migrate` clause and no
+    // artifact identity may appear; the seven reader phrases belong to the reader
+    // rule and never leak into these actions.
+    assert.equal(/operation=migrate/.test(raised.message), false, `${entry.reason}: no migrate clause`);
+    assert.equal(/service_artifact_tag=|service_commit=/.test(raised.message), false,
+      `${entry.reason}: no artifact identity`);
+    for (const phrase of SCHEMA_READER_REFUSAL_ACTIONS) {
+      assert.equal(raised.message.includes(phrase), false, `${entry.reason}: no reader phrase ${phrase}`);
+    }
+  }
+
+  // The owed pair renders one action naming this run's release, the first owed
+  // migration and the second dispatch, and the evidence carries every owed id.
+  const owedAction = schemaRefusalAction('below-minimum-version', { release: releaseIdentity, owedMigrations });
+  assert.equal(schemaRefusalAction('below-minimum-migration-count',
+    { release: releaseIdentity, owedMigrations }), owedAction);
+  assert.equal(owedAction.split('operation=migrate').length - 1, 1, 'one migrate clause');
+  const owed = await gateRefusal({ applied: owedApplied });
+  assert.equal(owed.reason, 'below-minimum-version');
+  assert.deepEqual(owed.violations.map((entry) => entry.reason),
+    ['below-minimum-version', 'below-minimum-migration-count']);
+  assert.equal(owed.evidence.asset_valid, true);
+  assert.deepEqual(owed.evidence.owed_migrations, owedMigrations);
+  assert.deepEqual(owedMigrations,
+    ['0023_sudden_the_order', '0024_fine_justice', '0025_new_human_fly']);
+  assert.equal(owed.message.split('Operator action: ').length - 1, 1, 'one action clause');
+  assert.ok(owed.message.includes(`Operator action: ${owedAction}`), owed.message);
+  for (const named of ['mutate.yml', 'operation=migrate', `service_artifact_tag=${release.releaseTag}`,
+    `service_commit=${SERVICE_SHA}`, `first owed migration ${owedMigrations[0]}`,
+    'release minimum schema version 20', 'at least 24 applied migrations',
+    'then dispatch deploy-runtime again', 'nothing was synthesised or changed']) {
+    assert.ok(owed.message.includes(named), `${named} in ${owed.message}`);
+  }
+  for (const phrase of SCHEMA_READER_REFUSAL_ACTIONS) {
+    assert.equal(owed.message.includes(phrase), false, `no reader phrase ${phrase}`);
+  }
+});
+
+test('the after-carry-forward stage states the migration ran instead of claiming nothing changed', async () => {
+  const unproven = appliedVariant((value) => { value.applied_schema_version = null; });
+  const directory = await assetDirectory();
+  let raised;
+  await assert.rejects(runSchemaBoundaryGate({ io: {}, env: {}, release, deployedRevision, directory,
+    stage: SCHEMA_GATE_STAGE_AFTER_CARRY_FORWARD,
+    probe: gateProbe([taskOf(0)]), readLog: async () => unproven }),
+  (error) => { raised = error; return error instanceof SchemaBoundaryError; });
+  assert.equal(raised.reason, 'live-version-unproven');
+  assert.ok(raised.message.includes(`Operator action: ${SCHEMA_REFUSAL_ACTIONS['live-version-unproven']({})}`));
+  assert.match(raised.message, /the beta-anywear-migrate task ran in this run/);
+  assert.match(raised.message, /the applied journal may have advanced/);
+  assert.match(raised.message, /no change set exists/);
+  assert.equal(raised.message.includes('nothing was synthesised or changed'), false);
+  // The default stage is the pre-mutation one, and an unknown stage is refused by
+  // name before any AWS call or asset read.
+  assert.deepEqual([...SCHEMA_GATE_STAGES], ['before-mutation', 'after-carry-forward']);
+  const preMutation = await gateRefusal({ applied: unproven });
+  assert.ok(preMutation.message.includes('nothing was synthesised or changed'));
+  await assert.rejects(runSchemaBoundaryGate({ io: {}, env: {}, release, deployedRevision, directory,
+    stage: 'after-stop', probe: gateProbe([taskOf(0)]), readLog: async () => unproven }),
+  /Unknown schema gate stage/);
+});
+
+// Issue #421: the reader rule is untouched. The two reasons outside the exit table
+// gain no action and none of the seven frozen phrases, so a reader failure can
+// never be mistaken for a repairable boundary disagreement.
+test('reader-unavailable and reader-evidence-unavailable gain no action and none of the seven phrases', async () => {
+  const directory = await assetDirectory();
+  const cases = [
+    // Exit 0 without a marker on the selected image and no recorded deployed
+    // revision: the reader rule refuses `reader-unavailable`.
+    { deployed: null, readLog: async () => null, reason: 'reader-unavailable' },
+    // Malformed or ambiguous log evidence fails closed.
+    { deployed: deployedRevision, readLog: async () => { throw new Error('ambiguous schema-journal evidence'); },
+      reason: 'reader-evidence-unavailable' },
+  ];
+  for (const entry of cases) {
+    let raised;
+    await assert.rejects(runSchemaBoundaryGate({ io: {}, env: {}, release,
+      deployedRevision: entry.deployed, directory, probe: gateProbe([taskOf(0)]),
+      readLog: entry.readLog }),
+    (error) => { raised = error; return error instanceof SchemaBoundaryError; });
+    assert.equal(raised.reason, entry.reason);
+    assert.equal(raised.message.includes('Operator action:'), false, `${entry.reason}: no action clause`);
+    for (const phrase of SCHEMA_READER_REFUSAL_ACTIONS) {
+      assert.equal(raised.message.includes(phrase), false, `${entry.reason}: no phrase ${phrase}`);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
 // The one-shot task script's verify action
 // ---------------------------------------------------------------------------
 // Issue #369: the script's text is no longer pinned here. The canonical command
@@ -901,7 +1068,133 @@ test('the Beta runbook lists every boundary reason and the reader rule names all
   assert.match(paragraph, /existing verification-task role/);
   assert.match(paragraph, /no\s+task-definition change/);
   assert.match(paragraph, /At most two one-shot launches/);
+  // Issue #421: the bound is per gate invocation, so a carried-forward run's two
+  // reads plus its one migration task cannot be misread against it.
+  assert.match(paragraph, /At most two one-shot launches happen per gate\s+invocation/);
   assert.match(paragraph, /600 seconds/);
+});
+
+// Issue #421: the runbook records the delivery path's carry-forward and the one
+// operator action each non-reader reason carries. Both are operator-facing
+// contracts, so they are asserted from the operator's document rather than the
+// source comments. Each block is found by its lead-in and runs to the next bullet,
+// so the action table is read as part of its bullet.
+test('the Beta runbook records the schema carry-forward and the non-reader actions', () => {
+  const markdown = readFileSync(new URL('../../docs/runbooks/beta-infrastructure.md', import.meta.url), 'utf8');
+  const lines = markdown.split('\n');
+  const bulletAt = (lead) => {
+    const start = lines.findIndex((line) => line.includes(lead));
+    assert.ok(start >= 0, `the ${lead} bullet`);
+    let end = start + 1;
+    while (end < lines.length && !lines[end].startsWith('- **')) end += 1;
+    return lines.slice(start, end).join('\n');
+  };
+
+  // Entry points: the mutate menu is fifteen operations because #415 added
+  // `deploy-agent`, in the prose census and in the row's dispatch list.
+  assert.match(markdown, /the fifteen mutation\s+operations/);
+  assert.equal(/the fourteen mutation\s+operations/.test(markdown), false,
+    'the stale fourteen-operation census is gone');
+  const mutateRow = lines.find((line) => line.startsWith('| [mutate.yml]'));
+  assert.ok(mutateRow, 'the mutate.yml entry row');
+  assert.ok(mutateRow.includes('`deploy-agent`'), 'the mutate.yml row lists deploy-agent');
+
+  // The migrate row states the merged pipeline document's order: publication, then
+  // the carry-forward (chain or hand dispatch), then the deployment.
+  const migrateRow = lines.find((line) => line.startsWith('| `migrate` |'));
+  assert.ok(migrateRow, 'the migrate operation row');
+  assert.match(migrateRow, /schema-carry-forward/);
+  assert.match(migrateRow, /carried forward/);
+  assert.match(migrateRow, /explicit convergence/);
+  assert.equal(migrateRow.includes('then a later `deploy-runtime` as a separate authorization'), false,
+    'the retired publication-migrate-deploy order sentence is gone');
+
+  // The carry-forward: its predicate, the one-shot, the re-read before the change
+  // set, the manual read-only rule and the failed-run summary.
+  const carryForward = bulletAt('**The schema carry-forward');
+  for (const required of [/delivery_trigger=deploy/, /below-minimum-version/, /below-minimum-migration-count/,
+    /matching prefix/, /sealed\s+asset validated/, /dist\/migrate\.js/,
+    /`beta-anywear-migrate` one-shot/, /existing migration task role/, /re-reads the boundary/,
+    /`compatible` re-read/, /read-only\s+`verify` family only/, /operation=migrate/,
+    /service_artifact_tag/, /service_commit/, /no change set exists/,
+    /applied journal may have advanced/, /beta-anywear-migrate\/OneShot\/<task-id>/, /\$GITHUB_STEP_SUMMARY/]) {
+    assert.match(carryForward, required);
+  }
+
+  // The action table: every non-reader reason appears, the owed pair shares the one
+  // row that names the migration dispatch, and the four non-owed rows never do.
+  const actionTable = bulletAt('**The operator action each refusal carries');
+  for (const reason of nonReaderReasons) {
+    assert.ok(actionTable.includes(`\`${reason}\``), `the action table names ${reason}`);
+  }
+  assert.match(actionTable, /nothing was synthesised or changed/);
+  assert.match(actionTable, /no change set exists/);
+  const rows = actionTable.split('\n').filter((line) => line.startsWith('  | `'));
+  assert.equal(rows.length, 5, 'the owed pair shares one row; four rows are not owed');
+  const owedRows = rows.filter((row) => row.includes('operation=migrate'));
+  assert.equal(owedRows.length, 1, 'only the owed row names the migration dispatch');
+  assert.match(owedRows[0], /below-minimum-version/);
+  assert.match(owedRows[0], /below-minimum-migration-count/);
+  assert.match(owedRows[0], /service_artifact_tag=/);
+  assert.match(owedRows[0], /service_commit=/);
+  const nonOwedRows = rows.filter((row) => !row.includes('operation=migrate'));
+  assert.equal(nonOwedRows.length, 4);
+  for (const reason of ['live-version-unproven', 'journal-entry-differs', 'applied-beyond-release', 'asset-invalid']) {
+    const row = nonOwedRows.find((line) => line.includes(`\`${reason}\``));
+    assert.ok(row, `a non-owed row for ${reason}`);
+    assert.equal(row.includes('service_artifact_tag'), false, `${reason}: no artifact tag`);
+    assert.equal(row.includes('service_commit='), false, `${reason}: no service commit`);
+  }
+});
+
+// Issue #421 review B-1: three older statements presented the read-only refusal as
+// unconditional, which the delivered trigger-scoped carry-forward falsifies. This
+// test asserts each statement's own scoping — not the presence of the new bullet or
+// table — so deleting any one exception clause fails it. The three blocks are found
+// by their lead-ins and wrapped lines are matched whitespace-tolerantly.
+test('the Beta runbook scopes the read-only refusal to every case but the carry-forward', () => {
+  const markdown = readFileSync(new URL('../../docs/runbooks/beta-infrastructure.md', import.meta.url), 'utf8');
+  const lines = markdown.split('\n');
+
+  // Site 1: the `deploy-runtime` / `stop-runtime` operation row. Its refusal
+  // sentence stops the run, and the exception sentence scopes that stop to every
+  // case but the deploy chain's owed minimum.
+  const operationRow = lines.find((line) => line.startsWith('| `deploy-runtime` / `stop-runtime` |'));
+  assert.ok(operationRow, 'the deploy-runtime / stop-runtime operation row');
+  const refusalAt = operationRow.indexOf('stops the run with the stack');
+  const exceptionAt = operationRow.indexOf('the two owed reasons are the one exception');
+  assert.ok(refusalAt >= 0, 'the row still states the read-only refusal');
+  assert.ok(exceptionAt > refusalAt, 'the exception is appended after the refusal it scopes');
+  assert.match(operationRow, /`below-minimum-version` and\/or `below-minimum-migration-count`/);
+  assert.match(operationRow, /with the sealed asset validated, is carried forward in the same run/);
+  assert.match(operationRow, /only a manual dispatch or a refusal of any other kind stops the run/);
+  assert.match(operationRow, /the two owed reasons are the one exception/);
+
+  // Site 2: the section's opening paragraph. The gate still refuses, except on the
+  // deploy chain; a refusal that is not carried is what leaves the stack untouched.
+  const heading = lines.findIndex((line) => line.startsWith('### Schema-boundary gate and applied evidence'));
+  assert.ok(heading >= 0, 'the schema-boundary section heading');
+  let openingStart = heading + 1;
+  while (openingStart < lines.length && lines[openingStart].trim() === '') openingStart += 1;
+  let openingEnd = openingStart;
+  while (openingEnd < lines.length && lines[openingEnd].trim() !== '') openingEnd += 1;
+  const opening = lines.slice(openingStart, openingEnd).join('\n');
+  assert.match(opening, /except on the Service deploy chain's\s+`delivery_trigger=deploy`/);
+  assert.match(opening, /is carried forward in the same run before synthesis/);
+  assert.match(opening, /a refusal that is not carried leaves the Runtime stack's\s+`LastUpdatedTime`/);
+
+  // Site 3: the consequence bullet. A refused run still has no change set, and the
+  // one exception is the re-read that still refuses after the migration ran.
+  const consequenceStart = lines.findIndex((line) => line.startsWith('- **The consequence.**'));
+  assert.ok(consequenceStart >= 0, 'the consequence bullet');
+  let consequenceEnd = consequenceStart + 1;
+  while (consequenceEnd < lines.length && !lines[consequenceEnd].startsWith('- **')
+    && !lines[consequenceEnd].startsWith('## ') && !lines[consequenceEnd].startsWith('### ')) {
+    consequenceEnd += 1;
+  }
+  const consequence = lines.slice(consequenceStart, consequenceEnd).join('\n');
+  assert.match(consequence, /The one exception is a re-read that still\s+refuses after the carry-forward/);
+  assert.match(consequence, /applied journal may have advanced, and no change set\s+exists/);
 });
 
 // Issue #316: the settle window's value and its measured basis ship together. The

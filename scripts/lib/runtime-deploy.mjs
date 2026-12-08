@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,9 @@ import {
   agentRuntimeStackName,
 } from '../../lib/contracts.mjs';
 import { canonicalJson, parseJson, sha256, DIGEST, SHA } from './json-contract.mjs';
-import { describeStack, isStackAbsentError, runtimeExists, runtimeStack, terminalStackStatuses } from './one-writer.mjs';
+import {
+  assertTerminalRuntime, describeStack, isStackAbsentError, runtimeExists, runtimeStack, terminalStackStatuses,
+} from './one-writer.mjs';
 import { synthStage } from './recovery-contract.mjs';
 import { readRuntimeDeployValues, readRuntimeStageContract, runtimeBakeQueueUrls, runtimeEcsClusterName } from './runtime-stage-inputs.mjs';
 import { runBakeGate } from './bake-gate.mjs';
@@ -24,7 +26,10 @@ import {
 } from './ecs-rollout.mjs';
 import { SELECTED_RELEASE_DIRECTORY } from './release-inputs.mjs';
 import { BASE_STACK } from './deployment-contract.mjs';
-import { runSchemaBoundaryGate } from './schema-gate.mjs';
+import {
+  SCHEMA_GATE_STAGE_AFTER_CARRY_FORWARD, SCHEMA_GATE_STAGE_BEFORE_MUTATION,
+  SCHEMA_OWED_REFUSAL_REASONS, SchemaBoundaryError, runSchemaBoundaryGate,
+} from './schema-gate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const RUNTIME_STACK = runtimeStack;
@@ -32,6 +37,13 @@ export const RUNTIME_STACK = runtimeStack;
 // Runtime stack's: created after it, deleted before it, and read through the
 // deploy session because that is the role the agent stack is granted to.
 export const AGENT_STACK = agentRuntimeStackName('beta');
+// The disposable Egress stack. The migration preconditions read it to refuse a
+// stopped Beta by name (issue #421 moved that read here from the operation script).
+const EGRESS_STACK = 'AnyWearEgressStack-beta';
+// Issue #421: the event name of the one line a deploy run writes when the boundary
+// read refused with an owed minimum and nothing else, before it launches the
+// release's own `dist/migrate.js`. It names what the carry-forward will apply.
+export const SCHEMA_CARRY_FORWARD_EVENT = 'schema-carry-forward';
 
 /**
  * Read one stack through the operation's deploy session.
@@ -535,10 +547,104 @@ export async function repairApiOrigin(io, runtime, { timeoutMs = 900_000, interv
   return { changed: true, origin };
 }
 
+/**
+ * Run one release's own forward migration as one `beta-anywear-migrate` one-shot.
+ *
+ * This is the whole body of the standalone `migrate` operation and the delivery
+ * path's schema carry-forward (#421). It lives in this module because the
+ * carry-forward runs inside `deployRuntime`; importing `runtime-operation.mjs` from
+ * here would be circular. The stack reads are refusals, not image selection: they
+ * stop a stopped or racing environment by name before the task is registered,
+ * instead of letting the container fail at the image pull minutes later.
+ *
+ * The preconditions, their order, the identity line and the launch are exactly the
+ * pre-#421 `migrate` branch's, so `test/scripts/runtime-operation.test.mjs` keeps
+ * proving them unchanged. `onLaunch` is called once, immediately before the
+ * one-shot is registered, so a caller can tell a launch that failed from a refusal
+ * that never launched — the failed-run summary must not claim a task ran when a
+ * stack precondition refused first.
+ */
+export async function runReleaseMigration({ io, release, onLaunch }) {
+  if (!release || typeof release !== 'object') {
+    throw new Error('migrate requires the explicit Service release tag');
+  }
+  const platform = await describeStack(io, BASE_STACK);
+  if (!terminalStackStatuses.has(platform?.StackStatus)) {
+    throw new Error(`migrate requires a terminal ${BASE_STACK}; observed ${platform?.StackStatus ?? 'unavailable'}`);
+  }
+  // Beta's Egress stack is on by default. An absent read is the stopped
+  // environment: the migration neither creates nor deletes it, and names Beta's
+  // start sequence as the remedy.
+  const egress = await describeStack(io, EGRESS_STACK);
+  if (egress?.StackName !== EGRESS_STACK) {
+    throw new Error(`migrate requires ${EGRESS_STACK}; Beta is stopped, run its start sequence`);
+  }
+  if (!terminalStackStatuses.has(egress.StackStatus)) {
+    throw new Error(`migrate requires a terminal ${EGRESS_STACK}; observed ${egress.StackStatus ?? 'unavailable'}`);
+  }
+  // The migration does not need the Runtime stack, so an absent one proceeds; a
+  // present one mid-update is refused rather than raced, because a schema changing
+  // under the run is not a schema it can migrate.
+  const runtime = await describeStack(io, RUNTIME_STACK);
+  if (runtimeExists(runtime)) assertTerminalRuntime(runtime, 'migrate');
+  // Issue #415: the agent stack's lifecycle is nested inside the Runtime stack's.
+  // The migration does not need the agent stack, so an absent one is normal; a
+  // present one mid-update is refused rather than raced, because the schema under
+  // it is changing and a migration must not cross that.
+  const agent = await describeStack(io, AGENT_STACK);
+  if (agent?.StackName === AGENT_STACK && !terminalStackStatuses.has(agent.StackStatus)) {
+    throw new Error(`migrate requires a terminal ${AGENT_STACK}; observed ${agent.StackStatus}`);
+  }
+  // The step log states the identity the run proves: tag, Service commit and the
+  // digest the release tag resolved to in this run.
+  process.stdout.write(`migrate runs Service release ${release.releaseTag}@${release.serviceCommit} `
+    + `from image ${release.imageDigest}\n`);
+  if (typeof onLaunch === 'function') onLaunch();
+  await io.oneShot('migrate', { digest: release.imageDigest, commit: release.serviceCommit });
+}
+
+/**
+ * The schema carry-forward predicate (#421), and the only place it is decided.
+ *
+ * All four conditions must hold: this operation is `deploy-runtime`; the entry
+ * event is the Service deploy chain's `deploy`; the boundary read refused with the
+ * gate's named error; and every violation is an owed-minimum reason while the
+ * sealed asset validated. The owed violations imply the rest — a recorded version
+ * exists, every shared journal index matched, the applied journal is not longer
+ * than the release's, and the applied version is below the release minimum — so the
+ * only writes the admitted migration can make move the recorded version up to this
+ * release's value. A manual dispatch, a divergence, an ahead database, an unproven
+ * journal, an invalid asset and every reader failure fail this predicate, so they
+ * launch no task.
+ */
+export function schemaCarryForwardAdmitted(error, env = {}) {
+  if (env.INFRA_OPERATION !== 'deploy-runtime' || env.DELIVERY_TRIGGER !== 'deploy') return false;
+  if (!(error instanceof SchemaBoundaryError)) return false;
+  if (error.evidence?.asset_valid !== true) return false;
+  const violations = error.violations;
+  return Array.isArray(violations) && violations.length > 0
+    && violations.every((entry) => SCHEMA_OWED_REFUSAL_REASONS.includes(entry.reason));
+}
+
+// Issue #421: one step-summary line for a carried-forward run that ended before
+// synthesis. It states only what this run knows: the migration task ran — or, when
+// the shared helper refused on a stack precondition, that it never launched — that
+// the applied journal may have advanced, and that no change set exists. The
+// follow-up is the task's own log stream, which is where the migration printed its
+// result; the task id is only in that stream's name, so the line names the stream.
+async function appendCarryForwardSummary(env, { launched, release }) {
+  if (!env.GITHUB_STEP_SUMMARY) return;
+  const identity = `${release.releaseTag}@${release.serviceCommit}`;
+  const line = launched
+    ? `The beta-anywear-migrate task ran in this run for Service release ${identity}, so the applied journal may have advanced; no change set exists. Follow up from the task's own beta-anywear-migrate/OneShot/<task-id> stream.`
+    : `The schema carry-forward refused before any beta-anywear-migrate task was registered for Service release ${identity}, so this run migrated nothing; no change set exists.`;
+  await appendFile(env.GITHUB_STEP_SUMMARY, `${line}\n`);
+}
+
 /** `deploy-runtime`: one converged-or-additive mutation, judged and baked in place. */
 export async function deployRuntime({ io, env, release,
   synthesize = synthesizeRuntimeTemplate, health = readRuntimeHealth, bake = runBakeGate,
-  schemaGate = runSchemaBoundaryGate }) {
+  schemaGate = runSchemaBoundaryGate, releaseMigration = runReleaseMigration }) {
   const base = await describeStack(io, BASE_STACK);
   if (!terminalStackStatuses.has(base?.StackStatus)) {
     throw new Error(`deploy-runtime requires a terminal Base stack; observed ${base?.StackStatus ?? 'unavailable'}`);
@@ -564,10 +670,55 @@ export async function deployRuntime({ io, env, release,
   // Issue #194: the schema-boundary gate runs after the stage-contract read and
   // parameter resolution and before synthesis, the change set or any other
   // mutation. A SchemaBoundaryError propagates: nothing after this line runs.
-  await schemaGate({ io, env, deployedRevision,
+  // Issue #421: on the Service deploy chain's `delivery_trigger=deploy`, the one
+  // refusal a migration repairs — an owed minimum and nothing else — is carried
+  // forward inside this same run. Every other refusal and every manual dispatch
+  // rethrows here and launches no task.
+  const gateRequest = { io, env, deployedRevision,
     release: { releaseTag: release.releaseTag, serviceCommit: release.serviceCommit,
       imageDigest: release.imageDigest },
-    directory: SELECTED_RELEASE_DIRECTORY });
+    directory: SELECTED_RELEASE_DIRECTORY };
+  let refused;
+  try {
+    await schemaGate({ ...gateRequest, stage: SCHEMA_GATE_STAGE_BEFORE_MUTATION });
+  } catch (error) {
+    if (!schemaCarryForwardAdmitted(error, env)) throw error;
+    refused = error;
+  }
+  if (refused) {
+    // 1. The refusal this run carries is a run fact: print it before the event
+    //    line, so the log records what was owed and why it was admissible.
+    process.stdout.write(`${refused.message}\n`);
+    const owedMigrations = [...(refused.evidence?.owed_migrations ?? [])];
+    // 2. One named line stating what the carry-forward is about to apply.
+    process.stdout.write(`${JSON.stringify({ gate: SCHEMA_CARRY_FORWARD_EVENT,
+      release: { tag: release.releaseTag, service_commit: release.serviceCommit },
+      image_digest: release.imageDigest, owed_migrations: owedMigrations })}\n`);
+    // 3. The release's own `dist/migrate.js`, as one `beta-anywear-migrate`
+    //    one-shot under the same preconditions, command and task role the
+    //    standalone `migrate` operation uses.
+    let launched = false;
+    try {
+      await releaseMigration({
+        io,
+        release: { releaseTag: release.releaseTag, serviceCommit: release.serviceCommit,
+          imageDigest: release.imageDigest },
+        onLaunch: () => { launched = true; },
+      });
+    } catch (error) {
+      await appendCarryForwardSummary(env, { launched, release });
+      throw error;
+    }
+    // 4. Re-read the boundary through the same gate with the after-carry-forward
+    //    stage. Synthesis runs only on a `compatible` re-read, so a journal that
+    //    still refuses ends the run here, before any change set.
+    try {
+      await schemaGate({ ...gateRequest, stage: SCHEMA_GATE_STAGE_AFTER_CARRY_FORWARD });
+    } catch (error) {
+      await appendCarryForwardSummary(env, { launched, release });
+      throw error;
+    }
+  }
   await synthesize(env);
 
   const changeSetName = runtimeChangeSetName(env);

@@ -176,8 +176,10 @@ export const operationRoles = Object.freeze({
   'delete-egress': Object.freeze([]),
   // Issue #194: the pre-mutation schema-boundary gate runs one read-only
   // `schema-journal` task from the existing `verify` family, under the existing
-  // verification-task role.
-  'deploy-runtime': Object.freeze(['verify']),
+  // verification-task role. Issue #421 adds the existing `migrate` family for the
+  // delivery path's owed-schema carry-forward; `operationOneShotFamilies` narrows
+  // it to `delivery_trigger=deploy`, so a manual dispatch keeps `verify` only.
+  'deploy-runtime': Object.freeze(['verify', 'migrate']),
   'stop-runtime': Object.freeze([]),
   // Issue #415: `deploy-agent` runs its own three one-shot families — the
   // bootstrap (writes the secret value), the read-only schema-journal probe and the
@@ -196,6 +198,25 @@ export const operationRoles = Object.freeze({
   'publish-client': Object.freeze([]),
 });
 const oneShotRoles = operation => operationRoles[operation];
+// Issue #421: one entry-event scope per one-shot family. The `migrate` family is
+// the delivery path's owed-schema carry-forward, so it is available to
+// `deploy-runtime` only when the Service deploy chain dispatched this run
+// (`delivery_trigger=deploy`). A manual dispatch, a `publish` trigger, an absent
+// trigger and every other operation keep their unchanged list, which for
+// `deploy-runtime` is `verify` only: the manual gate stays read-only.
+const TRIGGER_SCOPED_FAMILIES = Object.freeze({
+  'deploy-runtime': Object.freeze({ migrate: 'deploy' }),
+});
+// The one narrowing helper. `families()` (which the generated runtime session
+// policy and the register/run/deregister allow-list read) and
+// `assertOneShotAllowed` both go through it, so the session, the registration and
+// the guard cannot disagree about which families a run may touch.
+function operationOneShotFamilies(env) {
+  const roles = oneShotRoles(env.INFRA_OPERATION) ?? [];
+  const scope = TRIGGER_SCOPED_FAMILIES[env.INFRA_OPERATION];
+  if (!scope) return [...roles];
+  return roles.filter((family) => scope[family] === undefined || env.DELIVERY_TRIGGER === scope[family]);
+}
 // The task role each one-shot family registers under. `verify` keeps the existing
 // verification-task role (#194): the schema-journal read adds no role, task
 // family, log group or IAM statement. Issue #415 adds the agent's three families,
@@ -241,7 +262,7 @@ export const agentVerifyActions = operation => ({ 'deploy-agent': ['schema-journ
 const payloadActions = ['set-testers', REARM_OBJECT_DELETION];
 export function assertOneShotAllowed(env, role, action = '', payload) {
   operationBoundary(env);
-  if (!oneShotRoles(env.INFRA_OPERATION).includes(role)
+  if (!operationOneShotFamilies(env).includes(role)
     || role === 'lifecycle' && !lifecycleActions(env.INFRA_OPERATION).includes(action)
     || role === 'verify' && (!verifyActions(env.INFRA_OPERATION).includes(action) || payload !== undefined)
     || role === 'agent-verify' && (!agentVerifyActions(env.INFRA_OPERATION).includes(action) || payload !== undefined)
@@ -281,7 +302,7 @@ export function families(env, purpose) {
     return [];
   }
   if (purpose !== 'operation') throw new Error('Unknown credential purpose');
-  return boundary.readOnly ? [] : [...operationRoles[env.INFRA_OPERATION]];
+  return boundary.readOnly ? [] : operationOneShotFamilies(env);
 }
 // Issue #254: `deploy-runtime` repairs the Beta edge with exactly one Base-stack
 // parameter write, so the deploy session may call `cloudformation update-stack`
