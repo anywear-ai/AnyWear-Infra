@@ -97,6 +97,16 @@ test('a pair mismatch creates no change set and starts no task', async () => {
   }
 });
 
+test('a declared client_version of 0 is refused as below the live floor, never as absent', async () => {
+  const { io, calls } = fakeIo();
+  await assert.rejects(deployAgent({ ...common, io, env: env(), inputs: inputs(),
+    github: async () => ({ type: 'submodule', sha: API_COMMIT }),
+    loadAsset: async () => ({ asset: { ...image(), service_contract: { api_commit: API_COMMIT, client_version: 0 } } }),
+    serviceFloor: async () => 13 }), /pair check refused/);
+  assert.equal(calls.some((call) => call[0] === 'change-set'), false, 'no create-change-set');
+  assert.equal(calls.some((call) => call[0] === 'oneShot'), false, 'no one-shot');
+});
+
 test('a replacement or a remove in the change set is deleted and refused', async () => {
   for (const [label, row] of [
     ['replacement', { Type: 'Modify', ResourceChange: { LogicalResourceId: 'AgentService', ResourceType: 'AWS::ECS::Service', Action: 'Modify', Replacement: 'True' } }],
