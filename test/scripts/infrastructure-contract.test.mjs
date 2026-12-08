@@ -5,12 +5,12 @@ import { STAGE_CONTRACT_PARAMETERS, STAGE_CONTRACT_READ_BATCHES, readStageInputs
 import { stageContractSchemaHash, validateStageInputs } from '../../lib/contracts.mjs';
 import { verifyLifecyclePreview, verifyProtectedImages, verifyRetentionPolicy } from '../../scripts/ecr-retention.mjs';
 
-test('the stage-contract name list is the 36 unconditional Beta parameters', () => {
-  assert.equal(STAGE_CONTRACT_PARAMETERS.length, 36);
+test('the stage-contract name list is the 41 unconditional Beta parameters', () => {
+  assert.equal(STAGE_CONTRACT_PARAMETERS.length, 41);
   assert.deepEqual([...STAGE_CONTRACT_PARAMETERS], [...STAGE_CONTRACT_PARAMETERS].sort());
-  assert.equal(new Set(STAGE_CONTRACT_PARAMETERS).size, 36);
+  assert.equal(new Set(STAGE_CONTRACT_PARAMETERS).size, 41);
   assert.ok(STAGE_CONTRACT_PARAMETERS.includes('/anywear/beta/cleanup_task_role_arn'));
-  assert.equal(STAGE_CONTRACT_READ_BATCHES.length, 4);
+  assert.equal(STAGE_CONTRACT_READ_BATCHES.length, 5);
   assert.ok(STAGE_CONTRACT_READ_BATCHES.every(batch => batch.length <= 10));
   assert.ok(STAGE_CONTRACT_PARAMETERS.every(name => /^\/anywear\/beta\/[a-z0-9_]+$/.test(name)));
   assert.deepEqual(validateStageInputs([]), []);
@@ -33,7 +33,7 @@ test('readStageInputs records every parameter and accepts no absent name', async
   } });
   const rows = await readStageInputs(io());
   assert.deepEqual(calls, [...STAGE_CONTRACT_READ_BATCHES]);
-  assert.equal(rows.length, 36);
+  assert.equal(rows.length, 41);
   assert.deepEqual(rows.map(row => row.parameter), [...STAGE_CONTRACT_PARAMETERS]);
   assert.deepEqual(rows.map(row => row.version), STAGE_CONTRACT_PARAMETERS.map((_, index) => String(index + 1)));
   // The one synthesis path publishes every name, so any absence fails closed.
@@ -59,7 +59,7 @@ test('readStageInputs admits only the reviewed pre-M4 unpublished parameter and 
   } });
 
   const subset = await readStageInputs(makeIo({ invalid: [apiBaseUrl] }), { allowUnpublished: ['api_base_url'] });
-  assert.equal(subset.length, 35);
+  assert.equal(subset.length, 40);
   assert.ok(!subset.some(row => row.parameter === apiBaseUrl));
   assert.deepEqual(subset.map(row => row.parameter),
     [...STAGE_CONTRACT_PARAMETERS].filter(name => name !== apiBaseUrl));
@@ -68,7 +68,7 @@ test('readStageInputs admits only the reviewed pre-M4 unpublished parameter and 
   assert.deepEqual(await readStageInputs(makeIo({ invalid: [apiBaseUrl] }), { allowUnpublished: [apiBaseUrl] }), subset);
   // A published api_base_url is included normally.
   const full = await readStageInputs(makeIo(), { allowUnpublished: ['api_base_url'] });
-  assert.equal(full.length, 36);
+  assert.equal(full.length, 41);
   assert.ok(full.some(row => row.parameter === apiBaseUrl));
   assert.notEqual(stageContractSchemaHash(subset), stageContractSchemaHash(full));
   // Without the allow list the same absence still fails.

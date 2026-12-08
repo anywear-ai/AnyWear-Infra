@@ -3,8 +3,8 @@
   "record_type": "anywear_authorization_lint_baseline",
   "source": "AwsSolutions-IAM5 findings from the synthesized AnyWearFoundationStack and AnyWearPlatformStack-beta, plus the count of wildcard-bearing policy statements in each stack's template. Regenerate with the same inputs test/authorization-lint.test.ts synthesizes. A wildcard-bearing statement is one whose Action or Resource carries a `*` in any AWS::IAM::Policy, AWS::IAM::ManagedPolicy or role-inline policy document, and `id` is the cdk-nag rule argument verbatim with `arn:<AWS::Partition>` normalized to `arn:aws`. Every entry carries a reviewed reason.",
   "templates": [
-    { "stack": "AnyWearFoundationStack", "wildcard_statement_count": 3 },
-    { "stack": "AnyWearPlatformStack-beta", "wildcard_statement_count": 81 }
+    { "stack": "AnyWearFoundationStack", "wildcard_statement_count": 4 },
+    { "stack": "AnyWearPlatformStack-beta", "wildcard_statement_count": 88 }
   ],
   "findings": [
     {
@@ -20,7 +20,7 @@
     {
       "stack": "AnyWearFoundationStack",
       "id": "Resource::*",
-      "reason": "Two statements: the CDK-generated OpenID Connect provider custom-resource role's iam:Create/Delete/UpdateOpenIDConnectProvider* actions, which have no resource-level scope, and the beta artifact role's ecr:GetAuthorizationToken. cdk-nag reports one id per stack for every bare `*` form, so the per-stack count is what catches an added `*` statement."
+      "reason": "Three statements: the CDK-generated OpenID Connect provider custom-resource role's iam:Create/Delete/UpdateOpenIDConnectProvider* actions, which have no resource-level scope, and the `ecr:GetAuthorizationToken` statements of the two artifact publishers — the Service role and issue #415's agent role. The action has no resource-level scope, so the wildcard is the only form; cdk-nag reports one id per stack for every bare `*` form, so the per-stack count is what catches an added `*` statement."
     },
     {
       "stack": "AnyWearPlatformStack-beta",
@@ -254,6 +254,11 @@
     },
     {
       "stack": "AnyWearPlatformStack-beta",
+      "id": "Resource::arn:aws:cloudformation:ap-east-1:650880818323:stack/AnyWearAgentRuntimeStack-beta/*",
+      "reason": "Issue #415: the Infra deploy role reads the agent stack's terminal status and deployed template and describes, executes or deletes this run's agent change set on it; the wildcard is the stack UUID CloudFormation appends, and the actions stay scoped to that one stack."
+    },
+    {
+      "stack": "AnyWearPlatformStack-beta",
       "id": "Resource::arn:aws:cloudformation:us-east-1:650880818323:stack/AnyWearBillingStack-beta/*",
       "reason": "The Infra deploy and runtime roles read the Billing stack in us-east-1; the wildcard is the stack UUID, and the region is fixed."
     },
@@ -270,7 +275,7 @@
     {
       "stack": "AnyWearPlatformStack-beta",
       "id": "Resource::arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/*",
-      "reason": "The runtime role reads the full stage-contract prefix: the 39 published contract names plus the admission and record parameter names; every value under `/anywear/beta/` is published by the reviewed Base deploy. Read only."
+      "reason": "The runtime role reads the full stage-contract prefix: the 41 published contract names (#415 added the five agent identity names) plus the admission and record parameter names; every value under `/anywear/beta/` is published by the reviewed Base deploy. Read only."
     },
     {
       "stack": "AnyWearPlatformStack-beta",
@@ -289,8 +294,38 @@
     },
     {
       "stack": "AnyWearPlatformStack-beta",
+      "id": "Resource::arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-bootstrap:*",
+      "reason": "Issue #415: `deploy-agent` registers, tags, runs and retires revisions of the reviewed `agent-bootstrap` one-shot family under the Platform-owned task role; `:*` is the revision number only."
+    },
+    {
+      "stack": "AnyWearPlatformStack-beta",
+      "id": "Resource::arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-verify:*",
+      "reason": "Issue #415: `deploy-agent` registers, tags, runs and retires revisions of the reviewed read-only `agent-verify` schema-journal family under the Platform-owned task role; `:*` is the revision number only."
+    },
+    {
+      "stack": "AnyWearPlatformStack-beta",
+      "id": "Resource::arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-migrate:*",
+      "reason": "Issue #415: `deploy-agent` registers, tags, runs and retires revisions of the reviewed `agent-migrate` one-shot family under the Platform-owned task role; `:*` is the revision number only."
+    },
+    {
+      "stack": "AnyWearPlatformStack-beta",
       "id": "Resource::arn:aws:logs:ap-east-1:650880818323:log-group:/anywear/beta/one-shot:log-stream:beta-anywear-artifact-verify/OneShot/*",
       "reason": "The runtime role reads the reviewed `artifact-verify` one-shot log stream; the wildcard is the OneShot stream id, and the log group and family prefix are fixed."
+    },
+    {
+      "stack": "AnyWearPlatformStack-beta",
+      "id": "Resource::arn:aws:logs:ap-east-1:650880818323:log-group:/anywear/beta/one-shot:log-stream:beta-anywear-agent-bootstrap/OneShot/*",
+      "reason": "Issue #415: `deploy-agent` reads the reviewed `agent-bootstrap` one-shot log stream; the wildcard is the OneShot stream id, and the log group and family prefix are fixed."
+    },
+    {
+      "stack": "AnyWearPlatformStack-beta",
+      "id": "Resource::arn:aws:logs:ap-east-1:650880818323:log-group:/anywear/beta/one-shot:log-stream:beta-anywear-agent-verify/OneShot/*",
+      "reason": "Issue #415: `deploy-agent` reads the read-only `agent-verify` schema-journal log stream; the wildcard is the OneShot stream id, and the log group and family prefix are fixed."
+    },
+    {
+      "stack": "AnyWearPlatformStack-beta",
+      "id": "Resource::arn:aws:logs:ap-east-1:650880818323:log-group:/anywear/beta/one-shot:log-stream:beta-anywear-agent-migrate/OneShot/*",
+      "reason": "Issue #415: `deploy-agent` reads the reviewed `agent-migrate` one-shot log stream; the wildcard is the OneShot stream id, and the log group and family prefix are fixed."
     },
     {
       "stack": "AnyWearPlatformStack-beta",

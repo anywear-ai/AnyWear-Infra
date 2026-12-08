@@ -15,6 +15,12 @@ const stackChanges = Object.freeze({
   // the changed set and the one-asset release contract stay as they are.
   'deploy-runtime': ['AnyWearRuntimeStack-beta'],
   'stop-runtime': ['AnyWearRuntimeStack-beta'],
+  // Issue #415: the second sealed-artifact identity's compute. `deploy-agent`
+  // changes only the agent stack; `stop-runtime` reads it, deletes it and only then
+  // deletes the Runtime stack (the order is encoded in `runtime-deploy.mjs`), so the
+  // agent stack is an operation-owned stack rather than part of the configured
+  // manifest.
+  'deploy-agent': ['AnyWearAgentRuntimeStack-beta'],
   // Release recovery restores the persistent Base stack only.
   'restore-release': ['AnyWearPlatformStack-beta'],
   // Issue #344: `publish-client` changes no stack. It writes the Client bucket and
@@ -39,6 +45,7 @@ export const configuredStacks = Object.freeze([
 export const operationOwnedStacks = Object.freeze([
   Object.freeze({ stack_name: 'AnyWearEgressStack-beta', region: 'ap-east-1' }),
   Object.freeze({ stack_name: 'AnyWearRuntimeStack-beta', region: 'ap-east-1' }),
+  Object.freeze({ stack_name: 'AnyWearAgentRuntimeStack-beta', region: 'ap-east-1' }),
 ]);
 
 export function configuredStackNames() {

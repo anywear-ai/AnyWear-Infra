@@ -165,6 +165,8 @@ function fakeIo({ base = baseStackFixture(), runtime = liveStack(), changeSet = 
   executeError = undefined, postExecuteRuntime = undefined, updateError = undefined,
   updateDelays = 0, updateStaleReads = 0, updateRollback = false,
   pollReadError = undefined, pollAbsent = false,
+  // Issue #415: the agent stack is absent unless a lifecycle test supplies it.
+  agentStack = undefined,
   ecsServices = ECS_SERVICES, ecsReads = undefined, ecsTasks = [], describeServicesError = undefined,
   taskDefinitions = TASK_DEFINITIONS, clock = undefined } = {}) {
   const calls = [];
@@ -266,6 +268,14 @@ function fakeIo({ base = baseStackFixture(), runtime = liveStack(), changeSet = 
     },
     async awsAs(session, args) {
       calls.push({ session, key: `${args[0]}/${args[1]}`, args });
+      // Issue #415: the agent stack is read through the deploy session.
+      if (args[0] === 'cloudformation' && args[1] === 'describe-stacks') {
+        const name = args[args.indexOf('--stack-name') + 1];
+        if (name === 'AnyWearAgentRuntimeStack-beta') {
+          if (!agentStack) throw baseAbsenceError(name);
+          return { Stacks: [structuredClone(agentStack)] };
+        }
+      }
       if (args[1] === 'describe-change-set') {
         if (changeSetDeleted) throw new Error('describe-change-set after delete-change-set');
         return changeSet;

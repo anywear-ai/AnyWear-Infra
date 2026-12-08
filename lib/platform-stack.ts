@@ -73,6 +73,16 @@ export class PlatformStack extends cdk.Stack {
   readonly operationsTopic?: sns.Topic;
   readonly lifecycleTaskRole?: iam.Role;
   readonly cleanupTaskRole?: iam.Role;
+  // Issue #415: the second sealed-artifact identity's persistent Platform state.
+  // `agent-bootstrap` runs before the agent stack exists and all three must
+  // outlive `stop-runtime`, so they belong here, not in a disposable stack.
+  readonly agentRepository?: ecr.Repository;
+  readonly agentDatabaseSecret?: secretsmanager.Secret;
+  readonly agentSecurityGroup?: ec2.SecurityGroup;
+  readonly agentBootstrapTaskRole?: iam.Role;
+  readonly agentVerifyTaskRole?: iam.Role;
+  readonly agentMigrateTaskRole?: iam.Role;
+  readonly agentExecutionRole?: iam.Role;
 
   constructor(scope: Construct, id: string, props: PlatformStackProps) {
     super(scope, id, props);
@@ -579,6 +589,94 @@ export class PlatformStack extends cdk.Stack {
         resources: [(this.oneShotLogGroup.node.defaultChild as logs.CfnLogGroup).attrArn],
       }));
 
+      // Issue #415: the second sealed-artifact identity's persistent Platform
+      // state. `agent-bootstrap` and the schema-journal probe run before
+      // `AnyWearAgentRuntimeStack-beta` exists, and the repository, the DSN secret
+      // container, the security group and the three one-shot task roles must
+      // outlive `stop-runtime`, so they live in the persistent stack rather than in
+      // either disposable one. No ECS service or task definition is created here:
+      // the agent's compute belongs to the agent stack, and the three one-shot task
+      // definitions are registered by `deploy-agent` at run time and retired in the
+      // same run.
+      if (stage === 'beta') {
+        this.agentRepository = new ecr.Repository(this, 'AgentRepository', {
+          // The second identity is its own repository: a client/tag collision with
+          // `beta-anywear-service` would be impossible to reason about, and
+          // `stop-runtime` must not be able to delete the images an agent release
+          // names.
+          repositoryName: 'anywear-agent',
+          imageTagMutability: ecr.TagMutability.IMMUTABLE,
+          imageScanOnPush: true,
+          removalPolicy: cdk.RemovalPolicy.RETAIN,
+        });
+        this.agentDatabaseSecret = new secretsmanager.Secret(this, 'AgentDatabaseSecret', {
+          // The container platform owns and keeps, plus the one value only Platform
+          // can know: the Aurora writer endpoint. `agent-bootstrap` has exactly two
+          // inputs (the master secret's ARN and this ARN), and the task definitions
+          // must carry no host/port/user/password/DSN, so the endpoint has to live
+          // here. The initial value carries `host`/`port`/`dbname`/`engine` and no
+          // credentials; bootstrap reads that endpoint, generates the credentials,
+          // creates the database and role, and rewrites the secret with all six
+          // members, keeping the existing password on a re-run. Platform therefore
+          // stays the creator of the container and `agent-bootstrap` the only writer
+          // of the credentials.
+          secretName: '/anywear/beta/agent_database',
+          description: 'AnyWear agent database endpoint and login; the endpoint is Platform-set and the credentials are written by agent-bootstrap',
+          secretObjectValue: {
+            host: cdk.SecretValue.unsafePlainText(this.database.clusterEndpoint.hostname),
+            port: cdk.SecretValue.unsafePlainText(this.database.clusterEndpoint.port.toString()),
+            dbname: cdk.SecretValue.unsafePlainText('anywear_agent'),
+            engine: cdk.SecretValue.unsafePlainText('postgres'),
+          },
+          removalPolicy: cdk.RemovalPolicy.RETAIN,
+        });
+        this.agentSecurityGroup = new ec2.SecurityGroup(this, 'AgentSecurityGroup', {
+          vpc: this.vpc,
+          allowAllOutbound: true,
+          description: 'AnyWear agent ingress from the shared ALB and Aurora access',
+        });
+        this.database.connections.allowFrom(this.agentSecurityGroup, ec2.Port.tcp(5432), 'Agent to PostgreSQL');
+        // The agent service registers itself into the Runtime-owned target group,
+        // which forwards to this port; the rule lives with the group Platform owns
+        // so the agent stack only imports the id.
+        this.agentSecurityGroup.addIngressRule(this.loadBalancerSecurityGroup, ec2.Port.tcp(3000), 'ALB to agent');
+        this.agentBootstrapTaskRole = new iam.Role(this, 'AgentBootstrapTaskRole', {
+          roleName: 'beta-anywear-agent-bootstrap-task',
+          assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
+        });
+        this.agentVerifyTaskRole = new iam.Role(this, 'AgentVerifyTaskRole', {
+          roleName: 'beta-anywear-agent-verify-task',
+          assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
+        });
+        this.agentMigrateTaskRole = new iam.Role(this, 'AgentMigrateTaskRole', {
+          roleName: 'beta-anywear-agent-migrate-task',
+          assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
+        });
+        this.agentExecutionRole = new iam.Role(this, 'AgentExecutionRole', {
+          roleName: 'beta-anywear-agent-oneshot-execution',
+          assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
+        });
+        this.agentExecutionRole.addManagedPolicy(
+          iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AmazonECSTaskExecutionRolePolicy'),
+        );
+        // The execution role pulls only the agent repository and writes only the
+        // one-shot log group; the agent service's own execution role is created in
+        // the agent stack.
+        this.agentRepository.grantPull(this.agentExecutionRole);
+        this.agentExecutionRole.addToPrincipalPolicy(new iam.PolicyStatement({
+          actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+          resources: [(this.oneShotLogGroup.node.defaultChild as logs.CfnLogGroup).attrArn],
+        }));
+        // `agent-bootstrap` is the only agent task family holding the Aurora master
+        // credential, and it is the only writer of the agent secret's value. The
+        // probe and the migration read that one secret and nothing else.
+        this.database.secret?.grantRead(this.agentBootstrapTaskRole);
+        this.agentDatabaseSecret.grantRead(this.agentBootstrapTaskRole);
+        this.agentDatabaseSecret.grantWrite(this.agentBootstrapTaskRole);
+        this.agentDatabaseSecret.grantRead(this.agentVerifyTaskRole);
+        this.agentDatabaseSecret.grantRead(this.agentMigrateTaskRole);
+      }
+
       pipelineRole.addToPrincipalPolicy(new iam.PolicyStatement({
         actions: stage === 'beta' ? ['ecs:RunTask', 'ecs:DescribeTasks', 'ecs:DescribeServices'] : [
           'ecs:RegisterTaskDefinition',
@@ -718,6 +816,24 @@ export class PlatformStack extends cdk.Stack {
     }
     new cdk.CfnOutput(this, 'ServiceRepositoryUri', { value: this.repository.repositoryUri });
     new cdk.CfnOutput(this, 'ServiceRepositoryName', { value: this.repository.repositoryName });
+    // Issue #415: the second sealed-artifact identity's persistent identity. The
+    // five values are published as stage-contract SSM parameters as well; these
+    // outputs are the same values in the form the one-shot launcher reads.
+    if (this.agentRepository && this.agentDatabaseSecret && this.agentSecurityGroup) {
+      new cdk.CfnOutput(this, 'AgentRepositoryArn', { value: this.agentRepository.repositoryArn });
+      new cdk.CfnOutput(this, 'AgentRepositoryName', { value: this.agentRepository.repositoryName });
+      new cdk.CfnOutput(this, 'AgentRepositoryUri', { value: this.agentRepository.repositoryUri });
+      new cdk.CfnOutput(this, 'AgentDatabaseSecretArn', { value: this.agentDatabaseSecret.secretArn });
+      new cdk.CfnOutput(this, 'AgentSecurityGroupId', { value: this.agentSecurityGroup.securityGroupId });
+      // The three one-shot task roles and the one agent execution role are Platform
+      // resources the launcher passes to `ecs register-task-definition`; they are
+      // outputs rather than stage-contract names because the operation reads them
+      // from the stack it already reads for the repository and the secret.
+      new cdk.CfnOutput(this, 'AgentBootstrapTaskRoleArn', { value: this.agentBootstrapTaskRole!.roleArn });
+      new cdk.CfnOutput(this, 'AgentVerifyTaskRoleArn', { value: this.agentVerifyTaskRole!.roleArn });
+      new cdk.CfnOutput(this, 'AgentMigrateTaskRoleArn', { value: this.agentMigrateTaskRole!.roleArn });
+      new cdk.CfnOutput(this, 'AgentExecutionRoleArn', { value: this.agentExecutionRole!.roleArn });
+    }
     new cdk.CfnOutput(this, 'VtoQueueUrl', { value: this.vtoQueue.queueUrl });
     new cdk.CfnOutput(this, 'AutoTaggingQueueUrl', { value: this.autoTaggingQueue.queueUrl });
     // Issue #7: the third durable task family's queue URL is published on every

@@ -1,5 +1,6 @@
 import { assertProtectedExecutor } from './operation-boundaries.mjs';
 import { assertTerminalRuntime, assertRuntimeReady, describeStack, terminalStackStatuses, runtimeStack } from './one-writer.mjs';
+import { AGENT_STACK, deployStackRead } from './runtime-deploy.mjs';
 import { SHA } from './json-contract.mjs';
 
 const platformName = 'AnyWearPlatformStack-beta';
@@ -50,6 +51,17 @@ function assertRestoreTarget(platform) {
 
 function assertRuntimeStarted(runtime) {
   assertRuntimeReady(runtime, 'Restore');
+}
+
+// Issue #415: the agent stack's lifecycle is nested inside the Runtime stack's.
+// A missing agent stack is normal (Beta may never have run `deploy-agent`); a
+// non-terminal one is a refusal, because restoring the Base across a racing agent
+// deployment would publish one writer's stack while another is being replaced.
+function assertAgentRestorable(agent) {
+  if (agent === undefined) return;
+  if (!stableStatuses.has(agent.StackStatus)) {
+    throw new Error(`Restore requires a terminal ${AGENT_STACK} when it exists; observed ${agent.StackStatus}`);
+  }
 }
 
 // One writer per stack: a Base deploy must not cross a Runtime deployment, so
@@ -131,12 +143,16 @@ export async function runRestoreRelease({ io, infraSha, env = process.env }) {
     // "Start first": a restore requires the Runtime stack to exist and be stable.
     // A stopped environment first runs `deploy-egress` and the Service deploy.
     assertRuntimeStarted(runtime);
+    // The agent stack is read twice — here and after the deploy — so a stack that
+    // starts racing the restore is caught by the second read.
+    assertAgentRestorable(await deployStackRead(io, AGENT_STACK));
     const originalPlatformInterface = selectOutputs(outputs(platform), platformInterfaceKeys);
     say({ stage, result: 'succeeded' });
 
     const readSelected = async () => {
       const actualPlatform = await stackRead(io, platformName); const actualRuntime = await stackRead(io, runtimeName);
       assertRestoredPlatform(actualPlatform); assertRuntimeTerminal(actualRuntime);
+      assertAgentRestorable(await deployStackRead(io, AGENT_STACK));
       assertInterface(outputs(actualPlatform), originalPlatformInterface);
       await assertDistributionDeployed(io, actualPlatform);
       return actualPlatform;

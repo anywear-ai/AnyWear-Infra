@@ -12,8 +12,14 @@ import {
 // The reviewed stage-base surface. The absolute names are the deployment record's
 // `inputs[].parameter` values and the Platform stack's published SSM names, so a
 // change here is a stage-contract change, not a refactor. Issue #382 deleted the
-// identity phase, so there is one shape: 36 names, all unconditional.
+// identity phase, so there is one shape; issue #415 added the five agent identity
+// names, so it is 41 names, all unconditional.
 const EXPECTED_NAMES = [
+  '/anywear/beta/agent_database_secret_arn',
+  '/anywear/beta/agent_repository_arn',
+  '/anywear/beta/agent_repository_name',
+  '/anywear/beta/agent_repository_uri',
+  '/anywear/beta/agent_security_group_id',
   '/anywear/beta/api_base_url',
   '/anywear/beta/api_security_group_id',
   '/anywear/beta/auto_tagging_dlq_name',
@@ -54,11 +60,11 @@ const EXPECTED_NAMES = [
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 
-test('the contract names are the 36 unconditional Beta parameters', () => {
+test('the contract names are the 41 unconditional Beta parameters', () => {
   assert.equal(STAGE_CONTRACT_STAGE, 'beta');
   assert.deepEqual([...STAGE_CONTRACT_PARAMETERS], EXPECTED_NAMES);
-  assert.equal(STAGE_CONTRACT_PARAMETERS.length, 36);
-  assert.equal(new Set(STAGE_CONTRACT_PARAMETERS).size, 36);
+  assert.equal(STAGE_CONTRACT_PARAMETERS.length, 41);
+  assert.equal(new Set(STAGE_CONTRACT_PARAMETERS).size, 41);
   assert.ok(STAGE_CONTRACT_PARAMETERS.every(name => /^\/anywear\/beta\/[a-z0-9_]+$/.test(name)));
   assert.ok(Object.isFrozen(STAGE_CONTRACT_PARAMETERS));
 });
@@ -66,11 +72,11 @@ test('the contract names are the 36 unconditional Beta parameters', () => {
 test('stageParameters returns typed definitions sorted by absolute name', () => {
   const definitions = stageParameters();
   assert.ok(Object.isFrozen(definitions));
-  assert.equal(definitions.length, 36);
+  assert.equal(definitions.length, 41);
   assert.deepEqual(definitions.map(definition => definition.parameter), [...STAGE_CONTRACT_PARAMETERS]);
   assert.deepEqual(definitions.map(definition => definition.parameter),
     [...definitions.map(definition => definition.parameter)].sort());
-  assert.equal(new Set(definitions.map(definition => definition.name)).size, 36);
+  assert.equal(new Set(definitions.map(definition => definition.name)).size, 41);
   for (const definition of definitions) {
     assert.deepEqual(Object.keys(definition).sort(), ['kind', 'name', 'parameter']);
     assert.ok(Object.isFrozen(definition));

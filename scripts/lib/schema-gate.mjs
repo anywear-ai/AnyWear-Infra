@@ -326,14 +326,16 @@ const readerIdentity = (source, revision) => ({
  * marker (the pre-reader image case). Malformed, ambiguous or changing evidence
  * throws: the caller fails closed as `reader-evidence-unavailable`.
  */
-export async function readAppliedSchemaLog(io, task, definition) {
+export async function readAppliedSchemaLog(io, task, definition, {
+  family = SCHEMA_VERIFY_FAMILY, command = SCHEMA_VERIFY_COMMAND,
+} = {}) {
   const taskId = task?.taskArn?.match(/^arn:aws:ecs:ap-east-1:650880818323:task\/beta-anywear\/([a-f0-9]{32})$/)?.[1];
   const container = definition?.containerDefinitions?.find((item) => item.name === 'OneShot');
   const options = container?.logConfiguration?.options;
   if (!taskId || task.clusterArn !== `arn:aws:ecs:${ONE_SHOT_REGION}:650880818323:cluster/${ONE_SHOT_CLUSTER}`
     || task.lastStatus !== 'STOPPED' || task.taskDefinitionArn !== definition?.taskDefinitionArn
-    || definition.family !== SCHEMA_VERIFY_FAMILY
-    || canonicalJson(container?.command) !== canonicalJson([...SCHEMA_VERIFY_COMMAND])
+    || definition.family !== family
+    || canonicalJson(container?.command) !== canonicalJson([...command])
     || container.logConfiguration.logDriver !== 'awslogs'
     || options?.['awslogs-group'] !== ONE_SHOT_LOG_GROUP
     || options['awslogs-region'] !== ONE_SHOT_REGION
@@ -408,13 +410,13 @@ export async function readAppliedSchemaLog(io, task, definition) {
 }
 
 /** Run the one bounded `schema-journal` verify one-shot; the exit code is not judged here. */
-export async function probeAppliedSchema(io, revision) {
+export async function probeAppliedSchema(io, revision, { role = 'verify' } = {}) {
   if (typeof io?.oneShotProbe !== 'function') {
     throw new SchemaBoundaryError('reader-unavailable', 'the operation has no one-shot probe',
       [violation('reader-unavailable', 'one bounded schema-journal probe', 'io.oneShotProbe is unavailable')],
       { reader: null, readers: [] });
   }
-  return io.oneShotProbe('verify', revision, SCHEMA_JOURNAL_ACTION);
+  return io.oneShotProbe(role, revision, SCHEMA_JOURNAL_ACTION);
 }
 
 async function launchProbe({ io, probe, identity, readers }) {

@@ -30,6 +30,10 @@ function mockIo(options = {}) {
     StackStatus: options.platformStatus ?? 'UPDATE_COMPLETE', Outputs: entries(options.platform ?? platformOutputs()) };
   let runtime = options.runtimeStatus === null ? undefined
     : { StackName: runtimeStack, StackStatus: options.runtimeStatus ?? 'UPDATE_COMPLETE' };
+  // Issue #415: the agent stack is a refusal when non-terminal and normal when
+  // absent; it is read through the deploy session, so the mock has its own reader.
+  let agent = options.agentStatus === null || options.agentStatus === undefined ? undefined
+    : { StackName: 'AnyWearAgentRuntimeStack-beta', StackStatus: options.agentStatus };
   return { calls, get deployCount() { return deployCount; },
     async aws(args) {
       calls.push([...args]);
@@ -48,6 +52,15 @@ function mockIo(options = {}) {
       }
       // #213: a restore reads no admission state, so no SSM call belongs here.
       throw new Error(`Unexpected AWS call ${args.join(' ')}`);
+    },
+    async awsAs(session, args) {
+      assert.equal(session, 'deploy');
+      calls.push(['deploy-session', ...args]);
+      assert.equal(args[0], 'cloudformation');
+      assert.equal(args[1], 'describe-stacks');
+      assert.equal(args.at(-1), 'AnyWearAgentRuntimeStack-beta');
+      if (!agent) throw stackAbsenceError('AnyWearAgentRuntimeStack-beta');
+      return { Stacks: [agent] };
     },
     async deploy(stack) {
       calls.push(['deploy', stack]); deployCount++;

@@ -72,11 +72,14 @@ export class StageContract extends Construct {
     // identity phase that used to publish its ARN only while the role existed.
     const { vpc, database, cluster, apiSecurityGroup, workerSecurityGroup, loadBalancerSecurityGroup, operationsTopic,
       oneShotSecurityGroup, verificationTaskRole, oneShotExecutionRole, oneShotLogGroup, cleanupTaskRole,
-      apiDistribution } = platform;
+      apiDistribution, agentRepository, agentDatabaseSecret, agentSecurityGroup,
+      agentBootstrapTaskRole, agentVerifyTaskRole, agentMigrateTaskRole, agentExecutionRole } = platform;
     if (!vpc || !database?.secret || !cluster || !apiSecurityGroup || !workerSecurityGroup
       || !loadBalancerSecurityGroup || !operationsTopic || !oneShotSecurityGroup
-      || !verificationTaskRole || !oneShotExecutionRole || !oneShotLogGroup || !cleanupTaskRole || !apiDistribution) {
-      throw new Error('The Beta stage contract requires the existing Base VPC, database, cluster, security groups, topic, one-shot task resources and API distribution');
+      || !verificationTaskRole || !oneShotExecutionRole || !oneShotLogGroup || !cleanupTaskRole || !apiDistribution
+      || !agentRepository || !agentDatabaseSecret || !agentSecurityGroup
+      || !agentBootstrapTaskRole || !agentVerifyTaskRole || !agentMigrateTaskRole || !agentExecutionRole) {
+      throw new Error('The Beta stage contract requires the existing Base VPC, database, cluster, security groups, topic, one-shot task resources, API distribution and agent identity');
     }
     const path = `/anywear/${stage}/`;
     const describe = (detail: string) => `${STAGE_CONTRACT_CONSUMER} stage contract: ${detail}`;
@@ -126,6 +129,19 @@ export class StageContract extends Construct {
     string('service_repository_uri', platform.repository.repositoryUri, 'service ECR repository URI');
     string('service_repository_name', platform.repository.repositoryName, 'service ECR repository name');
     string('service_repository_arn', platform.repository.repositoryArn, 'service ECR repository ARN');
+    // Issue #415: the second sealed-artifact identity's persistent Platform state.
+    // `AnyWearAgentRuntimeStack-beta` resolves the repository and the agent security
+    // group from these names at deploy time, and `deploy-agent`'s one-shot launcher
+    // reads the same values, so the agent's ECR and DSN secret cannot be confused
+    // with the Service's. The secret value itself is never published, and the ARN is
+    // an identifier: the container the bootstrap writes.
+    string('agent_repository_uri', agentRepository.repositoryUri, 'agent ECR repository URI');
+    string('agent_repository_name', agentRepository.repositoryName, 'agent ECR repository name');
+    string('agent_repository_arn', agentRepository.repositoryArn, 'agent ECR repository ARN');
+    string('agent_database_secret_arn', agentDatabaseSecret.secretArn,
+      'agent database secret ARN; Platform seeds the writer endpoint and agent-bootstrap writes the credentials');
+    string('agent_security_group_id', agentSecurityGroup.securityGroupId,
+      'agent task security group id; the agent stack imports it and adds no rule');
     string('vto_queue_url', platform.vtoQueue.queueUrl, 'VTO task queue URL');
     string('vto_queue_arn', platform.vtoQueue.queueArn, 'VTO task queue ARN');
     string('vto_queue_name', platform.vtoQueue.queueName, 'VTO task queue name');

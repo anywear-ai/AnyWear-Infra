@@ -17,7 +17,9 @@ import { REARM_OBJECT_DELETION, rearmCommand, rearmRequest, runObjectDeletionRea
 import { runAuthorizationPreflight } from './lib/authorization-preflight.mjs';
 import { observeBetaState } from './lib/observe-beta-state.mjs';
 import { account, region } from './lib/deployment-contract.mjs';
-import { deployRuntime, stopRuntime } from './lib/runtime-deploy.mjs';
+import { deployRuntime, stopRuntime, deployStackRead, AGENT_STACK } from './lib/runtime-deploy.mjs';
+import { validateAgentInputs } from './lib/agent-release.mjs';
+import { deployAgent } from './lib/agent-deploy.mjs';
 
 const execute = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -59,6 +61,11 @@ export function validateOperationInputs(env = process.env) {
   // Service-built identity; every other operation must not carry a release
   // identity at all.
   const release = validateReleaseInput(env, operation);
+  // Issue #415: the second sealed-artifact identity belongs to `deploy-agent`
+  // alone. Its three inputs are shape-checked here, before any credential, so a
+  // malformed tag, a wrong commit pair or a stray agent identity on another
+  // operation fails at the preflight instead of at a task registration.
+  const agent = validateAgentInputs(env, operation);
   // The deploy chain's entry event and its dispatching run belong to the two
   // operations that carry chain context (#226, #344). `release` is refused here, in
   // the credential-free preflight, so a tag-shaped dispatch fails before any job
@@ -107,6 +114,7 @@ export function validateOperationInputs(env = process.env) {
     if (env[key]) throw new Error('Experimental task scopes are not ordinary Beta workflow inputs');
   }
   return { source_sha: env.GITHUB_SHA, operation, service_release: release,
+    ...(agent ? { agent_release: agent } : {}),
     ...(clientPublication ? { client_publication: clientPublication } : {}),
     ...(rearm ? { object_deletion_rearm: rearm } : {}) };
 }
@@ -200,6 +208,13 @@ export async function deleteOperationStack(io, operation) {
     throw new Error(`Operation ${operation} has no stack to delete`);
   }
   assertRuntimeAbsent(await stackRead(io, runtimeStack), operation);
+  // Issue #415: the agent stack is nested inside the Runtime stack's lifecycle, so
+  // Egress may only be deleted once both are gone. A present agent stack is a
+  // named refusal, not an assumption that stop-runtime already ran.
+  const agentStack = await deployStackRead(io, AGENT_STACK);
+  if (agentStack !== undefined) {
+    throw new Error(`delete-egress requires ${AGENT_STACK} to be absent; stop the environment first (stop-runtime deletes the agent stack, then the Runtime stack)`);
+  }
   const egress = await stackRead(io, egressStack);
   const allocationId = outputOf(egress, 'EgressNatEipAllocationId');
   if (typeof allocationId !== 'string' || !allocationId) {
@@ -217,6 +232,7 @@ function deployScopeFor(stack) {
   if (stack === 'AnyWearBillingStack-beta') return 'billing';
   if (stack === egressStack) return 'egress';
   if (stack === runtimeStack) return 'runtime';
+  if (stack === AGENT_STACK) return 'agent';
   return 'foundation';
 }
 export function cdkDeploymentArguments(stack, directory, env, { apiOriginDomainName } = {}) {
@@ -456,15 +472,48 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
         await enforceBetaPlatformLogRetention(io, { ref: env.GITHUB_REF, enabled: env.ENABLE_BETA_MUTATION });
       }
     },
+    // Issue #415: `deploy-agent` creates its own change set under the same deploy
+    // session and then describes, judges and executes or deletes it. The CDK CLI
+    // creates the set through the bootstrap deploy role; this session only drives
+    // it.
+    async deployAgentChangeSet({ args, changeSetName }) {
+      if (purpose !== 'operation') throw new Error('Qualification cannot deploy');
+      if (env.INFRA_OPERATION !== 'deploy-agent') throw new Error('Only deploy-agent may create an agent change set');
+      if (typeof changeSetName !== 'string' || !/^anywear-agent-[0-9]+$/.test(changeSetName)) {
+        throw new Error('Invalid agent change-set name');
+      }
+      assertDeployAllowed(env, AGENT_STACK);
+      const awsEnv = await roleEnv('deploy');
+      await run('npx', args, { cwd: root, env: awsEnv, timeout: 3_600_000, maxBuffer: 20 * 1024 * 1024 });
+    },
+    // Issue #415: the deploy job's second read-only `contents` read. The token is
+    // minted in this job because the live Service commit is only known after this
+    // job's AWS session reads the Runtime stack, and an App installation token does
+    // not cross a job boundary. The reader names one repository and one path family.
+    async github(endpoint) {
+      if (purpose !== 'operation') throw new Error('Qualification cannot read the Service tree');
+      if (env.INFRA_OPERATION !== 'deploy-agent') throw new Error('Only deploy-agent reads the Service tree in the deploy job');
+      const token = env.AGENT_SERVICE_TOKEN;
+      if (typeof token !== 'string' || !token) {
+        throw new Error('deploy-agent requires a read-only AnyWear-Service token in the deploy job');
+      }
+      if (typeof endpoint !== 'string' || !/^repos\/anywear-ai\/AnyWear-Service\/(contents|git)\//.test(endpoint)) {
+        throw new Error('The deploy job reads only the reviewed AnyWear-Service tree');
+      }
+      const result = await run('gh', ['api', endpoint],
+        { env: { ...process.env, GH_TOKEN: token, GH_TELEMETRY: 'disabled' }, timeout: 60_000, maxBuffer: 4 * 1024 * 1024 });
+      return parseJson(result.stdout);
+    },
     // The stop paths. `delete-egress` is the second stop step and destroys only
-    // the Egress stack; since #195 `stop-runtime` deletes only the release slice.
+    // the Egress stack; since #195 `stop-runtime` deletes the release slice's
+    // stacks — the agent stack first, then the Runtime stack.
     async destroy(stack) {
       if (purpose !== 'operation') throw new Error('Qualification cannot destroy');
       assertDeployAllowed(env, stack);
       if (env.INFRA_OPERATION === 'delete-egress') {
         if (stack !== egressStack) throw new Error('Only delete-egress may destroy the Egress stack');
       } else if (env.INFRA_OPERATION === 'stop-runtime') {
-        if (stack !== runtimeStack) throw new Error('Only stop-runtime may destroy the Runtime stack');
+        if (stack !== runtimeStack && stack !== AGENT_STACK) throw new Error('Only stop-runtime may destroy the Runtime or agent stack');
       } else throw new Error('This operation may not destroy a stack');
       const awsEnv = await roleEnv('deploy');
       await run('npx', cdkDestroyArguments(stack, env),
@@ -575,6 +624,13 @@ export async function runOperation(env = process.env, {
     // digest, judges the change set and bakes the six signals in this same
     // mutating job. Its job conclusion is the verdict; nothing follows it.
     await deployRuntime({ ...deployRuntimeDependencies, io, env, release: serviceRelease });
+  } else if (operation === 'deploy-agent') {
+    // Issue #415: the second sealed-artifact identity's one deploy entry. Its own
+    // module owns the order — bytes, identity, pair, bootstrap, schema, migrate,
+    // change set, settle, `/chat/health`, bake — so this branch only hands it the
+    // validated identity and the deploy job's read-only Service-tree reader.
+    if (!inputs.agent_release) throw new Error('deploy-agent requires the explicit agent artifact identity');
+    await deployAgent({ io, env, inputs: inputs.agent_release, github: endpoint => io.github(endpoint) });
   } else if (operation === 'stop-runtime') {
     await stopRuntime({ io, env });
   } else if (operation === REARM_OBJECT_DELETION) {

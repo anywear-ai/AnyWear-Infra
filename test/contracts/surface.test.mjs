@@ -41,7 +41,8 @@ const REMOVED_EXPORTS = Object.freeze([
 
 const KEPT_EXPORTS = Object.freeze([
   'STAGE_CONTRACT_STAGE', 'STAGE_CONTRACT_PARAMETERS', 'stageParameters', 'validateStageInputs',
-  'stageContractSchemaHash', 'INFRA_REPOSITORY', 'SERVICE_REPOSITORY', 'platformStackName', 'runtimeStackName',
+  'stageContractSchemaHash', 'INFRA_REPOSITORY', 'SERVICE_REPOSITORY', 'AGENT_REPOSITORY',
+  'platformStackName', 'runtimeStackName', 'agentRuntimeStackName',
   'SERVICE_RUNTIME_STACK', 'DEPLOYED_TEMPLATE_NORMALISATION', 'normaliseDeployedTemplate',
   'canonicalDeployedTemplateHash', 'stableTaskDefinition', 'taskDefinitionContentHash',
   'DEPLOYMENT_GATE_NAME_SUFFIX', 'DEPLOYMENT_GATE_DURATION_SECONDS',
@@ -50,6 +51,9 @@ const KEPT_EXPORTS = Object.freeze([
   'DEPLOYMENT_GATE_COMPARISONS', 'DEPLOYMENT_SQS_DEPTH_ATTRIBUTES', 'deploymentBakeName',
   'runtimeStageFromStack', 'deploymentAlarmName', 'deploymentAlarmNames', 'deploymentQueueNames',
   'WORKER_ALARM_THRESHOLDS',
+  // Issue #415: the second sealed-artifact identity's stage-free bake surface.
+  'AGENT_BAKE_NAME_SUFFIX', 'AGENT_BAKE_SIGNAL_NAMES', 'AGENT_BAKE_THRESHOLDS',
+  'AGENT_BAKE_COMPARISONS', 'agentBakeName', 'agentStageFromStack', 'agentAlarmName', 'agentAlarmNames',
 ]);
 
 test('every removed record/gate export is undefined and every kept export is present', () => {
@@ -64,9 +68,25 @@ test('every removed record/gate export is undefined and every kept export is pre
   assert.equal(contracts.DEPLOYMENT_GATE_PROBE_INTERVAL_SECONDS, 15);
   assert.equal(contracts.DEPLOYMENT_GATE_MAX_PROBES, 20);
   assert.equal(contracts.DEPLOYMENT_GATE_REQUEST_FLOOR, 15);
-  // Issue #382: the identity phase is gone, so the contract has one 36-name
-  // surface and the two phase exports no longer exist.
-  assert.equal(contracts.STAGE_CONTRACT_PARAMETERS.length, 36);
+  // Issue #382: the identity phase is gone, so the contract has one 41-name
+  // surface — #415 added the five agent identity names — and the two phase exports
+  // no longer exist.
+  assert.equal(contracts.STAGE_CONTRACT_PARAMETERS.length, 41);
+  // Issue #415: the agent bake is exactly three signals with its own table; the
+  // six-signal surface above is unchanged.
+  assert.deepEqual([...contracts.AGENT_BAKE_SIGNAL_NAMES],
+    ['agent_target_5xx_rate', 'agent_target_p95_latency', 'agent_ecs_running_not_desired']);
+  assert.equal(Object.keys(contracts.AGENT_BAKE_THRESHOLDS).length, 3);
+  assert.equal(contracts.DEPLOYMENT_GATE_SIGNAL_NAMES.length, 6);
+  assert.equal(contracts.agentRuntimeStackName('beta'), 'AnyWearAgentRuntimeStack-beta');
+  assert.equal(contracts.agentStageFromStack('AnyWearAgentRuntimeStack-beta'), 'beta');
+  assert.deepEqual(contracts.agentAlarmName('beta', 'agent_target_5xx_rate'), ['beta-anywear-agent-5xx']);
+  assert.deepEqual(contracts.agentAlarmNames('beta'), {
+    agent_target_5xx_rate: ['beta-anywear-agent-5xx'],
+    agent_target_p95_latency: ['beta-anywear-agent-p95-latency'],
+    agent_ecs_running_not_desired: ['beta-anywear-agent-running-not-desired'],
+  });
+  assert.equal(contracts.agentBakeName('beta'), 'beta-anywear-agent-bake');
   assert.equal(contracts.STAGE_CONTRACT_CONDITIONAL_PARAMETERS, undefined);
   assert.equal(contracts.STAGE_CONTRACT_READ_PARAMETERS, undefined);
 });

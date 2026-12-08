@@ -22,21 +22,31 @@ function unprefixedAbsenceError(stackName) {
 }
 
 // Minimal mock of the runtime io: CloudFormation stack reads plus deploy/destroy.
-function operationMock({ runtimeStatus } = {}) {
+function operationMock({ runtimeStatus, agentStatus } = {}) {
   const calls = []; const deployments = []; const destroys = [];
   const stacks = new Map([[baseName, { StackName: baseName, StackStatus: 'UPDATE_COMPLETE' }],
     [egressName, { StackName: egressName, StackStatus: 'CREATE_COMPLETE',
       Outputs: [{ OutputKey: 'EgressNatEipAllocationId', OutputValue: 'eipalloc-0a5198fb91b876949' }] }]]);
   if (runtimeStatus !== undefined) stacks.set(runtimeStack, { StackName: runtimeStack, StackStatus: runtimeStatus });
+  // Issue #415: the agent stack is read through the deploy session; this mock has
+  // no session split, so both readers share the one stack map.
+  if (agentStatus !== undefined) {
+    stacks.set('AnyWearAgentRuntimeStack-beta', { StackName: 'AnyWearAgentRuntimeStack-beta', StackStatus: agentStatus });
+  }
+  const read = async (session, args) => {
+    calls.push(session === 'runtime' ? [...args] : ['deploy-session', ...args]);
+    assert.equal(args[0], 'cloudformation');
+    assert.equal(args[1], 'describe-stacks');
+    const name = args[args.indexOf('--stack-name') + 1];
+    const stack = stacks.get(name);
+    if (!stack) throw stackAbsenceError(name);
+    return { Stacks: [stack] };
+  };
   return { calls, deployments, destroys,
-    async aws(args) {
-      calls.push([...args]);
-      assert.equal(args[0], 'cloudformation');
-      assert.equal(args[1], 'describe-stacks');
-      const name = args[args.indexOf('--stack-name') + 1];
-      const stack = stacks.get(name);
-      if (!stack) throw stackAbsenceError(name);
-      return { Stacks: [stack] };
+    async aws(args) { return read('runtime', args); },
+    async awsAs(session, args) {
+      assert.equal(session, 'deploy');
+      return read('deploy', args);
     },
     async deploy(stack) { calls.push(['deploy', stack]); deployments.push(stack); },
     async destroy(stack) { calls.push(['destroy', stack]); destroys.push(stack); } };

@@ -16,7 +16,7 @@ import { clientInvalidationArguments, clientSyncArguments } from './client-inter
 export const workflowOperations = Object.freeze({
   '.github/workflows/runtime.yml': ['state'],
   '.github/workflows/mutate.yml': ['deploy-foundation', 'deploy-billing', 'deploy-platform',
-    'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'restore-release', 'migrate',
+    'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'deploy-agent', 'restore-release', 'migrate',
     'admission-status', 'add-testers', 'set-testers', REARM_OBJECT_DELETION, 'publish-client'],
 });
 
@@ -32,6 +32,10 @@ export const operationFamilies = Object.freeze({
   'delete-egress': 'beta-deploy',
   'deploy-runtime': 'beta-deploy',
   'stop-runtime': 'beta-deploy',
+  // Issue #415: the second sealed-artifact identity's deploy entry. It is a
+  // deployment family operation — it changes one stack — and it accepts no entry
+  // event, so it never holds or dispatches.
+  'deploy-agent': 'beta-deploy',
   'restore-release': 'beta-deploy',
   migrate: 'beta-schema',
   'admission-status': 'beta-admission',
@@ -124,8 +128,8 @@ export const reads = {
 // installed by a Platform deploy, so requiring them from every runtime-session
 // operation would leave no reviewed operation able to install them.
 export const readOperations = Object.freeze({
-  'cloudwatch/get-metric-statistics': Object.freeze(['deploy-runtime']),
-  'cloudwatch/describe-alarms': Object.freeze(['deploy-runtime']),
+  'cloudwatch/get-metric-statistics': Object.freeze(['deploy-runtime', 'deploy-agent']),
+  'cloudwatch/describe-alarms': Object.freeze(['deploy-runtime', 'deploy-agent']),
   'logs/filter-log-events': Object.freeze(['deploy-runtime']),
 });
 // Issue #344: an operation whose own restricted session performs a closed set of
@@ -175,6 +179,10 @@ export const operationRoles = Object.freeze({
   // verification-task role.
   'deploy-runtime': Object.freeze(['verify']),
   'stop-runtime': Object.freeze([]),
+  // Issue #415: `deploy-agent` runs its own three one-shot families — the
+  // bootstrap (writes the secret value), the read-only schema-journal probe and the
+  // migration — and nothing else.
+  'deploy-agent': Object.freeze(['agent-bootstrap', 'agent-verify', 'agent-migrate']),
   'restore-release': Object.freeze([]),
   migrate: Object.freeze(['migrate']),
   'admission-status': Object.freeze(['lifecycle']),
@@ -190,13 +198,32 @@ export const operationRoles = Object.freeze({
 const oneShotRoles = operation => operationRoles[operation];
 // The task role each one-shot family registers under. `verify` keeps the existing
 // verification-task role (#194): the schema-journal read adds no role, task
-// family, log group or IAM statement.
+// family, log group or IAM statement. Issue #415 adds the agent's three families,
+// whose role names carry the family itself.
 const ONE_SHOT_TASK_ROLES = Object.freeze({
   migrate: 'migration', lifecycle: 'lifecycle', verify: 'verification',
+  'agent-bootstrap': 'agent-bootstrap', 'agent-verify': 'agent-verify', 'agent-migrate': 'agent-migrate',
 });
 const oneShotTaskRole = family => ONE_SHOT_TASK_ROLES[family];
+// The execution role each one-shot family's task definition names. The agent's
+// three families pull only `anywear-agent` through the Platform-owned agent
+// execution role; every Service family keeps the one-shot execution role.
+const ONE_SHOT_EXECUTION_ROLES = Object.freeze({
+  'agent-bootstrap': 'beta-anywear-agent-oneshot-execution',
+  'agent-verify': 'beta-anywear-agent-oneshot-execution',
+  'agent-migrate': 'beta-anywear-agent-oneshot-execution',
+});
+const oneShotExecutionRole = family => ONE_SHOT_EXECUTION_ROLES[family] ?? 'beta-anywear-one-shot-execution';
 // The only non-URL verify action: one read-only journal read.
 const VERIFY_SCHEMA_JOURNAL_COMMAND = Object.freeze(['node', 'dist/verify.js', 'schema-journal']);
+// The agent families' one registered command each: the bootstrap writes the
+// secret's value, the probe is the read-only journal read, the migrate applies the
+// release's journal.
+const AGENT_ONE_SHOT_COMMANDS = Object.freeze({
+  'agent-bootstrap': Object.freeze(['node', 'dist/agent-bootstrap.js']),
+  'agent-verify': Object.freeze(['node', 'dist/agent-verify.js', 'schema-journal']),
+  'agent-migrate': Object.freeze(['node', 'dist/agent-migrate.js']),
+});
 // The tester allowlist surface is the whole surviving admission operation set:
 // `status` reads it and `set-testers` replaces it. #213 retired the mode
 // open/close actions (`resume`/`suspend`) with the mode parameter, so no entry
@@ -208,12 +235,17 @@ export const lifecycleActions = operation => ({ 'admission-status': ['status'], 
 // Issue #194: the `verify` family's only non-URL action is the read-only
 // `schema-journal` read. It takes no payload; any other action is refused.
 export const verifyActions = operation => ({ 'deploy-runtime': ['schema-journal'] }[operation] ?? []);
+// Issue #415: the agent verify family's only action is the same read-only journal
+// read, and it belongs to `deploy-agent` alone.
+export const agentVerifyActions = operation => ({ 'deploy-agent': ['schema-journal'] }[operation] ?? []);
 const payloadActions = ['set-testers', REARM_OBJECT_DELETION];
 export function assertOneShotAllowed(env, role, action = '', payload) {
   operationBoundary(env);
   if (!oneShotRoles(env.INFRA_OPERATION).includes(role)
     || role === 'lifecycle' && !lifecycleActions(env.INFRA_OPERATION).includes(action)
     || role === 'verify' && (!verifyActions(env.INFRA_OPERATION).includes(action) || payload !== undefined)
+    || role === 'agent-verify' && (!agentVerifyActions(env.INFRA_OPERATION).includes(action) || payload !== undefined)
+    || (role === 'agent-bootstrap' || role === 'agent-migrate') && action !== ''
     || role !== 'lifecycle' && payload !== undefined
     || role === 'lifecycle' && !payloadActions.includes(action) && payload !== undefined) throw new Error('One-shot role/action is forbidden for this operation');
   if (role === 'lifecycle' && action === 'set-testers') {
@@ -230,7 +262,14 @@ export function assertOneShotAllowed(env, role, action = '', payload) {
 }
 export function assertDeployAllowed(env, stack) {
   operationBoundary(env);
-  if (!changedStackNames(env.INFRA_OPERATION).includes(stack)) throw new Error('Stack deployment is forbidden for this operation');
+  if (!changedStackNames(env.INFRA_OPERATION).includes(stack)) {
+    // Issue #415: `stop-runtime` deletes the agent stack before the Runtime stack,
+    // so the one destroy call that is not in `changedStackNames` is admitted here
+    // by name instead of widening the operation's changed set.
+    if (!(env.INFRA_OPERATION === 'stop-runtime' && stack === 'AnyWearAgentRuntimeStack-beta')) {
+      throw new Error('Stack deployment is forbidden for this operation');
+    }
+  }
 }
 export function families(env, purpose) {
   const boundary = operationBoundary(env);
@@ -293,9 +332,19 @@ export function assertAwsAllowed(env, args, purpose = 'operation', session = 'ru
   if (session === 'deploy') {
     if (purpose === 'operation' && args[0] === 'cloudformation'
       && ['describe-change-set', 'execute-change-set', 'delete-change-set'].includes(args[1])
-      && ['deploy-runtime', 'stop-runtime'].includes(env.INFRA_OPERATION)
-      && argument('--stack-name') === 'AnyWearRuntimeStack-beta'
-      && /^anywear-runtime-[0-9]+$/.test(argument('--change-set-name') ?? '')) return;
+      && (['deploy-runtime', 'stop-runtime'].includes(env.INFRA_OPERATION)
+        && argument('--stack-name') === 'AnyWearRuntimeStack-beta'
+        || env.INFRA_OPERATION === 'deploy-agent' && argument('--stack-name') === 'AnyWearAgentRuntimeStack-beta')
+      && /^anywear-(runtime|agent)-[0-9]+$/.test(argument('--change-set-name') ?? '')) return;
+    // Issue #415: the agent stack is read, created and updated through this
+    // session: `deploy-agent` describes it and reads its deployed template,
+    // `stop-runtime` reads it before deleting it, and `restore-release` /
+    // `delete-egress` read it to refuse a non-terminal or present agent stack.
+    if (purpose === 'operation' && args[0] === 'cloudformation'
+      && (args[1] === 'describe-stacks' && ['deploy-agent', 'stop-runtime', 'restore-release', 'delete-egress']
+        .includes(env.INFRA_OPERATION)
+        || args[1] === 'get-template' && env.INFRA_OPERATION === 'deploy-agent')
+      && argument('--stack-name') === 'AnyWearAgentRuntimeStack-beta') return;
     if (purpose === 'operation' && args[0] === 'cloudformation' && args[1] === 'update-stack'
       && baseOriginUpdate(env, args)) return;
     throw new Error(`AWS action ${key} is forbidden for the deploy session`);
@@ -320,8 +369,15 @@ export function assertAwsAllowed(env, args, purpose = 'operation', session = 'ru
     const container = definition.containerDefinitions?.find(row => row.name === 'OneShot');
     const command = container?.command;
     if (family && definition.taskRoleArn === `arn:aws:iam::650880818323:role/beta-anywear-${role}-task`
-      && definition.executionRoleArn === 'arn:aws:iam::650880818323:role/beta-anywear-one-shot-execution'
+      && definition.executionRoleArn === `arn:aws:iam::650880818323:role/${oneShotExecutionRole(family)}`
       && command?.[0] === 'node') {
+      // Issue #415: each agent family's only accepted registration is its exact
+      // fixed command. The bootstrap and the migration take no argument; the probe
+      // is the read-only schema-journal read.
+      const agentCommand = AGENT_ONE_SHOT_COMMANDS[family];
+      if (agentCommand && canonicalJson(command) === canonicalJson(agentCommand)) {
+        assertOneShotAllowed(env, family, family === 'agent-verify' ? 'schema-journal' : ''); return;
+      }
       // The re-arm action is not a beta-lifecycle action: its one accepted
       // registration is the object-deletion entry point below, so this branch
       // refuses it even with an otherwise valid action/payload pair.
@@ -389,6 +445,28 @@ export function sessionPolicy(kind, env, purpose = 'operation', resources = unde
       // run created. Scoped to the Base stack; the call allow-list refuses a
       // template body or URL, so the template itself cannot change.
       statements.push(statement('cloudformation:UpdateStack', arn('cloudformation', 'stack/AnyWearPlatformStack-beta/*')));
+    }
+    // Issue #415: `deploy-agent` reads the agent stack and drives its own change
+    // set; `stop-runtime` reads it before deleting it. Both are scoped to the one
+    // agent stack, and the change-set statement adds no create action because the
+    // CDK CLI creates the set through the bootstrap deploy role.
+    if (env.INFRA_OPERATION === 'deploy-agent') {
+      statements.push(statement(['cloudformation:DescribeStacks', 'cloudformation:GetTemplate'],
+        [arn('cloudformation', 'stack/AnyWearAgentRuntimeStack-beta/*')]));
+      statements.push(statement(['cloudformation:DescribeChangeSet', 'cloudformation:ExecuteChangeSet',
+        'cloudformation:DeleteChangeSet'],
+      [arn('cloudformation', 'stack/AnyWearAgentRuntimeStack-beta/*'), arn('cloudformation', 'changeSet/*')]));
+    }
+    if (env.INFRA_OPERATION === 'stop-runtime') {
+      statements.push(statement('cloudformation:DescribeStacks',
+        arn('cloudformation', 'stack/AnyWearAgentRuntimeStack-beta/*')));
+    }
+    // Issue #415: the two lifecycle preconditions read the agent stack before they
+    // decide (restore) or refuse (delete-egress); the read is the same one
+    // statement, never a write.
+    if (env.INFRA_OPERATION === 'restore-release' || env.INFRA_OPERATION === 'delete-egress') {
+      statements.push(statement('cloudformation:DescribeStacks',
+        arn('cloudformation', 'stack/AnyWearAgentRuntimeStack-beta/*')));
     }
   } else if (kind === 'runtime') {
     const allowedFamilies = families(env, purpose);

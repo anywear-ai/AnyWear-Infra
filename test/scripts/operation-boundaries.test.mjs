@@ -27,12 +27,12 @@ test('the workflow map and family derivation cover every operation', () => {
   assert.deepEqual(Object.keys(workflowOperations).sort(), ['.github/workflows/mutate.yml', '.github/workflows/runtime.yml']);
   assert.deepEqual(workflowOperations['.github/workflows/runtime.yml'], ['state']);
   // #213: the correct post-retirement count is 12, not the 11 the issue text says;
-  // `deploy-billing` remains. #321 adds the re-arm and #344 the Client publication,
-  // so the mutate menu is fourteen operations.
+  // `deploy-billing` remains. #321 adds the re-arm, #344 the Client publication and
+  // #415 `deploy-agent`, so the mutate menu is fifteen operations.
   assert.deepEqual(workflowOperations['.github/workflows/mutate.yml'], ['deploy-foundation', 'deploy-billing', 'deploy-platform',
-    'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'restore-release', 'migrate',
+    'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'deploy-agent', 'restore-release', 'migrate',
     'admission-status', 'add-testers', 'set-testers', 'rearm-object-deletion', 'publish-client']);
-  assert.equal(workflowOperations['.github/workflows/mutate.yml'].length, 14);
+  assert.equal(workflowOperations['.github/workflows/mutate.yml'].length, 15);
   assert.ok(!workflowOperations['.github/workflows/mutate.yml'].includes('deploy-workload'));
   for (const operation of Object.values(workflowOperations).flat()) {
     const boundary = operationBoundary(env(operation));
@@ -276,11 +276,16 @@ test('session policies carry only the operation\'s own families', () => {
 test('the runtime read set is scoped to the operation that performs the read', () => {
   const bakeReads = ['cloudwatch/get-metric-statistics', 'cloudwatch/describe-alarms', 'logs/filter-log-events'];
   assert.deepEqual(Object.keys(readOperations).sort(), [...bakeReads].sort());
+  // Issue #415: `deploy-agent` runs its own bake and reads the two CloudWatch
+  // families; `logs/filter-log-events` stays the Service worker bake's read alone.
   for (const pair of bakeReads) {
     assert.ok(pair in reads, `${pair} stays in the reviewed reads table`);
-    assert.deepEqual(readOperations[pair], ['deploy-runtime']);
+    const expected = pair === 'logs/filter-log-events' ? ['deploy-runtime'] : ['deploy-runtime', 'deploy-agent'];
+    assert.deepEqual(readOperations[pair], expected);
     assert.equal(operationReads(env('deploy-platform')).includes(pair), false, `${pair} is not a Platform-deploy read`);
     assert.equal(operationReads(env('deploy-runtime')).includes(pair), true, `${pair} is a deploy-runtime read`);
+    assert.equal(operationReads(env('deploy-agent')).includes(pair),
+      pair !== 'logs/filter-log-events', `${pair} is a deploy-agent read only when the agent bake uses it`);
   }
   // The universal reads remain in every operation's set.
   for (const pair of ['cloudformation/describe-stacks', 'ssm/get-parameters', 'logs/describe-log-groups']) {
@@ -290,11 +295,16 @@ test('the runtime read set is scoped to the operation that performs the read', (
   assert.throws(() => assertAwsAllowed(env('migrate'), ['logs', 'filter-log-events']), /forbidden/);
   assertAwsAllowed(env('deploy-runtime'), ['cloudwatch', 'describe-alarms']);
   assertAwsAllowed(env('deploy-runtime'), ['logs', 'filter-log-events']);
+  assertAwsAllowed(env('deploy-agent'), ['cloudwatch', 'describe-alarms']);
+  assert.throws(() => assertAwsAllowed(env('deploy-agent'), ['logs', 'filter-log-events']), /forbidden/);
   const platform = sessionPolicy('runtime', env('deploy-platform'));
   assert.doesNotMatch(platform, /cloudwatch:DescribeAlarms|logs:FilterLogEvents|cloudwatch:GetMetricStatistics/);
   const runtime = sessionPolicy('runtime', env('deploy-runtime'));
   assert.match(runtime, /cloudwatch:DescribeAlarms/);
   assert.match(runtime, /logs:FilterLogEvents/);
+  const agent = sessionPolicy('runtime', env('deploy-agent'));
+  assert.match(agent, /cloudwatch:DescribeAlarms/);
+  assert.doesNotMatch(agent, /logs:FilterLogEvents/);
   // The read-only state session keeps its own narrower set and never gains a bake read.
   const stateOnly = sessionPolicy('runtime', env('state'));
   assert.doesNotMatch(stateOnly, /cloudwatch|logs:FilterLogEvents|iam:Simulate/);

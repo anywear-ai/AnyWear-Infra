@@ -6,8 +6,9 @@ import { DEFAULT_QWEATHER_API_HOST, PlatformStack } from '../lib/platform-stack'
 import { EgressStack } from '../lib/egress-stack';
 import { platformInputs } from '../lib/platform-inputs';
 import { RuntimeStack } from '../lib/runtime-stack';
+import { AgentRuntimeStack } from '../lib/agent-runtime-stack';
 import { loadArtifactInputs } from '../lib/artifact-inputs';
-import { runtimeStackName } from '../lib/contracts.mjs';
+import { agentRuntimeStackName, runtimeStackName } from '../lib/contracts.mjs';
 
 const app = new cdk.App();
 // A stale old key must fail for every scope instead of taking today's default:
@@ -28,7 +29,7 @@ if (app.node.tryGetContext('infraServices') !== undefined) throw new Error('infr
 if (app.node.tryGetContext('identityPhase') !== undefined) throw new Error('identityPhase was removed: the identity phase is fixed at roles-added');
 if (app.node.tryGetContext('legacyRoleSource') !== undefined) throw new Error('legacyRoleSource was removed: the legacy roles are outside this synthesis');
 const deployScope = app.node.tryGetContext('deployScope') || 'application';
-if (!['application', 'foundation', 'billing', 'egress', 'runtime'].includes(deployScope)) throw new Error('Invalid deployScope');
+if (!['application', 'foundation', 'billing', 'egress', 'runtime', 'agent'].includes(deployScope)) throw new Error('Invalid deployScope');
 // Required even for Billing-only entry; source/simulation mode is never an
 // implicit live fallback. The synthesis is bound to the one Foundation account
 // for every scope: the Foundation creates the account-wide OIDC provider and the
@@ -53,10 +54,10 @@ const billingEnv = process.env.CDK_DEFAULT_ACCOUNT
   : { region: process.env.BILLING_REGION || 'us-east-1' };
 
 // A Foundation synthesis exists for the account-wide deploy, the Base application
-// and the Egress scope, which shares the reviewed dedicated roles. `billing` and
-// `runtime` synthesize only their own stack so a deploy of one cannot drift into
-// an account-wide shape.
-if (!['billing', 'runtime'].includes(deployScope)) new FoundationStack(app, 'AnyWearFoundationStack', { env });
+// and the Egress scope, which shares the reviewed dedicated roles. `billing`,
+// `runtime` and `agent` synthesize only their own stack so a deploy of one cannot
+// drift into an account-wide shape.
+if (!['billing', 'runtime', 'agent'].includes(deployScope)) new FoundationStack(app, 'AnyWearFoundationStack', { env });
 if (deployScope === 'billing') new BillingStack(app, 'AnyWearBillingStack-beta', { stage: 'beta', env: billingEnv });
 
 if (deployScope === 'application') {
@@ -123,4 +124,22 @@ if (deployScope === 'runtime') {
     env,
     platform: (stack) => platformInputs(stack, { stage: runtimeStage }),
   });
+}
+
+// Issue #415: `agent` is the second sealed-artifact identity's own scope. It is a
+// separate scope because the agent stack consumes no Service-built Lambda or
+// Docker asset and deploys only the agent compute. The two guards are the runtime
+// branch's shape on purpose: a stale `stage`, a foreign account or a foreign
+// region must fail by name rather than synthesize a template nobody reviewed.
+// Pinning `env` instead of rejecting it would let an imported `CDK_DEFAULT_REGION`
+// produce a silently different stack.
+if (deployScope === 'agent') {
+  const agentStage = app.node.tryGetContext('stage') ?? app.node.tryGetContext('env');
+  if (agentStage !== 'beta') {
+    throw new Error("The agent deployScope requires the beta stage: only AnyWearAgentRuntimeStack-beta exists");
+  }
+  if (env?.account !== '650880818323' || env?.region !== 'ap-east-1') {
+    throw new Error(`The Agent Runtime stack deploys only to 650880818323/ap-east-1 (got ${env?.account}/${env?.region})`);
+  }
+  new AgentRuntimeStack(app, agentRuntimeStackName(agentStage), { stage: agentStage, env });
 }

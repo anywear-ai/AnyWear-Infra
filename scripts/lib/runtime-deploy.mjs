@@ -7,9 +7,10 @@ import {
   stableTaskDefinition,
   taskDefinitionContentHash,
   normaliseDeployedTemplate,
+  agentRuntimeStackName,
 } from '../../lib/contracts.mjs';
 import { canonicalJson, parseJson, sha256, DIGEST, SHA } from './json-contract.mjs';
-import { describeStack, runtimeExists, runtimeStack, terminalStackStatuses } from './one-writer.mjs';
+import { describeStack, isStackAbsentError, runtimeExists, runtimeStack, terminalStackStatuses } from './one-writer.mjs';
 import { synthStage } from './recovery-contract.mjs';
 import { readRuntimeDeployValues, readRuntimeStageContract, runtimeBakeQueueUrls, runtimeEcsClusterName } from './runtime-stage-inputs.mjs';
 import { runBakeGate } from './bake-gate.mjs';
@@ -27,6 +28,33 @@ import { runSchemaBoundaryGate } from './schema-gate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const RUNTIME_STACK = runtimeStack;
+// Issue #415: the agent's compute stack. Its lifecycle is nested inside the
+// Runtime stack's: created after it, deleted before it, and read through the
+// deploy session because that is the role the agent stack is granted to.
+export const AGENT_STACK = agentRuntimeStackName('beta');
+
+/**
+ * Read one stack through the operation's deploy session.
+ *
+ * The agent stack is granted to `beta-infra-deploy-role` only, so its read is a
+ * deploy-session read. Absence is the same documented `ValidationError` the
+ * runtime-session reader accepts; every other failure is rethrown.
+ */
+export async function deployStackRead(io, stackName) {
+  try {
+    const response = await io.awsAs('deploy', ['cloudformation', 'describe-stacks', '--stack-name', stackName]);
+    const stacks = response?.Stacks;
+    if (!Array.isArray(stacks)) throw new Error(`DescribeStacks returned no stack list for ${stackName}`);
+    if (stacks.length > 1) throw new Error(`DescribeStacks returned multiple stacks for ${stackName}`);
+    if (stacks.length === 0) {
+      throw new Error(`DescribeStacks returned no stack for ${stackName} without an absence error`);
+    }
+    return stacks[0];
+  } catch (error) {
+    if (isStackAbsentError(error, stackName)) return undefined;
+    throw error;
+  }
+}
 // The five template parameters a `deploy-runtime` passes. The first two identify
 // the release, the retained sizing profile comes from the live stack (the reviewed
 // default applies only when the stack has never carried it), and the final pair
@@ -634,17 +662,27 @@ export async function deployRuntime({ io, env, release,
   return deployedIdentity({ release, minimumClientVersion, templateSha256 });
 }
 
-/** `stop-runtime`: delete only the release slice; absent is the accepted no-op. */
+/** `stop-runtime`: delete the agent stack then the release slice; absent Runtime is the accepted no-op. */
 export async function stopRuntime({ io, env }) {
   const base = await describeStack(io, BASE_STACK);
   if (!terminalStackStatuses.has(base?.StackStatus)) {
     throw new Error(`stop-runtime requires a terminal Base stack; observed ${base?.StackStatus ?? 'unavailable'}`);
   }
   const runtime = await describeStack(io, RUNTIME_STACK);
-  if (!runtimeExists(runtime)) return 'absent';
-  if (!terminalStackStatuses.has(runtime.StackStatus)) {
+  const agent = await deployStackRead(io, AGENT_STACK);
+  // The delete order is a hard dependency, not tidiness: the agent stack's
+  // `AgentTargetGroupArn` parameter points at a Runtime-owned resource, so the
+  // Runtime stack must outlive it. Both readbacks happen before anything is
+  // deleted, so a racing stack refuses without a partial deletion.
+  if (agent !== undefined && !terminalStackStatuses.has(agent.StackStatus)) {
+    throw new Error(`stop-runtime requires a terminal ${AGENT_STACK}; observed ${agent.StackStatus}; nothing was deleted and ${RUNTIME_STACK} is untouched`);
+  }
+  if (runtimeExists(runtime) && !terminalStackStatuses.has(runtime.StackStatus)) {
     throw new Error(`stop-runtime requires a terminal Runtime stack; observed ${runtime.StackStatus}`);
   }
+  // Delete the agent stack first, then the Runtime stack.
+  if (agent !== undefined) await io.destroy(AGENT_STACK);
+  if (!runtimeExists(runtime)) return 'absent';
   await io.destroy(RUNTIME_STACK);
   return 'destroyed';
 }

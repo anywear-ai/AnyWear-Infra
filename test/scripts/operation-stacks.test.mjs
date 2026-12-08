@@ -16,9 +16,10 @@ test('the configured stack set is exactly Foundation, the Beta Base stack and Bi
   ]);
   assert.deepEqual(configuredStackNames(), configuredStacks.map(stack => stack.stack_name));
   // The disposable stacks stay operation-owned: they exist only while Beta runs,
-  // so they are never part of the always-present configured manifest.
+  // so they are never part of the always-present configured manifest. Issue #415
+  // adds the agent stack, whose lifecycle is nested inside the Runtime stack's.
   assert.deepEqual(operationOwnedStacks.map(stack => stack.stack_name),
-    ['AnyWearEgressStack-beta', 'AnyWearRuntimeStack-beta']);
+    ['AnyWearEgressStack-beta', 'AnyWearRuntimeStack-beta', 'AnyWearAgentRuntimeStack-beta']);
 });
 
 test('deploy-runtime and stop-runtime own the Runtime slice; Egress stays operation-owned', () => {
@@ -31,6 +32,8 @@ test('deploy-runtime and stop-runtime own the Runtime slice; Egress stays operat
   assert.deepEqual(changedStackNames('deploy-workload'), []);
   assert.deepEqual(changedStackNames('deploy-runtime'), ['AnyWearRuntimeStack-beta']);
   assert.deepEqual(changedStackNames('stop-runtime'), ['AnyWearRuntimeStack-beta']);
+  // Issue #415: the agent stack is the second sealed-artifact identity's compute.
+  assert.deepEqual(changedStackNames('deploy-agent'), ['AnyWearAgentRuntimeStack-beta']);
   // Issue #344: the Client publication changes no stack at all — it writes the
   // Client bucket and invalidates its distribution under its own session.
   assert.deepEqual(changedStackNames('publish-client'), []);

@@ -85,9 +85,10 @@ test('the plan comes from the reviewed reads table and the runtime session polic
 test('the runtime plan keeps the reviewed resource forms', () => {
   const plan = simulationRequests('runtime', operationEnvironment('migrate'));
   const ssm = plan.find((request) => request.pair === 'ssm/get-parameters');
-  // #382: the 36 contract names are all unconditional, plus the tester allowlist
-  // and the two retired record names the runtime role still tolerates reading.
-  assert.equal(ssm.resources.length, 39);
+  // #382: the 41 contract names (#415 added five agent identity names) are all
+  // unconditional, plus the tester allowlist and the two retired record names the
+  // runtime role still tolerates reading.
+  assert.equal(ssm.resources.length, 44);
   assert.ok(ssm.resources.includes('arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/tester_allowlist'));
   assert.ok(ssm.resources.includes('arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/api_base_url'));
   assert.ok(ssm.resources.includes('arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/cleanup_task_role_arn'));
@@ -130,18 +131,20 @@ test('the deploy session policy still grants the change-set read the CDK path pe
 // allow-list are scoped to the reads the dispatched operation performs. The bake
 // reads are Platform-installed grants, so requiring them from every operation
 // would leave the Platform deploy — the operation that installs them — blocked.
-test('only deploy-runtime simulates and is granted the bake reads', () => {
+test('only deploy-runtime and deploy-agent simulate and are granted the bake reads', () => {
   const operations = Object.values(workflowOperations).flat();
-  // 15 operations: #207 retired `observe` with the record it produced, #213
+  // 16 operations: #207 retired `observe` with the record it produced, #213
   // retired the admission open/close operations, #321 added the abandoned-manifest
-  // re-arm, and #344 added the Client publication (`state` plus fourteen mutate
-  // operations).
-  assert.equal(operations.length, 15);
+  // re-arm, #344 added the Client publication and #415 added `deploy-agent`
+  // (`state` plus fifteen mutate operations).
+  assert.equal(operations.length, 16);
   const bakeReads = ['cloudwatch/get-metric-statistics', 'cloudwatch/describe-alarms', 'logs/filter-log-events'];
   assert.deepEqual(Object.keys(readOperations).sort(), [...bakeReads].sort());
+  const agentReads = ['cloudwatch/get-metric-statistics', 'cloudwatch/describe-alarms'];
   for (const pair of bakeReads) {
     assert.ok(pair in reads, `${pair} is a reviewed read`);
-    assert.deepEqual(readOperations[pair], ['deploy-runtime']);
+    assert.deepEqual(readOperations[pair],
+      pair === 'logs/filter-log-events' ? ['deploy-runtime'] : ['deploy-runtime', 'deploy-agent']);
   }
   for (const operation of operations) {
     const workflow = operation === 'state' ? 'runtime' : 'mutate';
@@ -150,8 +153,10 @@ test('only deploy-runtime simulates and is granted the bake reads', () => {
     const sessionActions = new Set(JSON.parse(sessionPolicy('runtime', env, 'operation'))
       .Statement.flatMap((statement) => [statement.Action].flat()));
     for (const pair of bakeReads) {
-      assert.equal(plan.has(pair), operation === 'deploy-runtime', `${operation}: ${pair} in the plan`);
-      assert.equal(sessionActions.has(reads[pair]), operation === 'deploy-runtime',
+      const expected = operation === 'deploy-runtime'
+        || (operation === 'deploy-agent' && agentReads.includes(pair));
+      assert.equal(plan.has(pair), expected, `${operation}: ${pair} in the plan`);
+      assert.equal(sessionActions.has(reads[pair]), expected,
         `${operation}: ${reads[pair]} in the session policy`);
     }
     // Issue #344: `publish-client` runs under its own closed read set, so the

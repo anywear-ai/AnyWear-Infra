@@ -64,6 +64,26 @@ export class FoundationStack extends cdk.Stack {
     const runtime = createRole('BetaInfraRuntimeRole', 'infra-runtime', infraSubject);
     const artifacts = createRole('BetaServiceArtifactRole', 'service-artifact',
       ownerSubject('AnyWear-Service', 1158460323, 'service-artifacts'));
+    // Issue #415: the second sealed-artifact producer gets its own publication
+    // identity and its own ECR push authorization in Foundation, beside the Service
+    // artifact grant and for the same reason: publication must precede a Platform
+    // construction that requires sealed inputs, and a second producer must not
+    // share the Service role. The trust names the agent publication environment
+    // alone, so no other environment of the agent repository can assume it; the
+    // grant names only the `anywear-agent` repository Platform creates, so this
+    // role cannot push the Service image.
+    const agentArtifacts = createRole('BetaAgentArtifactRole', 'agent-artifact',
+      ownerSubject('AnyWear-Agent', 1487729267, 'anywear-agent-artifact-publication'));
+    agentArtifacts.addToPolicy(new iam.PolicyStatement({
+      actions: ['ecr:GetAuthorizationToken'], resources: ['*'],
+      conditions: { StringEquals: { 'aws:RequestedRegion': this.region } },
+    }));
+    agentArtifacts.addToPolicy(new iam.PolicyStatement({
+      actions: ['ecr:BatchCheckLayerAvailability', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchGetImage',
+        'ecr:InitiateLayerUpload', 'ecr:UploadLayerPart', 'ecr:CompleteLayerUpload', 'ecr:PutImage',
+        'ecr:DescribeImages', 'ecr:DescribeImageScanFindings', 'ecr:ListImages', 'ecr:GetLifecyclePolicy'],
+      resources: [`arn:aws:ecr:${this.region}:${this.account}:repository/anywear-agent`],
+    }));
     createRole('BetaServiceDataRole', 'service-data', betaSubject('AnyWear-Service', 1158460323));
     // Issue #344: the Client publication moved into Infra's `publish-client`
     // operation, so the publish role's trust moves with the write: the Client holds

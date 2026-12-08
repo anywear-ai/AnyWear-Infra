@@ -133,8 +133,57 @@ export class ComputeRuntime extends Construct {
         messageBody: '{"error":"forbidden_origin"}',
       }),
     });
+    // Issue #415: the second sealed-artifact identity's load-balancer half. The
+    // agent target group is Runtime-owned because rule 1 must point at something the
+    // moment `deploy-runtime` lands, and it must outlive the agent stack's deletion,
+    // which reads this ARN. It registers no target here: only the agent service in
+    // `AnyWearAgentRuntimeStack-<stage>` registers into it, so between the two
+    // deploys `/chat` is the ALB's own 503 rather than a Service 404.
+    const agentTargetGroup = new elasticloadbalancingv2.ApplicationTargetGroup(this, 'AgentTargetGroup', {
+      targetGroupName: `${props.stage}-anywear-agent`,
+      vpc: props.vpc,
+      port: 3000,
+      protocol: elasticloadbalancingv2.ApplicationProtocol.HTTP,
+      targetType: elasticloadbalancingv2.TargetType.IP,
+      healthCheck: {
+        path: '/readyz',
+        healthyHttpCodes: '200',
+        interval: cdk.Duration.seconds(30),
+        timeout: cdk.Duration.seconds(5),
+      },
+      deregistrationDelay: cdk.Duration.seconds(30),
+    });
+    // The agent stack's two ALB alarms need the `LoadBalancer` metric dimension,
+    // and its parameter surface is exactly four required values. Publishing the ARN
+    // as an auxiliary `/anywear/beta/*` parameter is the same shape the Base stack
+    // already uses for `tester_allowlist` (a value outside the stage contract); it
+    // gives the agent stack a reviewed name instead of a cross-stack export, and it
+    // disappears with this stack, which is always deleted after the agent stack.
+    new ssm.StringParameter(cdk.Stack.of(this), 'ApiLoadBalancerArnParam', {
+      parameterName: `/anywear/${props.stage}/api_load_balancer_arn`,
+      stringValue: this.loadBalancer.loadBalancerArn,
+      description: 'The API load balancer ARN the agent stack reads for its ALB metric dimensions',
+    });
+    // Rule 1 keeps its construct id, its logical id and priority 1: only its
+    // condition and action change, which CloudFormation applies as a `Modify` with
+    // no interruption. Priority is matching order, so moving it would open a window
+    // where a header-only rule wins; the design makes 1 the chat rule for good.
     listener.addAction('CloudFrontVerifiedOrigin', {
       priority: 1,
+      conditions: [
+        elasticloadbalancingv2.ListenerCondition.httpHeader(
+          'X-AnyWear-Origin-Verify',
+          [originHeaderValue],
+        ),
+        elasticloadbalancingv2.ListenerCondition.pathPatterns(['/chat', '/chat/*']),
+      ],
+      action: elasticloadbalancingv2.ListenerAction.forward([agentTargetGroup]),
+    });
+    // Rule 2 is the same verified-origin condition without a path: every other
+    // verified request still goes to the Service API target group, whose logical id
+    // and name are unchanged.
+    listener.addAction('ServiceApiVerifiedOrigin', {
+      priority: 2,
       conditions: [elasticloadbalancingv2.ListenerCondition.httpHeader(
         'X-AnyWear-Origin-Verify',
         [originHeaderValue],
@@ -361,6 +410,13 @@ export class ComputeRuntime extends Construct {
     this.createAlarms(props, workerLogGroup);
 
     new cdk.CfnOutput(cdk.Stack.of(this), 'ServiceRepositoryUri', { value: props.repositoryUri });
+    // The agent stack's `AgentTargetGroupArn` parameter is the only consumer; a
+    // cross-stack CDK export would bind the two stacks' deletability, which is the
+    // lesson `ApiOriginDomainName` already records.
+    new cdk.CfnOutput(cdk.Stack.of(this), 'AgentTargetGroupArn', {
+      value: agentTargetGroup.targetGroupArn,
+      description: 'Agent target group ARN the AnyWearAgentRuntimeStack-beta service registers into',
+    });
     new cdk.CfnOutput(cdk.Stack.of(this), 'ApiServiceName', { value: this.apiService.serviceName });
     new cdk.CfnOutput(cdk.Stack.of(this), 'WorkerServiceName', { value: this.workerService.serviceName });
     new cdk.CfnOutput(cdk.Stack.of(this), 'ApiLoadBalancerDnsName', {

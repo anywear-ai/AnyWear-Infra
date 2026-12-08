@@ -234,8 +234,9 @@ export const REUSED_PARAMETER_NAMES = [
 ] as const;
 
 /**
- * The typed stage-base contract from `lib/contracts.mjs`: 36 definitions, all
- * published in every Beta environment variant.
+ * The typed stage-base contract from `lib/contracts.mjs`: 41 definitions, all
+ * published in every Beta environment variant (the 36 of #382 plus the five agent
+ * identity names of #415).
  *
  * The contract names the Beta stage (`/anywear/beta/...`) and imports no CDK
  * module; the Service app is the producer of its own `CfnParameter`s.
@@ -248,13 +249,13 @@ const STAGE_CONTRACT_NAME_SET = new Set(STAGE_CONTRACT_DEFINITIONS.map((definiti
 // The app declares its own parameters, so the contract surface is a build-time
 // invariant: a contract change that removes, renames or reclassifies a definition
 // must fail here instead of silently dropping a stage-base read.
-if (STAGE_CONTRACT_DEFINITIONS.length !== 36
-  || STAGE_CONTRACT_PARAMETERS.length !== 36
-  || STAGE_CONTRACT_NAME_SET.size !== 36) {
-  throw new Error('The lib/contracts.mjs surface is not the reviewed 36-name contract');
+if (STAGE_CONTRACT_DEFINITIONS.length !== 41
+  || STAGE_CONTRACT_PARAMETERS.length !== 41
+  || STAGE_CONTRACT_NAME_SET.size !== 41) {
+  throw new Error('The lib/contracts.mjs surface is not the reviewed 41-name contract');
 }
 
-/** The 36 contract definitions plus the four reused Platform names. */
+/** The 41 contract definitions plus the four reused Platform names. */
 const STAGE_INPUT_DEFINITIONS: ReadonlyMap<string, StageParameter> = new Map([
   ...STAGE_CONTRACT_DEFINITIONS.map((definition) => [definition.name, definition] as const),
   ...REUSED_PARAMETER_NAMES.map((name) => [name, {
@@ -284,7 +285,7 @@ export const STAGE_CONTRACT_SURFACE_HASH = stageContractSchemaHash(
   })),
 );
 
-/** The full stage-base contract: the 36 package names plus the reused four. */
+/** The full stage-base contract: the 41 package names plus the reused four. */
 export const STAGE_CONTRACT_PARAMETER_NAMES: readonly string[] = [
   ...STAGE_CONTRACT_DEFINITIONS.map((definition) => definition.name),
   ...REUSED_PARAMETER_NAMES,

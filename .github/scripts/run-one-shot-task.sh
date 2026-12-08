@@ -4,14 +4,14 @@ set -euo pipefail
 node scripts/check-operation.mjs
 
 stage="${1:?stage is required}"
-role="${2:?role is required (migrate, verify, lifecycle, lifecycle-fixture, tester-cleanup, or task-audit)}"
+role="${2:?role is required (migrate, verify, lifecycle, lifecycle-fixture, tester-cleanup, task-audit, agent-bootstrap, agent-verify, or agent-migrate)}"
 image_digest="${3:?image digest is required}"
 service_commit="${4:?service commit is required}"
 verify_api_url="${5:-}"
 lifecycle_payload="${6:-}"
 
 [[ "$stage" =~ ^(beta|prod)$ ]] || { echo "Unsupported stage: $stage" >&2; exit 2; }
-[[ "$role" =~ ^(migrate|verify|lifecycle|tester-cleanup|lifecycle-fixture|task-audit)$ ]] || { echo "Unsupported role: $role" >&2; exit 2; }
+[[ "$role" =~ ^(migrate|verify|lifecycle|tester-cleanup|lifecycle-fixture|task-audit|agent-bootstrap|agent-verify|agent-migrate)$ ]] || { echo "Unsupported role: $role" >&2; exit 2; }
 if [[ "$role" == "lifecycle-fixture" ]]; then
   [[ "$stage" == "beta" && "$verify_api_url" =~ ^(prepare-abort|prepare-pause|verify|verify-sentinel|restoration-plan|cleanup)$
     && "$lifecycle_payload" =~ ^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}$ ]] \
@@ -74,6 +74,18 @@ elif [[ "$role" == "verify" ]]; then
   [[ -z "$lifecycle_payload" ]] || { echo "Verify takes no payload" >&2; exit 2; }
   [[ -z "$verify_api_url" || "$verify_api_url" == "schema-journal" || "$verify_api_url" =~ ^https://[^[:space:]]+$ ]] \
     || { echo "Verify requires an https:// VERIFY_API_URL or the schema-journal action" >&2; exit 2; }
+elif [[ "$role" == agent-* ]]; then
+  # Issue #415: the three agent families. The bootstrap and the migration take no
+  # argument; the probe is the read-only schema-journal read and nothing else. None
+  # of them takes a payload, and every one refuses before a task is registered.
+  [[ "$stage" == "beta" ]] || { echo "Agent one-shots only support beta" >&2; exit 2; }
+  [[ -z "$lifecycle_payload" ]] || { echo "Agent one-shots take no payload" >&2; exit 2; }
+  if [[ "$role" == "agent-verify" ]]; then
+    [[ "$verify_api_url" == "schema-journal" ]] \
+      || { echo "agent-verify requires the schema-journal action" >&2; exit 2; }
+  else
+    [[ -z "$verify_api_url" ]] || { echo "$role takes no action argument" >&2; exit 2; }
+  fi
 elif [[ -n "$lifecycle_payload" ]]; then
   echo "Only lifecycle, tester-cleanup, and task-audit accept a payload" >&2
   exit 2
@@ -126,15 +138,6 @@ repository_uri="$(output ServiceRepositoryUri)"
 cluster_name="$(output EcsClusterName)"
 subnet_ids="$(output PrivateSubnetIds)"
 security_group_id="$(output OneShotSecurityGroupId)"
-if [[ "$role" == "migrate" ]]; then
-  task_role_arn="$(output MigrationTaskRoleArn)"
-elif [[ "$role" == "tester-cleanup" ]]; then
-  task_role_arn="$(output CleanupTaskRoleArn)"
-elif [[ "$role" == "lifecycle" || "$role" == "lifecycle-fixture" ]]; then
-  task_role_arn="$(output LifecycleTaskRoleArn)"
-else
-  task_role_arn="$(output VerificationTaskRoleArn)"
-fi
 execution_role_arn="$(output OneShotExecutionRoleArn)"
 log_group="$(output OneShotLogGroupName)"
 database_secret_arn="$(output DatabaseSecretArn)"
@@ -149,6 +152,31 @@ tagging_dlq_url=""
 if [[ "$role" == "lifecycle" || "$role" == "tester-cleanup" || "$role" == "lifecycle-fixture" ]]; then
   vto_dlq_url="$(output VtoDlqUrl)"
   tagging_dlq_url="$(output AutoTaggingDlqUrl)"
+fi
+if [[ "$role" == agent-* ]]; then
+  # Issue #415: the agent's repository, security group, task role and execution
+  # role are the Platform-owned agent outputs. The only database input any agent
+  # family receives is an ARN — the bootstrap also gets the Aurora master secret's
+  # ARN — so no host, port, user, password or assembled DSN is ever interpolated
+  # into a task definition.
+  repository_uri="$(output AgentRepositoryUri)"
+  security_group_id="$(output AgentSecurityGroupId)"
+  execution_role_arn="$(output AgentExecutionRoleArn)"
+  agent_db_secret_arn="$(output AgentDatabaseSecretArn)"
+  master_secret_arn="$(output DatabaseSecretArn)"
+  case "$role" in
+    agent-bootstrap) task_role_arn="$(output AgentBootstrapTaskRoleArn)" ;;
+    agent-verify) task_role_arn="$(output AgentVerifyTaskRoleArn)" ;;
+    agent-migrate) task_role_arn="$(output AgentMigrateTaskRoleArn)" ;;
+  esac
+elif [[ "$role" == "migrate" ]]; then
+  task_role_arn="$(output MigrationTaskRoleArn)"
+elif [[ "$role" == "tester-cleanup" ]]; then
+  task_role_arn="$(output CleanupTaskRoleArn)"
+elif [[ "$role" == "lifecycle" || "$role" == "lifecycle-fixture" ]]; then
+  task_role_arn="$(output LifecycleTaskRoleArn)"
+else
+  task_role_arn="$(output VerificationTaskRoleArn)"
 fi
 image="${repository_uri}@${image_digest}"
 command="dist/${role}.js"
@@ -166,6 +194,10 @@ elif [[ "$role" == "lifecycle-fixture" ]]; then
   command="dist/ops/beta-lifecycle-fixture.js"
 elif [[ "$role" == "task-audit" ]]; then
   command="dist/ops/beta-task-audit.js"
+elif [[ "$role" == agent-* ]]; then
+  # The three agent entry points are the sealed image's own scripts; the probe is
+  # the one that takes an action argument.
+  command="dist/${role}.js"
 fi
 
 environment="$(jq -n \
@@ -184,27 +216,39 @@ environment="$(jq -n \
   --arg digest "$image_digest" \
   --arg api "$verify_api_url" \
   --arg role "$role" \
+  --arg agentSecret "${agent_db_secret_arn:-}" \
+  --arg masterSecret "${master_secret_arn:-}" \
   --arg actor "${GITHUB_ACTOR:-unknown-actor}" \
   --arg runId "${GITHUB_RUN_ID:-unknown-run}" \
-  '[
-    {name:"STAGE",value:$stage},
-    {name:"NODE_ENV",value:"production"},
-    {name:"AWS_REGION",value:$region},
-    {name:"DB_SECRET_ARN",value:$secret},
-    {name:"DB_HOST",value:$host},
-    {name:"DB_PORT",value:$port},
-    {name:"DB_NAME",value:$database},
-    {name:"S3_BUCKET_NAME",value:$bucket},
-    {name:"TASK_TRANSPORT",value:"sqs"},
-    {name:"SQS_VTO_QUEUE_URL",value:$vto},
-    {name:"SQS_AUTO_TAGGING_QUEUE_URL",value:$tagging},
-    {name:"SERVICE_COMMIT_SHA",value:$commit},
-    {name:"IMAGE_DIGEST",value:$digest}
-  ] + (if $role == "verify" and $api != "" and $api != "schema-journal" then [{name:"VERIFY_API_URL",value:$api}] else [] end)
+  'if ($role | startswith("agent-")) then
+    # Issue #415: the agent one-shot configuration surface is exactly these
+    # values. The image resolves its own connection fields from the agent secret;
+    # only the bootstrap also receives the Aurora master secret's ARN.
+    [{name:"STAGE",value:$stage},
+     {name:"AWS_REGION",value:$region},
+     {name:"AGENT_COMMIT_SHA",value:$commit},
+     {name:"AGENT_DB_SECRET_ARN",value:$agentSecret}]
+    + (if $role == "agent-bootstrap" then [{name:"MASTER_SECRET_ARN",value:$masterSecret}] else [] end)
+  else
+    [{name:"STAGE",value:$stage},
+     {name:"NODE_ENV",value:"production"},
+     {name:"AWS_REGION",value:$region},
+     {name:"DB_SECRET_ARN",value:$secret},
+     {name:"DB_HOST",value:$host},
+     {name:"DB_PORT",value:$port},
+     {name:"DB_NAME",value:$database},
+     {name:"S3_BUCKET_NAME",value:$bucket},
+     {name:"TASK_TRANSPORT",value:"sqs"},
+     {name:"SQS_VTO_QUEUE_URL",value:$vto},
+     {name:"SQS_AUTO_TAGGING_QUEUE_URL",value:$tagging},
+     {name:"SERVICE_COMMIT_SHA",value:$commit},
+     {name:"IMAGE_DIGEST",value:$digest}]
+    + (if $role == "verify" and $api != "" and $api != "schema-journal" then [{name:"VERIFY_API_URL",value:$api}] else [] end)
     + (if $role == "lifecycle" or $role == "tester-cleanup" then [{name:"SQS_VTO_DLQ_URL",value:$vtoDlq},{name:"SQS_AUTO_TAGGING_DLQ_URL",value:$taggingDlq}] else [] end)
     # #321: the re-arm's `last_rearmed_by` is the reviewed dispatch's actor and run
     # id, so the Service can attribute the repair to a person and an audited run.
-    + (if $role == "lifecycle" and $api == "rearm-object-deletion" then [{name:"GITHUB_ACTOR",value:$actor},{name:"GITHUB_RUN_ID",value:$runId}] else [] end)')"
+    + (if $role == "lifecycle" and $api == "rearm-object-deletion" then [{name:"GITHUB_ACTOR",value:$actor},{name:"GITHUB_RUN_ID",value:$runId}] else [] end)
+  end')"
 
 family="${stage}-anywear-${role}"
 task_definition="$(jq -n \
@@ -233,6 +277,7 @@ task_definition="$(jq -n \
       essential:true,
       command:(["node",$command] + (if ($role == "lifecycle" and $action != "rearm-object-deletion") or $role == "lifecycle-fixture" then [$action] else [] end)
         + (if $role == "verify" and $action == "schema-journal" then ["schema-journal"] else [] end)
+        + (if $role == "agent-verify" then ["schema-journal"] else [] end)
         + (if ($role == "lifecycle" and $action == "set-testers") or ($role == "lifecycle" and $action == "rearm-object-deletion") or $role == "tester-cleanup" or $role == "lifecycle-fixture" or $role == "task-audit" then [$payload] else [] end)),
       environment:$environment,
       logConfiguration:{
@@ -280,6 +325,14 @@ aws ecs wait tasks-stopped --cluster "$cluster_name" --tasks "$task_arn"
 task_result="$(aws ecs describe-tasks --cluster "$cluster_name" --tasks "$task_arn" --output json)"
 exit_code="$(jq -r '.tasks[0].containers[] | select(.name == "OneShot") | .exitCode // -1' <<<"$task_result")"
 stop_reason="$(jq -r '.tasks[0].stoppedReason // "unknown"' <<<"$task_result")"
+# Issue #415: the three agent one-shot families are registered at run time and
+# retired in the same run, before the exit code is judged, so a failed agent task
+# leaves no active task definition behind either.
+if [[ "$role" == agent-* ]]; then
+  aws ecs deregister-task-definition --task-definition "$task_definition_arn" \
+    --query 'taskDefinition.status' --output text >/dev/null
+  echo "Deregistered task definition: $task_definition_arn"
+fi
 if [[ -z "$runtime_run_scope" ]]; then
   echo "Task ARN: $task_arn"
   echo "Task definition: $task_definition_arn"

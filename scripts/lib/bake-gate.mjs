@@ -99,7 +99,7 @@ async function probeReadyz(apiBaseUrl, fetchImpl) {
   return response.status;
 }
 
-async function findLoadBalancerDimension(runAws, stack) {
+export async function findLoadBalancerDimension(runAws, stack) {
   const summaries = [];
   let nextToken;
   do {
