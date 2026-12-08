@@ -1846,4 +1846,20 @@ describe('Agent Runtime stack (Issue #415)', () => {
     expect(logGroup.Properties.LogGroupName).toBe('/anywear/beta/agent');
     expect(logGroup.Properties.RetentionInDays).toBe(14);
   });
+
+  // Issue #415 `### Execution plan` step 9 and `### E`: the four identity values
+  // are the whole deploy parameter surface, so a template that gains a fifth
+  // required parameter would otherwise surface only at deploy time.
+  it('declares exactly four required parameters and imports every other from SSM', () => {
+    const parameters = Object.entries(synthesizeAgent().Parameters ?? {}) as Array<[string, any]>;
+    const required = parameters.filter(([, parameter]) => parameter.Default === undefined)
+      .map(([name]) => name).sort();
+    expect(required).toEqual([
+      'AgentCommitSha', 'AgentDatabaseSecretArn', 'AgentImageDigest', 'AgentTargetGroupArn',
+    ]);
+    const imported = parameters.filter(([, parameter]) => parameter.Default !== undefined);
+    expect(imported.length).toBeGreaterThan(0);
+    expect(imported.filter(([, parameter]) => !/^AWS::SSM::Parameter::Value</.test(parameter.Type)))
+      .toEqual([]);
+  });
 });

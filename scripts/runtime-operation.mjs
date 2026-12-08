@@ -614,6 +614,14 @@ export async function runOperation(env = process.env, {
     // changing under the run is not a schema it can migrate.
     const runtime = await stackRead(io, runtimeStack);
     if (runtimeExists(runtime)) assertTerminalRuntime(runtime, 'migrate');
+    // Issue #415: the agent stack's lifecycle is nested inside the Runtime
+    // stack's. The migration does not need the agent stack, so an absent one is
+    // normal; a present one mid-update is refused rather than raced, because the
+    // schema under it is changing and a migration must not cross that.
+    const agent = await stackRead(io, AGENT_STACK);
+    if (agent?.StackName === AGENT_STACK && !terminalStackStatuses.has(agent.StackStatus)) {
+      throw new Error(`migrate requires a terminal ${AGENT_STACK}; observed ${agent.StackStatus}`);
+    }
     // The step log states the identity the run proves: tag, Service commit and the
     // digest the release tag resolved to in this run.
     process.stdout.write(`migrate runs Service release ${serviceRelease.releaseTag}@${serviceRelease.serviceCommit} `

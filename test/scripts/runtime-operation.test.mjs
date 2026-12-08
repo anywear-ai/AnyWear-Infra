@@ -307,14 +307,16 @@ const migrateEnv = (overrides = {}) => ({
   SERVICE_ARTIFACT_TAG: `service-artifacts-${serviceCommit}`, SERVICE_COMMIT: serviceCommit, ...overrides,
 });
 
-// The stack surface the operation reads: Platform, Egress and Runtime. A `null`
-// entry is the CloudFormation absence error `describeStack` translates to
-// `undefined`, which is what a stopped Beta answers. The fake has no `deploy`, so a
-// migration that tried to reach a stack mutation fails rather than passing.
+// The stack surface the operation reads: Platform, Egress, Runtime and the agent
+// stack. A `null` entry is the CloudFormation absence error `describeStack`
+// translates to `undefined`, which is what a stopped Beta — or a Beta that never
+// ran `deploy-agent` — answers. The fake has no `deploy`, so a migration that tried
+// to reach a stack mutation fails rather than passing.
 function migrateStacksIo({ platform = { StackStatus: 'UPDATE_COMPLETE' },
-  egress = { StackStatus: 'UPDATE_COMPLETE' }, runtime = null } = {}) {
+  egress = { StackStatus: 'UPDATE_COMPLETE' }, runtime = null, agent = null } = {}) {
   const egressStack = 'AnyWearEgressStack-beta';
-  const stacks = new Map([[baseStack, platform], [egressStack, egress], [runtimeStack, runtime]]);
+  const agentStack = 'AnyWearAgentRuntimeStack-beta';
+  const stacks = new Map([[baseStack, platform], [egressStack, egress], [runtimeStack, runtime], [agentStack, agent]]);
   const calls = [];
   const oneShots = [];
   const io = {
@@ -388,10 +390,23 @@ test('migrate refuses a present but non-terminal Runtime stack by name', async (
   assert.equal(surface.oneShots.length, 0, 'the refusal precedes the task registration');
 });
 
+// Issue #415: the agent stack's lifecycle is nested inside the Runtime stack's, so
+// a migration must answer it too: a non-terminal agent stack is a refusal, and an
+// absent one is the normal "the agent was never deployed" state.
+test('migrate refuses a present but non-terminal agent stack by name', async () => {
+  const surface = migrateStacksIo({ agent: { StackStatus: 'UPDATE_IN_PROGRESS' } });
+  await assert.rejects(runOperation(migrateEnv(), { createIo: async () => surface.io }),
+    /^Error: migrate requires a terminal AnyWearAgentRuntimeStack-beta; observed UPDATE_IN_PROGRESS$/);
+  assert.equal(surface.oneShots.length, 0, 'the refusal precedes the task registration');
+});
+
 test('migrate proceeds to the one-shot when the Runtime stack is absent', async () => {
   const surface = migrateStacksIo();
   const captured = await captureStreams(() => runOperation(migrateEnv(), { createIo: async () => surface.io }));
   assert.deepEqual(surface.oneShots, [['migrate', { digest: imageDigest, commit: serviceCommit }]]);
+  // The absent agent stack is read and admitted, not skipped silently.
+  assert.ok(surface.calls.some((call) => call[0] === 'cloudformation' && call.includes('AnyWearAgentRuntimeStack-beta')),
+    'the agent stack is read before the task is registered');
   // The step log carries the tag, the Service commit and the resolved digest.
   assert.match(captured.stdout,
     new RegExp(`migrate runs Service release service-artifacts-${serviceCommit}@${serviceCommit} from image ${imageDigest}`));

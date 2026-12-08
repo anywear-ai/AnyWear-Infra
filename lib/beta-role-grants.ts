@@ -139,7 +139,13 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
 
   const billingRegion = process.env.BILLING_REGION || 'us-east-1';
   for (const principal of [deploy, runtime]) {
-    describeStacks(principal, stackArns);
+    // Issue #415: `migrate` runs its stack reads on the runtime session and must
+    // answer the agent stack's state before it registers its one-shot, so the
+    // runtime role describes that stack too. The deploy role already carries the
+    // agent stack in its dedicated change-set statement.
+    describeStacks(principal, principal === runtime
+      ? [...stackArns, arn('cloudformation', 'stack', 'AnyWearAgentRuntimeStack-beta/*')]
+      : stackArns);
     principal.addToPrincipalPolicy(new iam.PolicyStatement({
       actions: ['cloudformation:GetTemplate', 'cloudformation:ListStackResources'], resources: stackArns,
     }));
