@@ -24,7 +24,7 @@ export interface StageParameter {
 /** The stage the contract names apply to. */
 export declare const STAGE_CONTRACT_STAGE: 'beta';
 
-/** The 36 `/anywear/beta/...` names the Base publishes in every environment variant. */
+/** The 41 `/anywear/beta/...` names the Base publishes in every environment variant. */
 export declare const STAGE_CONTRACT_PARAMETERS: readonly string[];
 
 /**
@@ -53,11 +53,17 @@ export declare const INFRA_REPOSITORY: 'anywear-ai/AnyWear-Infra';
 /** The repository that owns the release source; since #195 it produces no record. */
 export declare const SERVICE_REPOSITORY: 'anywear-ai/AnyWear-Service';
 
+/** Issue #415: the second sealed-artifact producer, named only by GitHub identity. */
+export declare const AGENT_REPOSITORY: 'anywear-ai/AnyWear-Agent';
+
 /** `platformStackName('beta')` -> `AnyWearPlatformStack-beta`. */
 export declare function platformStackName(stage: string): string;
 
 /** `runtimeStackName('beta')` -> `AnyWearRuntimeStack-beta`. */
 export declare function runtimeStackName(stage: string): string;
+
+/** `agentRuntimeStackName('beta')` -> `AnyWearAgentRuntimeStack-beta`. */
+export declare function agentRuntimeStackName(stage: string): string;
 
 /** The release slice's one stack and the Infra workflow that deploys it. */
 export interface ServiceRuntimeStack {
@@ -179,6 +185,34 @@ export declare function stableTaskDefinition(definition: unknown): StableTaskDef
 
 /** The sha256 content hash of the normalized task definition. */
 export declare function taskDefinitionContentHash(definition: unknown): string;
+
+// Issue #415: the second sealed-artifact identity's three-signal bake. The names
+// and thresholds are stage-free; only the three deployed alarm names carry the
+// stage. The six-signal `DEPLOYMENT_GATE_*` surface above is unchanged.
+
+/** The suffix every agent bake-gate name carries: `-anywear-agent-bake`. */
+export declare const AGENT_BAKE_NAME_SUFFIX: 'anywear-agent-bake';
+
+/** The fixed, ordered names of the three agent baked signals. */
+export declare const AGENT_BAKE_SIGNAL_NAMES: readonly string[];
+
+/** The one stage-free agent threshold table, keyed by signal name. */
+export declare const AGENT_BAKE_THRESHOLDS: Readonly<Record<string, Readonly<Record<string, number>>>>;
+
+/** The fixed comparison string of each agent signal, keyed by signal name. */
+export declare const AGENT_BAKE_COMPARISONS: Readonly<Record<string, string>>;
+
+/** `agentBakeName('beta')` -> `beta-anywear-agent-bake`. */
+export declare function agentBakeName(stage: string): string;
+
+/** The stage encoded in `AnyWearAgentRuntimeStack-<stage>`. */
+export declare function agentStageFromStack(stackName: string): string;
+
+/** The three deployed agent alarm names for one signal, for example `beta-anywear-agent-5xx`. */
+export declare function agentAlarmName(stage: string, signalName: string): readonly string[];
+
+/** The three agent signals' deployed alarm names, keyed by signal name. */
+export declare function agentAlarmNames(stage: string): Readonly<Record<string, readonly string[]>>;
 
 // Issue #195 retired the Foundation per-service deploy roles. The Runtime stack is
 // deployed by the existing `beta-infra-deploy-role` through the standard CDK

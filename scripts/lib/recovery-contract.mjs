@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { platformStackName } from '../../lib/contracts.mjs';
+import { agentRuntimeStackName, platformStackName } from '../../lib/contracts.mjs';
 
 // The stack name is the stage contract's identity helper.
 export { platformStackName };
@@ -103,19 +103,19 @@ export function recoveryFailureMessage(violations, { stage, stackName }) {
 export function synthStage({ repository = repositoryRoot, directory, stage, inputs, deployScope = 'application' } = {}) {
   assert.ok(directory, 'Synthesis output directory is required');
   assert.ok(['dev', 'beta', 'prod'].includes(stage), `Unknown stage: ${stage}`);
-  assert.ok(['application', 'foundation', 'billing', 'egress', 'runtime'].includes(deployScope),
+  assert.ok(['application', 'foundation', 'billing', 'egress', 'runtime', 'agent'].includes(deployScope),
     `Unknown deploy scope: ${deployScope}`);
   mkdirSync(directory, { recursive: true });
   const config = JSON.parse(readFileSync(path.join(repository, 'cdk.json'), 'utf8'));
   const context = { ...config.context, stage, deployScope };
   if (inputs) {
     assert.equal(typeof inputs.ecrImageRetention, 'boolean', 'Explicit image retention required');
-    // A Runtime synthesis consumes no Service-built asset, so it needs no
-    // artifact directory; the Base deploy still does.
-    if (deployScope !== 'runtime') assert.ok(inputs.artifactDirectory, 'Artifact directory required');
+    // Neither the Runtime nor the Agent stack consumes a Service-built asset, so
+    // only the Base deploy needs an artifact directory.
+    if (deployScope !== 'runtime' && deployScope !== 'agent') assert.ok(inputs.artifactDirectory, 'Artifact directory required');
     Object.assign(context, {
       ecrImageRetention: inputs.ecrImageRetention,
-      ...(deployScope !== 'runtime' ? { artifactDirectory: path.resolve(inputs.artifactDirectory) } : {}),
+      ...(deployScope !== 'runtime' && deployScope !== 'agent' ? { artifactDirectory: path.resolve(inputs.artifactDirectory) } : {}),
     });
   }
   execFileSync(process.execPath, ['--require', path.join(repository, 'node_modules/ts-node/register'),
@@ -123,10 +123,13 @@ export function synthStage({ repository = repositoryRoot, directory, stage, inpu
     CDK_CONTEXT_JSON: JSON.stringify(context), CDK_OUTDIR: directory,
     CDK_DEFAULT_ACCOUNT: '650880818323', CDK_DEFAULT_REGION: 'ap-east-1', BILLING_REGION: 'us-east-1' } });
   const files = readdirSync(directory).filter((file) => file.endsWith('.template.json'));
-  // `runtime` synthesizes only the release slice; every other scope includes the
-  // account-wide Foundation stack.
+  // `runtime` and `agent` synthesize only their own stack; every other scope
+  // includes the account-wide Foundation stack.
   const required = deployScope === 'runtime'
-    ? `AnyWearRuntimeStack-${stage}.template.json` : 'AnyWearFoundationStack.template.json';
+    ? `AnyWearRuntimeStack-${stage}.template.json`
+    : deployScope === 'agent'
+      ? `${agentRuntimeStackName(stage)}.template.json`
+      : 'AnyWearFoundationStack.template.json';
   assert.ok(files.includes(required), `Synth failed for ${directory}`);
   return files;
 }

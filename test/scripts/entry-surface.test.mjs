@@ -112,11 +112,14 @@ test('[c1] mutate.yml keeps one preflight → verify → deploy → e2e-hold cha
   assert.equal(Object.hasOwn(mutate.jobs, 'observe'), false);
   assert.equal(Object.hasOwn(mutate.jobs, 'record'), false);
 
-  // Exactly three things cross from `verify` to `deploy` (#344 added the Client
-  // publication digest beside the release bytes and their published digests).
+  // Exactly four things cross from `verify` to `deploy` (#344 added the Client
+  // publication digest beside the release bytes and their published digests; #415
+  // added the agent release's two published digests).
   assert.deepEqual(verify.outputs, { release_assets: '${{ steps.verify.outputs.release_assets }}',
+    agent_assets: '${{ steps.agent-assets.outputs.agent_assets }}',
     client_bundle_digest: '${{ steps.client-bundle.outputs.client_bundle_digest }}' });
   assert.equal(deploy.env.VERIFIED_RELEASE_ASSETS, '${{ needs.verify.outputs.release_assets }}');
+  assert.equal(deploy.env.VERIFIED_AGENT_ASSETS, '${{ needs.verify.outputs.agent_assets }}');
   assert.equal(deploy.env.VERIFIED_CLIENT_BUNDLE_DIGEST, '${{ needs.verify.outputs.client_bundle_digest }}');
 
   assert.deepEqual(mutate.on.workflow_dispatch.inputs.operation.options, mutateOperations);
@@ -130,7 +133,18 @@ test('[c1] mutate.yml keeps one preflight → verify → deploy → e2e-hold cha
   assert.equal(deliveryTrigger.required, true);
   assert.equal(mutate.on.workflow_dispatch.inputs.dispatched_by.type, 'string');
   assert.equal(mutate.on.workflow_dispatch.inputs.dispatched_by.default, '');
-  // #344: the Client publication identity, three optional strings whose
+  // Issue #415: the agent artifact identity is a dispatch input on every operation
+  // and its per-operation scope is enforced in the credential-free preflight.
+  for (const name of ['agent_artifact_tag', 'agent_commit']) {
+    const input = mutate.on.workflow_dispatch.inputs[name];
+    assert.equal(input.type, 'string', name);
+    assert.equal(input.default, '', name);
+    assert.match(input.description, /deploy-agent/, name);
+    assert.equal(Object.hasOwn(input, 'pattern'), false, name);
+  }
+  assert.equal(mutate.env.AGENT_ARTIFACT_TAG, '${{ inputs.agent_artifact_tag }}');
+  assert.equal(mutate.env.AGENT_COMMIT, '${{ inputs.agent_commit }}');
+  // Issue #344: the Client publication identity, three optional strings whose
   // per-operation scope is enforced in the credential-free preflight.
   for (const [name, description] of [
     ['client_run_id', /publish-client only/],
@@ -319,7 +333,7 @@ test('[c1] the E2E gate hold is credential-free, single-token and observes last'
 // #338: the pre-mutation admission read is the deploy job's first work after
 // checkout and the dependency install, so a refusal fails the job before any AWS
 // credential request — the composite that requests the OIDC session comes later.
-test('[c1] the deploy job admits the mutation before any credential and mints one read-only token', async () => {
+test('[c1] the deploy job admits the mutation before any credential and mints its two read-only tokens', async () => {
   const mutate = await loadWorkflow('mutate.yml');
   const steps = mutate.jobs.deploy.steps;
   const index = predicate => steps.findIndex(predicate);
@@ -339,9 +353,11 @@ test('[c1] the deploy job admits the mutation before any credential and mints on
   assert.equal(Object.hasOwn(steps[admissionIndex], 'continue-on-error'), false,
     'a refusal is a normal failing step, not a tolerated one');
 
-  // Exactly one token mint in `deploy`, read-only on AnyWear-E2E.
+  // Two token mints in `deploy`, both read-only: the AnyWear-E2E admission read and
+  // (#415) the single AnyWear-Service `contents` read the agent pair check performs
+  // after the AWS session learns the live Service commit.
   const tokens = steps.filter(step => String(step.uses ?? '').startsWith('actions/create-github-app-token@'));
-  assert.equal(tokens.length, 1, 'the deploy job mints exactly one App installation token');
+  assert.equal(tokens.length, 2, 'the deploy job mints exactly two App installation tokens');
   const token = tokens[0];
   assert.equal(token.id, 'admission');
   assert.equal(token.with['app-id'], 3346940);
@@ -351,6 +367,14 @@ test('[c1] the deploy job admits the mutation before any credential and mints on
   assert.equal(token.with['permission-actions'], 'read');
   assert.deepEqual(Object.keys(token.with).filter(name => name.startsWith('permission-')), ['permission-actions'],
     'actions: read is the token\'s only permission');
+  const serviceContract = tokens[1];
+  assert.equal(serviceContract.id, 'service-contract');
+  assert.equal(serviceContract.if, "env.INFRA_OPERATION == 'deploy-agent'");
+  assert.equal(serviceContract.with.repositories, 'AnyWear-Service');
+  assert.deepEqual(Object.keys(serviceContract.with).filter(name => name.startsWith('permission-')),
+    ['permission-contents'], 'contents: read is the second token\'s only permission');
+  assert.ok(steps.indexOf(serviceContract) < compositeIndex,
+    'the Service token is minted before the composite that runs the pair read');
   // The intended shape, not merely "somewhere before the composite": the step after
   // `npm ci` is the read-only token mint and the step after that is the admission
   // run. Nothing in that gap can request a credential.
@@ -365,9 +389,11 @@ test('[c1] the deploy job admits the mutation before any credential and mints on
   assert.ok(steps.indexOf(token) < admissionIndex, 'the read runs only after its token exists');
 });
 
-// ADR 0033 §5 allocates seven App tokens across the four repositories; this file
-// owns the three that live in `mutate.yml` and proves no fourth appears in it.
-test('[c1] mutate.yml holds exactly three App-token allocations and no fourth', async () => {
+// ADR 0033 §5 allocates the App tokens across the four repositories; this file owns
+// the ones that live in `mutate.yml`. Issue #415 adds the two read-only `contents`
+// reads of the agent release path: the verify job's two-repository proof and the
+// deploy job's second, single-repository read of the live Service commit.
+test('[c1] mutate.yml holds exactly five App-token allocations and no sixth', async () => {
   const mutate = await loadWorkflow('mutate.yml');
   const allocations = [];
   for (const [jobName, job] of Object.entries(mutate.jobs)) {
@@ -380,16 +406,24 @@ test('[c1] mutate.yml holds exactly three App-token allocations and no fourth', 
     }
   }
   assert.deepEqual(allocations, [
+    // Issue #415: the agent release proof, its two downloads and the Service
+    // contract replay, all `contents: read` on the two repositories it reads.
+    { jobName: 'verify', permissions: ['permission-contents'], actionPermission: undefined,
+      repositories: 'AnyWear-Agent,AnyWear-Service' },
     // Allocation 6 (#344): the Client publisher proof and the `client-dist` download.
     { jobName: 'verify', permissions: ['permission-actions'], actionPermission: 'read', repositories: 'AnyWear-Client' },
     // Allocation 5: the pre-mutation admission read.
     { jobName: 'deploy', permissions: ['permission-actions'], actionPermission: 'read', repositories: 'AnyWear-E2E' },
+    // Issue #415: the deploy job's second read-only `contents` read, narrowed to the
+    // one repository whose live commit that job learns.
+    { jobName: 'deploy', permissions: ['permission-contents'], actionPermission: undefined,
+      repositories: 'AnyWear-Service' },
     // Allocation 3: the qualification dispatch and the read-back of the same run.
     { jobName: 'e2e-hold', permissions: ['permission-actions'], actionPermission: 'write', repositories: 'AnyWear-E2E' },
-  ], 'three allocations: verify reads the Client, deploy reads E2E, the hold writes E2E — actions only, one repository each');
+  ], 'five allocations: verify reads the agent/Service trees and the Client, deploy reads E2E and the Service tree, the hold writes E2E');
   // The Client token is gated to the one operation that publishes.
   const clientToken = mutate.jobs.verify.steps
-    .find(step => String(step.uses ?? '').startsWith('actions/create-github-app-token@'));
+    .find(step => step.with?.repositories === 'AnyWear-Client');
   assert.equal(clientToken.if, "env.INFRA_OPERATION == 'publish-client'");
   // It is minted after the credential-free admission composite, so a refused
   // operation never reaches the Client REST read.
@@ -454,17 +488,29 @@ test('[c1] a protected mutating run publishes only its transport bytes and the C
     // #344: the Client publication's own transport artifact, retained one day and
     // read only by the re-hash in `client-publication.mjs publish`.
     'client-publish-bytes-${{ github.run_id }}-${{ github.run_attempt }}',
+    // Issue #415: the agent release's two acted-on documents, retained one day and
+    // read only by the byte proof and the schema gate.
+    'agent-release-bytes-${{ github.run_id }}-${{ github.run_attempt }}',
   ]);
   assert.equal(downloads[0].with.path, upload.with.path,
     'the download path must equal the single upload search path, which is the artifact root');
   assert.equal(downloads[1].with.path, '.client-artifacts/dist');
   assert.equal(downloads[1].if, "env.INFRA_OPERATION == 'publish-client'");
+  assert.equal(downloads[2].with.path, '.agent-artifacts/selected');
+  assert.equal(downloads[2].if, "env.INFRA_OPERATION == 'deploy-agent'");
   // The publication's own uploads: the transport is workflow-owned (not a
   // composite), retains one day, and the record artifact retains ninety.
   const clientUpload = mutate.jobs.verify.steps
-    .find(step => String(step.uses ?? '').startsWith('actions/upload-artifact'));
+    .find(step => step.with?.name === 'client-publish-bytes-${{ github.run_id }}-${{ github.run_attempt }}');
   assert.equal(clientUpload.with.name, 'client-publish-bytes-${{ github.run_id }}-${{ github.run_attempt }}');
   assert.equal(clientUpload.with.path, '.client-artifacts/dist');
+  // Issue #415: the agent transport artifact, retained one day and read only by the
+  // deploy job's byte proof and the schema gate.
+  const agentUpload = mutate.jobs.verify.steps
+    .find(step => step.with?.name === 'agent-release-bytes-${{ github.run_id }}-${{ github.run_attempt }}');
+  assert.equal(agentUpload.with.path, '.agent-artifacts/selected');
+  assert.equal(agentUpload.with['retention-days'], 1);
+  assert.equal(agentUpload.if, "env.INFRA_OPERATION == 'deploy-agent'");
   // #385: the same retention / empty-upload pair on the Client transport is removed with
   // the risk above; the record artifact's ninety-day retention below stays.
   assert.equal(clientUpload.if, "env.INFRA_OPERATION == 'publish-client'");

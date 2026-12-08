@@ -1,0 +1,442 @@
+import { parseJson, canonicalJson, matches, DIGEST, SHA } from './json-contract.mjs';
+import { agentRuntimeStackName, AGENT_REPOSITORY, SERVICE_REPOSITORY } from '../../lib/contracts.mjs';
+import { describeStack, terminalStackStatuses, runtimeStack } from './one-writer.mjs';
+import { classifyChangeSet, deployStackRead } from './runtime-deploy.mjs';
+import { loadAgentImage, AGENT_IMAGE_REPOSITORY } from './agent-release.mjs';
+import { runAgentSchemaGate } from './agent-schema-gate.mjs';
+import {
+  AGENT_SERVICE_NAME, agentBakeFailureLines, agentBakeFailureSummary, runAgentBakeGate,
+} from './agent-bake.mjs';
+import {
+  DEPLOYMENT_SETTLE_MAX_READS, DEPLOYMENT_SETTLE_POLL_SECONDS, DEPLOYMENT_SETTLE_SECONDS,
+  ecsServiceObservation, rolloutVerdict, boundedServiceEvents, refusalEvidence, refusalLine,
+  rolloutRefusalMessage, observedAt,
+} from './ecs-rollout.mjs';
+
+// `deploy-agent`: one operation for the second sealed-artifact identity (Issue
+// #415).
+//
+// The order is the design's: bytes → identity → pair → bootstrap → schema →
+// migrate → change set → settle → health → bake. Every refusal before the first
+// mutation leaves Beta unchanged, so a rejected run has no database, no secret
+// value and no change set. The operation reads the agent stack, the Runtime stack
+// and the Platform stack; it writes the agent stack and the three one-shot task
+// definitions it retires itself.
+const AGENT_STACK = agentRuntimeStackName('beta');
+export const AGENT_RUNTIME_STACK = runtimeStack;
+export const AGENT_PLATFORM_STACK = 'AnyWearPlatformStack-beta';
+export const AGENT_EGRESS_STACK = 'AnyWearEgressStack-beta';
+export const AGENT_CLUSTER = 'beta-anywear';
+// The four template parameters a `deploy-agent` passes. The two identity values
+// identify the release, the target group is the Runtime stack's output and the
+// secret ARN is the Platform-owned container `agent-bootstrap` fills.
+export const AGENT_DEPLOY_PARAMETER_KEYS = Object.freeze([
+  'AgentImageDigest', 'AgentCommitSha', 'AgentTargetGroupArn', 'AgentDatabaseSecretArn']);
+const CHANGE_SET_NAME = /^[A-Za-z][-A-Za-z0-9]{0,127}$/;
+const SERVICE_HEALTH_TIMEOUT_MS = 600_000;
+const CHAT_HEALTH_TIMEOUT_MS = 600_000;
+
+export function agentChangeSetName(env) {
+  const name = `anywear-agent-${env.GITHUB_RUN_ID}`;
+  if (!CHANGE_SET_NAME.test(name)) throw new Error('Invalid agent change-set name');
+  return name;
+}
+
+/** The exact CDK deploy arguments for the agent change set. */
+export function agentCdkDeployArguments({ parameters, changeSetName, retentionProtection }) {
+  const keys = Object.keys(parameters).sort();
+  if (canonicalJson(keys) !== canonicalJson([...AGENT_DEPLOY_PARAMETER_KEYS].sort())) {
+    throw new Error('The agent deploy must pass exactly the four reviewed parameters');
+  }
+  if (!CHANGE_SET_NAME.test(changeSetName ?? '')) throw new Error('Invalid agent change-set name');
+  return ['cdk', 'deploy', AGENT_STACK, '--exclusively', '--require-approval', 'never', '--no-execute',
+    '--change-set-name', changeSetName,
+    '-c', 'deployScope=agent', '-c', 'stage=beta',
+    '-c', `ecrImageRetention=${retentionProtection}`,
+    '--previous-parameters=false',
+    ...AGENT_DEPLOY_PARAMETER_KEYS.flatMap((key) =>
+      ['--parameters', `${AGENT_STACK}:${key}=${parameters[key]}`])];
+}
+
+const outputOf = (stack, key) => (stack?.Outputs ?? []).find((output) => output.OutputKey === key)?.OutputValue;
+
+/** Resolve the agent image digest for one immutable tag; a missing or ambiguous tag fails closed. */
+export async function resolveAgentImageDigest(io, tag, expectedDigest) {
+  const { imageDetails } = await io.aws(['ecr', 'describe-images', '--repository-name', AGENT_IMAGE_REPOSITORY,
+    '--image-ids', `imageTag=${tag}`]);
+  if (!Array.isArray(imageDetails) || imageDetails.length !== 1) {
+    throw new Error(`The immutable agent ECR tag ${tag} does not resolve to exactly one image`);
+  }
+  const [image] = imageDetails;
+  if (!Array.isArray(image.imageTags) || !image.imageTags.includes(tag)) {
+    throw new Error(`The immutable agent ECR tag ${tag} does not name the resolved image`);
+  }
+  const digest = matches(image.imageDigest, DIGEST, `agent ECR tag ${tag} image digest`);
+  if (digest !== expectedDigest) {
+    throw new Error(`The agent ECR tag ${tag} resolves to ${digest}, but agent-image.json declares ${expectedDigest}`);
+  }
+  return digest;
+}
+
+// The two pair rules and their four fixes. Both values are printed on each side,
+// so a refusal is reproducible without a second read; this runs before
+// `agent-bootstrap` and before any change set.
+export const AGENT_PAIR_FIXES = Object.freeze({
+  api_commit: Object.freeze([
+    `fix A: move AnyWear-Agent's api pointer and service-pin.json to ${'<live api gitlink>'} and reseal agent-artifacts-<agent commit>`,
+    'fix B: deploy AnyWear-Service to the revision pinning the agent-declared api commit (one deploy-runtime), then dispatch deploy-agent again',
+  ]),
+  client_version: Object.freeze([
+    "fix A: point AnyWear-Agent's service-pin.json at the Service revision whose MINIMUM_CLIENT_VERSION is at least the declared value and reseal",
+    'fix B: if the live floor itself is wrong, change AnyWear-Service/src/compatibility/client-versions.ts and deploy that Service release (a Service change, not an agent one)',
+  ]),
+});
+
+/**
+ * The two live pair rules.
+ *
+ * Rule 1: the agent's declared `api_commit` must equal the `api` gitlink the
+ * deployed Service revision pins. Rule 2: the agent's declared `client_version`
+ * must not be below the live `/health` floor. `service_commit` is never compared:
+ * it is build-target provenance, and a Service merge that touches neither the
+ * `api` gitlink nor the floor must not invalidate an agent artifact.
+ */
+export function assertAgentPair({ image, liveApiCommit, liveServiceCommit, liveFloor }) {
+  const declaredApi = image.service_contract.api_commit;
+  const declaredVersion = image.service_contract.client_version;
+  const lines = [
+    `deploy-agent pair rule 1: agent declares api_commit ${declaredApi}; deployed Service ${liveServiceCommit} pins ${liveApiCommit}`,
+    `deploy-agent pair rule 2: agent declares client_version ${declaredVersion}; live /health minimum_client_version is ${liveFloor} (from deployed Service ${liveServiceCommit})`,
+  ];
+  const failures = [];
+  if (declaredApi !== liveApiCommit) {
+    failures.push(...lines.slice(0, 1), ...AGENT_PAIR_FIXES.api_commit.map((fix) => fix.replace('<live api gitlink>', liveApiCommit)));
+  }
+  if (declaredVersion < liveFloor) {
+    failures.push(lines[1], ...AGENT_PAIR_FIXES.client_version);
+  }
+  for (const line of lines) process.stdout.write(`${line}\n`);
+  if (failures.length) {
+    throw new Error(`deploy-agent pair check refused before any change: ${failures.join(' | ')}`);
+  }
+  return { api_commit: declaredApi, client_version: declaredVersion };
+}
+
+/** Read the live Service `/health` floor under the deployed public endpoint. */
+export async function readServiceFloor(apiBaseUrl, { fetchImpl = fetch, sleep, timeoutMs = SERVICE_HEALTH_TIMEOUT_MS } = {}) {
+  if (typeof apiBaseUrl !== 'string' || !/^https:\/\//.test(apiBaseUrl)) throw new Error('Invalid deployed API endpoint');
+  if (typeof fetchImpl !== 'function') throw new Error('A fetch implementation is required');
+  const wait = sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+  const deadline = Date.now() + timeoutMs;
+  let unavailability = 'no response';
+  for (;;) {
+    try {
+      const response = await fetchImpl(`${apiBaseUrl}/health`, { signal: AbortSignal.timeout(15_000) });
+      const body = await response.json();
+      if (!response.ok || body?.status !== 'ok') {
+        unavailability = `HTTP ${response.status} status ${body?.status ?? 'unavailable'}`;
+      } else if (Number.isSafeInteger(body.minimum_client_version) && body.minimum_client_version >= 0) {
+        return body.minimum_client_version;
+      } else {
+        throw new Error('The deployed Service /health minimum client version is not a non-negative safe integer');
+      }
+    } catch (error) {
+      if (/minimum client version/.test(error.message)) throw error;
+      unavailability = error.message;
+    }
+    if (Date.now() + 10_000 > deadline) break;
+    await wait(10_000);
+  }
+  throw new Error(`The deployed Service /health did not report a floor: ${unavailability}`);
+}
+
+/**
+ * Read the `api` gitlink a Service revision pins, over the read-only contents API.
+ *
+ * The token is minted in the `deploy` job because the live Service commit is only
+ * known after the AWS session reads the Runtime stack; an App installation token
+ * cannot cross a job boundary, so this is the second read-only `contents` read.
+ */
+export async function readApiGitlink(github, serviceCommit) {
+  matches(serviceCommit, SHA, 'deployed Service commit');
+  const entry = await github(`repos/${SERVICE_REPOSITORY}/contents/api?ref=${serviceCommit}`);
+  if (entry?.type !== 'submodule' || typeof entry.sha !== 'string' || !SHA.test(entry.sha)) {
+    throw new Error(`The Service revision ${serviceCommit} does not pin an api submodule gitlink`);
+  }
+  return entry.sha;
+}
+
+function deployedParameterMap(stack) {
+  const map = new Map();
+  for (const entry of stack?.Parameters ?? []) {
+    if (typeof entry?.ParameterKey === 'string') map.set(entry.ParameterKey, entry.ParameterValue);
+  }
+  return map;
+}
+
+function requestedParameters({ imageDigest, agentCommit, targetGroupArn, databaseSecretArn }) {
+  return Object.freeze({
+    AgentImageDigest: imageDigest,
+    AgentCommitSha: agentCommit,
+    AgentTargetGroupArn: targetGroupArn,
+    AgentDatabaseSecretArn: databaseSecretArn,
+  });
+}
+
+async function deleteAgentChangeSet(io, changeSetName) {
+  await io.awsAs('deploy', ['cloudformation', 'delete-change-set', '--stack-name', AGENT_STACK,
+    '--change-set-name', changeSetName]);
+}
+
+async function waitForTerminalStack(io, stackName, { timeoutMs = 3_600_000, intervalMs = 15_000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const observed = await describeStack(io, stackName);
+    const status = observed?.StackStatus ?? 'unavailable';
+    if (terminalStackStatuses.has(status)) return observed;
+    if (/ROLLBACK|FAILED/i.test(status)) throw new Error(`The agent stack update ended in ${status}`);
+    if (Date.now() + intervalMs > deadline) throw new Error(`The agent stack did not become terminal; observed ${status}`);
+    await io.sleep(intervalMs);
+  }
+}
+
+/**
+ * Reject any change set that would replace or remove a resource.
+ *
+ * `deploy-runtime` only classifies; the new path refuses, because the agent stack's
+ * first deployment must be a pure `Add`, and later deployments must be `Modify`.
+ * The change set is deleted before the refusal so no executable set is left behind.
+ */
+export async function judgeAgentChangeSet(io, classification, changeSetName) {
+  const offenders = (classification.resource_changes ?? []).filter((change) => (
+    change.replacement === 'True' || change.replacement === 'Conditional' || change.action_type === 'Remove'));
+  if (offenders.length) {
+    await deleteAgentChangeSet(io, changeSetName);
+    const rows = (classification.resource_changes ?? []).map((change) => (
+      `${change.action_type}/${change.logical_id} replacement=${change.replacement}`));
+    throw new Error(`deploy-agent refuses the agent change set ${changeSetName}: it contains ${offenders.length} resource(s) that would be replaced or removed (${rows.join(', ')}), so the change set was deleted and nothing was executed`);
+  }
+  return classification;
+}
+
+/** The one agent service's settle proof, on the shared ECS verdict. */
+async function settleAgentService(io, { windowSeconds = DEPLOYMENT_SETTLE_SECONDS,
+  pollSeconds = DEPLOYMENT_SETTLE_POLL_SECONDS } = {}) {
+  const firstReadAt = io.now();
+  const readSequence = [];
+  for (let pollCount = 1; pollCount <= DEPLOYMENT_SETTLE_MAX_READS; pollCount++) {
+    const readAt = io.now();
+    const response = await io.aws(['ecs', 'describe-services', '--cluster', AGENT_CLUSTER, '--services', AGENT_SERVICE_NAME]);
+    const service = (response.services ?? []).find((candidate) => candidate?.serviceName === AGENT_SERVICE_NAME);
+    if (!service) throw new Error(`The agent ECS service ${AGENT_SERVICE_NAME} is not deployed`);
+    const observation = ecsServiceObservation(service);
+    const verdict = rolloutVerdict(observation, { nowMs: readAt, windowSeconds });
+    readSequence.push({ read_at: observedAt(readAt), verdict: verdict.verdict,
+      primary_deployment_id: verdict.deployment.primary_deployment_id,
+      rollout_state: verdict.deployment.rollout_state,
+      running_count: observation.running_count, desired_count: observation.desired_count });
+    while (readSequence.length > 32) readSequence.shift();
+    const countSettled = observation.running_count === observation.desired_count;
+    if (verdict.deployment.settled && countSettled) {
+      return {
+        service: { service_name: observation.service_name, task_definition: observation.task_definition,
+          primary_deployment_id: verdict.deployment.primary_deployment_id },
+        settle: { window_seconds: windowSeconds, poll_seconds: pollSeconds, reads: pollCount,
+          first_read_at: observedAt(firstReadAt), settled_at: observedAt(io.now()),
+          waited_seconds: Math.max(0, Math.round((io.now() - firstReadAt) / 1000)) },
+        baselineDeploymentIds: [verdict.deployment.primary_deployment_id],
+      };
+    }
+    if (pollCount === DEPLOYMENT_SETTLE_MAX_READS) {
+      const evidence = refusalEvidence({
+        serviceName: AGENT_SERVICE_NAME, condition: 'rollout-stalled', verdict,
+        readAtMs: readAt, windowSeconds, pollCount,
+        deployments: observation.deployments, events: boundedServiceEvents(service), tasks: [], readSequence,
+      });
+      process.stdout.write(`${refusalLine(evidence)}\n`);
+      throw new Error(rolloutRefusalMessage({ serviceName: AGENT_SERVICE_NAME, condition: 'rollout-stalled',
+        deployments: evidence.deployments, readAtMs: readAt, ageSeconds: verdict.deployment.age_seconds }));
+    }
+    await io.sleep(pollSeconds * 1000);
+  }
+  throw new Error('The agent ECS settle proof ended without a verdict');
+}
+
+/** `GET /chat/health` and the three identity fields it must prove. */
+export async function readChatHealth(apiBaseUrl, expected, { fetchImpl = fetch, sleep,
+  timeoutMs = CHAT_HEALTH_TIMEOUT_MS } = {}) {
+  if (typeof fetchImpl !== 'function') throw new Error('A fetch implementation is required');
+  const wait = sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+  const deadline = Date.now() + timeoutMs;
+  let unavailability = 'no response';
+  for (;;) {
+    try {
+      const response = await fetchImpl(`${apiBaseUrl}/chat/health`, { signal: AbortSignal.timeout(15_000) });
+      const body = await response.json();
+      if (!response.ok || body?.status !== 'ok') {
+        unavailability = `HTTP ${response.status} status ${body?.status ?? 'unavailable'}`;
+      } else {
+        const mismatches = [
+          ['agent_commit', body.agent_commit, expected.agentCommit],
+          ['agent_image_digest', body.agent_image_digest, expected.imageDigest],
+          ['service_contract.api_commit', body.service_contract?.api_commit, expected.apiCommit],
+        ].filter(([, observed, wanted]) => observed !== wanted);
+        if (mismatches.length) {
+          throw new Error(`The deployed /chat/health identity differs: ${mismatches
+            .map(([field, observed, wanted]) => `${field} ${observed ?? 'absent'} != ${wanted}`).join('; ')}`);
+        }
+        if (!Number.isSafeInteger(body.minimum_client_version) || body.minimum_client_version < 0) {
+          throw new Error('The deployed /chat/health minimum_client_version is not a non-negative safe integer');
+        }
+        if (!Number.isSafeInteger(body.service_contract?.client_version)) {
+          throw new Error('The deployed /chat/health service_contract.client_version is not an integer');
+        }
+        return body;
+      }
+    } catch (error) {
+      if (/differs: |not a non-negative safe integer|not an integer/.test(error.message)) throw error;
+      unavailability = error.message;
+    }
+    if (Date.now() + 10_000 > deadline) break;
+    await wait(10_000);
+  }
+  throw new Error(`The deployed /chat/health did not answer: ${unavailability}`);
+}
+
+/**
+ * The whole `deploy-agent` operation.
+ *
+ * `inputs` is the validated agent identity; `github` is the deploy job's read-only
+ * `contents` reader; `bake` and `schemaGate` are injected in tests so every refusal
+ * is credential-free testable.
+ */
+export async function deployAgent({ io, env, inputs,
+  github, loadAsset = loadAgentImage, schemaGate = runAgentSchemaGate, bake = runAgentBakeGate,
+  chatHealth = readChatHealth, serviceFloor = readServiceFloor, settle = settleAgentService }) {
+  const base = await describeStack(io, AGENT_PLATFORM_STACK);
+  if (!terminalStackStatuses.has(base?.StackStatus)) {
+    throw new Error(`deploy-agent requires a terminal ${AGENT_PLATFORM_STACK}; observed ${base?.StackStatus ?? 'unavailable'}`);
+  }
+  const egress = await describeStack(io, AGENT_EGRESS_STACK);
+  if (egress?.StackName !== AGENT_EGRESS_STACK || !terminalStackStatuses.has(egress.StackStatus)) {
+    throw new Error(`deploy-agent requires a terminal ${AGENT_EGRESS_STACK}; deploy-egress is part of Beta's start sequence`);
+  }
+  const runtime = await describeStack(io, AGENT_RUNTIME_STACK);
+  if (runtime?.StackName !== AGENT_RUNTIME_STACK) {
+    throw new Error(`deploy-agent requires ${AGENT_RUNTIME_STACK}; deploy-egress, then deploy-runtime, then deploy-agent`);
+  }
+  if (!terminalStackStatuses.has(runtime.StackStatus)) {
+    throw new Error(`deploy-agent requires a terminal ${AGENT_RUNTIME_STACK}; observed ${runtime.StackStatus}`);
+  }
+  const targetGroupArn = outputOf(runtime, 'AgentTargetGroupArn');
+  if (typeof targetGroupArn !== 'string' || !/^arn:aws:elasticloadbalancing:/.test(targetGroupArn)) {
+    throw new Error(`deploy-agent requires the ${AGENT_RUNTIME_STACK} AgentTargetGroupArn output; deploy-runtime installs it`);
+  }
+  const liveServiceCommit = deployedParameterMap(runtime).get('ServiceCommitSha');
+  matches(liveServiceCommit, SHA, 'deployed Service commit');
+  const databaseSecret = outputOf(base, 'AgentDatabaseSecretArn');
+  if (typeof databaseSecret !== 'string' || !/^arn:aws:secretsmanager:/.test(databaseSecret)) {
+    throw new Error(`deploy-agent requires the ${AGENT_PLATFORM_STACK} AgentDatabaseSecretArn output; deploy-platform installs it`);
+  }
+
+  // The bytes. The deploy job re-hashes the travelled files against the published
+  // digests before any credential; this is the strict content read.
+  const loaded = await loadAsset();
+  const image = loaded.asset;
+  if (image.tag !== inputs.agentArtifactTag) {
+    throw new Error(`agent-image.json names tag ${image.tag}, not the dispatched ${inputs.agentArtifactTag}`);
+  }
+  if (image.service_source.service_commit !== inputs.serviceCommit) {
+    throw new Error(`agent-image.json was sealed against Service ${image.service_source.service_commit}, not the dispatched ${inputs.serviceCommit}`);
+  }
+
+  // The live pair. Both rules run before `agent-bootstrap` and before any change
+  // set, so a mismatch leaves no database, no secret value and no change set.
+  const liveApiCommit = await readApiGitlink(github, liveServiceCommit);
+  const apiBaseUrl = (
+    await io.aws(['ssm', 'get-parameter', '--name', '/anywear/beta/api_base_url'])
+  ).Parameter?.Value;
+  if (typeof apiBaseUrl !== 'string' || !/^https:\/\//.test(apiBaseUrl)) {
+    throw new Error('The stage contract api_base_url is unavailable');
+  }
+  const liveFloor = await serviceFloor(apiBaseUrl, { sleep: io.sleep });
+  const pair = assertAgentPair({ image, liveApiCommit, liveServiceCommit, liveFloor });
+
+  // The ECR tag→digest resolution and cross-check.
+  const imageDigest = await resolveAgentImageDigest(io, inputs.agentArtifactTag, image.digest);
+  process.stdout.write(`agent-artifacts ${inputs.agentArtifactTag} -> ${imageDigest} (declared ${image.digest})\n`);
+
+  // The first mutation: the Platform-owned secret's value.
+  const revision = { digest: imageDigest, commit: inputs.agentCommit };
+  await io.oneShot('agent-bootstrap', revision);
+  // The schema admission, then the migration. Both run under the agent verify and
+  // agent migrate task roles; the gate refuses a non-prefix journal before the
+  // migration is allowed to run.
+  await schemaGate({ io,
+    release: { releaseTag: inputs.agentArtifactTag, agentCommit: inputs.agentCommit, imageDigest } });
+  await io.oneShot('agent-migrate', revision);
+
+  // The change set. The four parameters are the release identity, the
+  // Runtime-owned target group and the Platform-owned secret ARN.
+  const parameters = requestedParameters({ imageDigest, agentCommit: inputs.agentCommit,
+    targetGroupArn, databaseSecretArn: databaseSecret });
+  const changeSetName = agentChangeSetName(env);
+  const agentStack = await deployStackRead(io, AGENT_STACK);
+  if (agentStack !== undefined && !terminalStackStatuses.has(agentStack.StackStatus)) {
+    throw new Error(`deploy-agent requires a terminal ${AGENT_STACK}; observed ${agentStack.StackStatus}`);
+  }
+  await io.deployAgentChangeSet({ parameters, changeSetName,
+    args: agentCdkDeployArguments({ parameters, changeSetName, retentionProtection: env.INFRA_RETENTION_PROTECTION }) });
+  const changeSet = await io.awsAs('deploy', ['cloudformation', 'describe-change-set', '--stack-name', AGENT_STACK,
+    '--change-set-name', changeSetName]);
+  const classification = await judgeAgentChangeSet(io, classifyChangeSet(changeSet), changeSetName);
+  if (classification.converged) {
+    if (changeSet !== undefined) await deleteAgentChangeSet(io, changeSetName);
+  } else {
+    await io.awsAs('deploy', ['cloudformation', 'execute-change-set', '--stack-name', AGENT_STACK,
+      '--change-set-name', changeSetName]);
+    io.markChanged(AGENT_STACK);
+    await waitForTerminalStack(io, AGENT_STACK);
+  }
+
+  // The read-back: terminal stack, normalised template hash and the four parameters.
+  const stack = await deployStackRead(io, AGENT_STACK);
+  if (stack?.StackName !== AGENT_STACK || !terminalStackStatuses.has(stack.StackStatus)) {
+    throw new Error(`The agent stack is not terminal after deploy; observed ${stack?.StackStatus ?? 'absent'}`);
+  }
+  const body = (await io.awsAs('deploy', ['cloudformation', 'get-template', '--stack-name', AGENT_STACK,
+    '--template-stage', 'Original'])).TemplateBody;
+  const template = typeof body === 'string' ? parseJson(body) : body;
+  const after = deployedParameterMap(stack);
+  for (const key of AGENT_DEPLOY_PARAMETER_KEYS) {
+    if (after.get(key) !== parameters[key]) {
+      throw new Error(`The deployed agent parameter ${key} does not match the requested deployment`);
+    }
+  }
+
+  // The settle, the identity proof and the 300-second three-signal bake.
+  const settled = await settle(io);
+  process.stdout.write(`${JSON.stringify({ gate: 'beta-anywear-agent-ecs-identity', result: 'proven',
+    service: settled.service, settle: settled.settle })}\n`);
+  const health = await chatHealth(apiBaseUrl, { agentCommit: inputs.agentCommit,
+    imageDigest, apiCommit: pair.api_commit }, { sleep: io.sleep });
+  process.stdout.write(`${JSON.stringify({ gate: 'beta-anywear-agent-chat-health', result: 'proven',
+    agent_commit: health.agent_commit, agent_image_digest: health.agent_image_digest,
+    service_contract: health.service_contract, minimum_client_version: health.minimum_client_version })}\n`);
+  const gate = await bake({ stage: 'beta', apiBaseUrl, cluster: AGENT_CLUSTER,
+    agentCommit: inputs.agentCommit, imageDigest, targetGroupArn, runtimeStack: AGENT_RUNTIME_STACK,
+    baselineDeploymentIds: settled.baselineDeploymentIds,
+    now: io.now, sleep: io.sleep, fetchImpl: fetch, runAws: await io.runtimeAwsRunner() });
+  if (gate.result !== 'passed') {
+    for (const line of agentBakeFailureLines(gate)) process.stdout.write(`${line}\n`);
+    throw new Error(agentBakeFailureSummary(gate));
+  }
+  process.stdout.write(`${JSON.stringify({ gate: gate.name, result: gate.result,
+    duration_seconds: gate.duration_seconds, probes_sent: gate.probe.probes_sent,
+    agent_commit: inputs.agentCommit, agent_image_digest: imageDigest,
+    service_commit: inputs.serviceCommit, minimum_client_version: health.minimum_client_version,
+    template_parameters: parameters })}\n`);
+  return { agent_commit: inputs.agentCommit, agent_image_digest: imageDigest,
+    service_commit: inputs.serviceCommit, target_group_arn: targetGroupArn,
+    template_parameters: parameters, minimum_client_version: health.minimum_client_version };
+}

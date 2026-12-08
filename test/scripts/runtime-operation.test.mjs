@@ -24,6 +24,35 @@ const stackAbsence = stackName => Object.assign(new Error(`aws: [ERROR]: An erro
   stderr: `aws: [ERROR]: An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id ${stackName} does not exist`,
 });
 
+// Issue #415: `deploy-agent`'s input shape is decided in the credential-free
+// preflight. It takes exactly the agent identity plus the Service provenance, must
+// keep the protected retention context, and accepts no entry event, no dispatching
+// run, no Service artifact tag and no Client publication identity.
+test('deploy-agent takes exactly the agent identity and the protected retention context', () => {
+  const agentCommit = 'c'.repeat(40);
+  const base = { ...env, INFRA_OPERATION: 'deploy-agent', TESTER_EMAILS: '[]',
+    AGENT_ARTIFACT_TAG: `agent-artifacts-${agentCommit}`, AGENT_COMMIT: agentCommit, SERVICE_COMMIT: serviceCommit,
+    SERVICE_ARTIFACT_TAG: '', DELIVERY_TRIGGER: 'manual', DISPATCHED_BY: '' };
+  assert.doesNotThrow(() => validateOperationInputs(base));
+  assert.throws(() => validateOperationInputs({ ...base, INFRA_RETENTION_PROTECTION: 'false' }),
+    /Only deployment and release recovery may vary retention protection/);
+  assert.throws(() => validateOperationInputs({ ...base, DELIVERY_TRIGGER: 'deploy' }),
+    /deploy-agent accepts no entry event/);
+  assert.throws(() => validateOperationInputs({ ...base,
+    DISPATCHED_BY: 'https://github.com/anywear-ai/AnyWear-Service/actions/runs/1' }),
+  /deploy-agent accepts no dispatched_by/);
+  assert.throws(() => validateOperationInputs({ ...base, SERVICE_ARTIFACT_TAG: `service-artifacts-${serviceCommit}` }),
+    /accepts no service_artifact_tag/);
+  assert.throws(() => validateOperationInputs({ ...base, AGENT_COMMIT: 'not-a-commit' }), /Invalid agent_commit/);
+  assert.throws(() => validateOperationInputs({ ...base, CLIENT_RUN_ID: '1' }),
+    /accepts no client_run_id/);
+  // The identity belongs to `deploy-agent` alone.
+  assert.throws(() => validateOperationInputs({ ...env, INFRA_OPERATION: 'migrate', TESTER_EMAILS: '[]',
+    SERVICE_ARTIFACT_TAG: `service-artifacts-${serviceCommit}`, SERVICE_COMMIT: serviceCommit,
+    AGENT_ARTIFACT_TAG: `agent-artifacts-${agentCommit}`, AGENT_COMMIT: agentCommit }),
+  /Only deploy-agent takes an agent artifact identity/);
+});
+
 // Issue #382: the identity phase is one fact, not a switch. The dispatch input and
 // its env mapping are deleted, so any value at all is refused in the
 // credential-free preflight, before a session; only its absence passes.
@@ -107,6 +136,15 @@ test('delete-egress proves the EIP allocation before destroying the stack', asyn
           Outputs: [{ OutputKey: 'EgressNatEipAllocationId', OutputValue: allocationId }] }] };
       }
       throw new Error(`Unexpected stack ${name}`);
+    },
+    // Issue #415: the agent stack is read through the deploy session and is absent
+    // here, which is the normal precondition for deleting Egress.
+    async awsAs(session, args) {
+      assert.equal(session, 'deploy');
+      assert.equal(args[args.indexOf('--stack-name') + 1], 'AnyWearAgentRuntimeStack-beta');
+      const stackName = 'AnyWearAgentRuntimeStack-beta';
+      const stderr = `aws: [ERROR]: An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id ${stackName} does not exist`;
+      throw Object.assign(new Error(stderr), { stderr });
     },
     async destroy(stack) { destroyed.push(stack); },
   };
@@ -269,14 +307,16 @@ const migrateEnv = (overrides = {}) => ({
   SERVICE_ARTIFACT_TAG: `service-artifacts-${serviceCommit}`, SERVICE_COMMIT: serviceCommit, ...overrides,
 });
 
-// The stack surface the operation reads: Platform, Egress and Runtime. A `null`
-// entry is the CloudFormation absence error `describeStack` translates to
-// `undefined`, which is what a stopped Beta answers. The fake has no `deploy`, so a
-// migration that tried to reach a stack mutation fails rather than passing.
+// The stack surface the operation reads: Platform, Egress, Runtime and the agent
+// stack. A `null` entry is the CloudFormation absence error `describeStack`
+// translates to `undefined`, which is what a stopped Beta — or a Beta that never
+// ran `deploy-agent` — answers. The fake has no `deploy`, so a migration that tried
+// to reach a stack mutation fails rather than passing.
 function migrateStacksIo({ platform = { StackStatus: 'UPDATE_COMPLETE' },
-  egress = { StackStatus: 'UPDATE_COMPLETE' }, runtime = null } = {}) {
+  egress = { StackStatus: 'UPDATE_COMPLETE' }, runtime = null, agent = null } = {}) {
   const egressStack = 'AnyWearEgressStack-beta';
-  const stacks = new Map([[baseStack, platform], [egressStack, egress], [runtimeStack, runtime]]);
+  const agentStack = 'AnyWearAgentRuntimeStack-beta';
+  const stacks = new Map([[baseStack, platform], [egressStack, egress], [runtimeStack, runtime], [agentStack, agent]]);
   const calls = [];
   const oneShots = [];
   const io = {
@@ -350,10 +390,23 @@ test('migrate refuses a present but non-terminal Runtime stack by name', async (
   assert.equal(surface.oneShots.length, 0, 'the refusal precedes the task registration');
 });
 
+// Issue #415: the agent stack's lifecycle is nested inside the Runtime stack's, so
+// a migration must answer it too: a non-terminal agent stack is a refusal, and an
+// absent one is the normal "the agent was never deployed" state.
+test('migrate refuses a present but non-terminal agent stack by name', async () => {
+  const surface = migrateStacksIo({ agent: { StackStatus: 'UPDATE_IN_PROGRESS' } });
+  await assert.rejects(runOperation(migrateEnv(), { createIo: async () => surface.io }),
+    /^Error: migrate requires a terminal AnyWearAgentRuntimeStack-beta; observed UPDATE_IN_PROGRESS$/);
+  assert.equal(surface.oneShots.length, 0, 'the refusal precedes the task registration');
+});
+
 test('migrate proceeds to the one-shot when the Runtime stack is absent', async () => {
   const surface = migrateStacksIo();
   const captured = await captureStreams(() => runOperation(migrateEnv(), { createIo: async () => surface.io }));
   assert.deepEqual(surface.oneShots, [['migrate', { digest: imageDigest, commit: serviceCommit }]]);
+  // The absent agent stack is read and admitted, not skipped silently.
+  assert.ok(surface.calls.some((call) => call[0] === 'cloudformation' && call.includes('AnyWearAgentRuntimeStack-beta')),
+    'the agent stack is read before the task is registered');
   // The step log carries the tag, the Service commit and the resolved digest.
   assert.match(captured.stdout,
     new RegExp(`migrate runs Service release service-artifacts-${serviceCommit}@${serviceCommit} from image ${imageDigest}`));

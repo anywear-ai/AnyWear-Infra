@@ -14,11 +14,12 @@ is the declaration a reviewer audits; the check is what keeps it true.
 
 ## Entry manifest
 
-One row per (entry, caller) pair, 26 rows over 19 entries. The file name is
+One row per (entry, caller) pair, 27 rows over 20 entries. The file name is
 relative to this directory.
 
 | Entry | Caller | Credential | Proof |
 | --- | --- | --- | --- |
+| `agent-verify-operation.mjs` | `workflow:.github/workflows/mutate.yml@verify` | none | The only pre-credential reader of the AnyWear-Agent release: proves the immutable release and its exactly-three asset names, downloads the two documents `deploy-agent` acts on, strictly loads both, and replays the sealed `service_contract` — the `api` gitlink and the anchored `MINIMUM_CLIENT_VERSION` line — on the declared Service revision, all under one read-only two-repository App token with no environment, no OIDC identity and no AWS call. |
 | `audit-production.mjs` | `package:audit:prod` | none | Scans the production dependency set with no suppression: every advisory the report names is printed as `<package>: <advisory id> (<severity>)`, and only a `high` or `critical` advisory fails the run; `check.yml` runs it before `npm run check`, so a new high- or critical-severity runtime dependency fails the merge that would produce an operation. |
 | `aws-operation.mjs` | `shell:.github/scripts/operation-hook.sh` | inherited | Re-validates the operation's inputs and allowed actions for every `aws` call inside a one-shot task (`BASH_ENV` set by `runtime-operation.mjs`), so the task cannot issue an action its operation was not reviewed for. |
 | `check-operation.mjs` | `workflow:.github/workflows/mutate.yml@preflight` | none | Refuses a forbidden operation, a mismatched Service artifact identity, an out-of-scope changed stack and a Client publication identity on any other operation, before the run can hold an environment or an OIDC token. |

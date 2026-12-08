@@ -62,6 +62,16 @@ export function releaseAssetsFor(operation) {
 export function validateReleaseInput(env = process.env, operation = env.INFRA_OPERATION) {
   const releaseTag = env.SERVICE_ARTIFACT_TAG ?? '';
   const serviceCommit = env.SERVICE_COMMIT ?? '';
+  // Issue #415: `deploy-agent` takes a Service commit, not a Service release. Its
+  // artifact is the agent release; the Service commit is the build-target
+  // provenance the sealed artifact declares, replayed in the verify job and never
+  // compared with the live Service commit. A `service_artifact_tag` stays refused.
+  if (operation === 'deploy-agent') {
+    if (releaseTag) {
+      throw new Error('deploy-agent accepts no service_artifact_tag: its service_commit is build-target provenance, not a Service release identity');
+    }
+    return null;
+  }
   if (!RELEASE_IDENTITY_OPERATIONS.includes(operation)) {
     // The refusal is derived from the one frozen list, so a new release-taking
     // operation can never leave this message claiming an older set.

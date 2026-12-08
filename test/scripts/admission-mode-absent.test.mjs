@@ -82,6 +82,15 @@ function modeAbsentIo() {
       }
       throw new Error(`Unexpected AWS call ${args.join(' ')}`);
     },
+    async awsAs(session, args) {
+      calls.push(['deploy-session', ...args]);
+      assert.equal(session, 'deploy');
+      // Issue #415: the agent stack is absent in this environment, and a missing
+      // agent stack is the normal restore precondition.
+      const name = 'AnyWearAgentRuntimeStack-beta';
+      const stderr = `aws: [ERROR]: An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id ${name} does not exist`;
+      throw Object.assign(new Error(stderr), { stderr });
+    },
     async deploy(stack) { calls.push(['deploy', stack]); },
     async oneShot(role, revision, action, payload) {
       calls.push(['oneShot', role, action, payload]);

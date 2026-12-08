@@ -12,7 +12,11 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
 }): void {
   const p = props.platform;
   if (!p.cluster || !p.migrationTaskRole || !p.verificationTaskRole || !p.oneShotExecutionRole || !p.lifecycleTaskRole
-    || !p.clientBucket || !p.clientDistribution || !p.cleanupTaskRole) throw new Error('Dedicated Beta roles require the existing Beta platform');
+    || !p.clientBucket || !p.clientDistribution || !p.cleanupTaskRole
+    // Issue #415: the agent's persistent Platform identity. The grants below read
+    // these three; an absent one must fail here rather than silently drop a grant.
+    || !p.agentRepository || !p.agentBootstrapTaskRole || !p.agentVerifyTaskRole
+    || !p.agentMigrateTaskRole || !p.agentExecutionRole) throw new Error('Dedicated Beta roles require the existing Beta platform');
   const role = (id: string, name: string) => iam.Role.fromRoleName(stack, id, `beta-${name}-role`, {
     defaultPolicyName: 'DedicatedPolicy',
   });
@@ -135,7 +139,13 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
 
   const billingRegion = process.env.BILLING_REGION || 'us-east-1';
   for (const principal of [deploy, runtime]) {
-    describeStacks(principal, stackArns);
+    // Issue #415: `migrate` runs its stack reads on the runtime session and must
+    // answer the agent stack's state before it registers its one-shot, so the
+    // runtime role describes that stack too. The deploy role already carries the
+    // agent stack in its dedicated change-set statement.
+    describeStacks(principal, principal === runtime
+      ? [...stackArns, arn('cloudformation', 'stack', 'AnyWearAgentRuntimeStack-beta/*')]
+      : stackArns);
     principal.addToPrincipalPolicy(new iam.PolicyStatement({
       actions: ['cloudformation:GetTemplate', 'cloudformation:ListStackResources'], resources: stackArns,
     }));
@@ -203,6 +213,20 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
     resources: [arn('cloudformation', 'stack', 'AnyWearRuntimeStack-beta/*'),
       arn('cloudformation', 'changeSet', '*')],
   }));
+  // Issue #415: `deploy-agent` drives the agent stack the same way: it reads the
+  // agent stack's terminal status and deployed template, then describes, executes
+  // or deletes its own change set. The CDK CLI still creates that change set
+  // through the bootstrap deploy role, so no create action and no Runtime-stack
+  // write is added here; the agent stack is the only new resource in scope.
+  deploy.addToPrincipalPolicy(new iam.PolicyStatement({
+    actions: ['cloudformation:DescribeStacks', 'cloudformation:GetTemplate'],
+    resources: [arn('cloudformation', 'stack', 'AnyWearAgentRuntimeStack-beta/*')],
+  }));
+  deploy.addToPrincipalPolicy(new iam.PolicyStatement({
+    actions: ['cloudformation:DescribeChangeSet', 'cloudformation:ExecuteChangeSet', 'cloudformation:DeleteChangeSet'],
+    resources: [arn('cloudformation', 'stack', 'AnyWearAgentRuntimeStack-beta/*'),
+      arn('cloudformation', 'changeSet', '*')],
+  }));
   // Issue #254: `deploy-runtime` repairs the Beta edge after its Runtime stack is
   // terminal by writing one Base-stack parameter, so the deploy role may update
   // that one stack. The resource is the Base stack's ARN form the read grants
@@ -261,6 +285,21 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
   oneShots(runtime, ['migrate', 'verify', 'lifecycle', 'artifact-verify'], [
     p.migrationTaskRole.roleArn, p.verificationTaskRole.roleArn, p.lifecycleTaskRole.roleArn, p.oneShotExecutionRole.roleArn,
   ]);
+  // Issue #415: the agent's three one-shot families. Each runs in its own
+  // `deploy-agent` invocation, registers its definition there and deregisters it
+  // before the run ends, so the grant is the invoke surface only: register, run,
+  // deregister, pass the three agent task roles plus the one agent execution role,
+  // and read the agent families' log streams. The agent repository is read back
+  // with the one `ecr:DescribeImages` call `deploy-agent` makes to resolve the
+  // release tag to its digest; the three agent task roles pull the image through
+  // the agent execution role, never through this session.
+  oneShots(runtime, ['agent-bootstrap', 'agent-verify', 'agent-migrate'], [
+    p.agentBootstrapTaskRole.roleArn, p.agentVerifyTaskRole.roleArn, p.agentMigrateTaskRole.roleArn,
+    p.agentExecutionRole.roleArn,
+  ]);
+  runtime.addToPrincipalPolicy(new iam.PolicyStatement({
+    actions: ['ecr:DescribeImages'], resources: [p.agentRepository.repositoryArn],
+  }));
   runtime.addToPrincipalPolicy(new iam.PolicyStatement({
     actions: ['rds:DescribeDBClusters', 'rds:DescribeEvents', 'cloudwatch:GetMetricStatistics'],
     resources: ['*'], conditions: regional,

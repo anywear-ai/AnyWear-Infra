@@ -8,6 +8,7 @@ import { BillingStack } from '../lib/billing-stack';
 import { EgressStack } from '../lib/egress-stack';
 import { FoundationStack } from '../lib/foundation-stack';
 import { API_DISTRIBUTION_IDENTITY, DEFAULT_QWEATHER_API_HOST, PlatformStack } from '../lib/platform-stack';
+import { AgentRuntimeStack } from '../lib/agent-runtime-stack';
 import { BASE_EXPORTS } from '../lib/base-exports';
 import { stageContractInputs } from '../lib/stage-contract';
 import { DEPLOYMENT_SQS_DEPTH_ATTRIBUTES } from '../lib/contracts.mjs';
@@ -446,10 +447,21 @@ describe('Platform safety controls', () => {
     const resources = Object.values(template.Resources) as any[];
 
     expect(resources.filter((resource) => resource.Type === 'AWS::RDS::DBCluster')).toHaveLength(1);
-    expect(resources.filter((resource) => resource.Type === 'AWS::ECR::Repository')).toHaveLength(1);
+    // Issue #415: the second sealed-artifact identity gets its own repository, so
+    // the Platform stack keeps two and neither is an ECS resource.
+    const repositories = resources.filter((resource) => resource.Type === 'AWS::ECR::Repository');
+    expect(repositories).toHaveLength(2);
+    const agentRepository = repositories.find((resource) => resource.Properties.RepositoryName === 'anywear-agent');
+    expect(agentRepository).toBeDefined();
+    expect(agentRepository.DeletionPolicy).toBe('Retain');
+    expect(agentRepository.Properties.ImageTagMutability).toBe('IMMUTABLE');
+    expect(agentRepository.Properties.ImageScanningConfiguration).toEqual({ ScanOnPush: true });
     expect(resources.filter((resource) => resource.Type === 'AWS::SQS::Queue')).toHaveLength(6);
     expect(resources.filter((resource) => resource.Type === 'AWS::ECS::Cluster')).toHaveLength(1);
     expect(resources.filter((resource) => resource.Type === 'AWS::ECS::Service')).toHaveLength(0);
+    // AC35③/AC36: the agent's task definitions and service live only in the agent
+    // stack; the persistent stack never synthesizes one.
+    expect(resources.filter((resource) => resource.Type === 'AWS::ECS::TaskDefinition')).toHaveLength(0);
     expect(resources.filter((resource) => resource.Type === 'AWS::ElasticLoadBalancingV2::LoadBalancer')).toHaveLength(0);
     const parameters = resources.filter((resource) => resource.Type === 'AWS::SSM::Parameter');
     expect(parameters.some((parameter: any) => parameter.Properties.Name.endsWith('/qweather_api_key'))).toBe(false);
@@ -458,6 +470,29 @@ describe('Platform safety controls', () => {
       .map((resource) => resource.Properties?.RoleName);
     expect(roleNames).toContain('beta-anywear-migration-task');
     expect(roleNames).toContain('beta-anywear-verification-task');
+  });
+
+  it('seeds the agent secret with the writer endpoint and no credentials', () => {
+    // Issue #415: `agent-bootstrap`'s only database inputs are two ARNs and no task
+    // definition may carry a DSN, so the Aurora writer endpoint has to be in the
+    // secret Platform creates. The initial value is exactly those four members;
+    // bootstrap generates the credentials and rewrites the secret.
+    const template = synthesizePlatform('beta');
+    const secretId = Object.entries(template.Resources as any).find(([, resource]: [string, any]) => (
+      resource.Type === 'AWS::SecretsManager::Secret'
+      && resource.Properties?.Name === '/anywear/beta/agent_database'))?.[0];
+    expect(secretId).toBeDefined();
+    const secret = (template.Resources as any)[secretId!];
+    expect(secret.DeletionPolicy).toBe('Retain');
+    expect(secret.Properties.GenerateSecretString).toBeUndefined();
+    const expression = JSON.stringify(secret.Properties.SecretString).replaceAll('\\"', '"');
+    for (const member of ['"host"', '"port"', '"dbname":"anywear_agent"', '"engine":"postgres"']) {
+      expect(expression).toContain(member);
+    }
+    expect(expression).not.toMatch(/username|password/);
+    // The endpoint is the Aurora writer endpoint, not a literal.
+    expect(expression).toContain('Endpoint.Address');
+    expect(expression).toContain('Endpoint.Port');
   });
 
   it('publishes the image-derivatives queue URL on every stage and its DLQ URL on Beta', () => {
@@ -585,7 +620,8 @@ describe('Platform safety controls', () => {
     }
     const userPool = resources.find((resource) => resource.Type === 'AWS::Cognito::UserPool');
     expect(userPool.UpdateReplacePolicy).toBe('Retain');
-    const repository = resources.find((resource) => resource.Type === 'AWS::ECR::Repository');
+    const repository = resources.find((resource) => resource.Type === 'AWS::ECR::Repository'
+      && resource.Properties.RepositoryName === 'beta-anywear-service');
     expect(repository.UpdateReplacePolicy).toBe('Retain');
     expect(repository.DeletionPolicy).toBe('Retain');
   });
@@ -835,18 +871,21 @@ describe('Platform safety controls', () => {
     expect(JSON.stringify(lifecycleResources)).not.toContain('*');
   });
 
-  it('publishes exactly the 36 Beta stage-contract parameters without duplicates', () => {
+  it('publishes exactly the 41 Beta stage-contract parameters without duplicates', () => {
     const resources = Object.values(synthesizePlatform('beta').Resources) as any[];
     const parameters = resources.filter((resource) => resource.Type === 'AWS::SSM::Parameter');
     const names = parameters.map((parameter) => parameter.Properties.Name);
     expect(new Set(names).size).toBe(names.length);
     // #213 removed the admission mode parameter, #382 made the cleanup role ARN
-    // unconditional: 41 -> 42 published parameters.
-    expect(parameters).toHaveLength(42);
+    // unconditional, and #415 added the five agent identity names: 42 -> 47
+    // published parameters.
+    expect(parameters).toHaveLength(47);
     const stageContract = parameters.filter((parameter) => (
       parameter.Properties.Description?.startsWith('AnyWear-Infra AnyWearRuntimeStack-beta stage contract: ')));
-    expect(stageContract).toHaveLength(36);
+    expect(stageContract).toHaveLength(41);
     expect(stageContract.map((parameter) => parameter.Properties.Name).sort()).toEqual([
+      'agent_database_secret_arn', 'agent_repository_arn', 'agent_repository_name', 'agent_repository_uri',
+      'agent_security_group_id',
       'api_base_url', 'api_security_group_id', 'auto_tagging_dlq_name', 'auto_tagging_dlq_url', 'auto_tagging_queue_arn',
       'auto_tagging_queue_name', 'auto_tagging_queue_url', 'cleanup_task_role_arn', 'cloudfront_prefix_list_id',
       'database_host', 'database_port', 'database_secret_arn', 'ecs_cluster_arn', 'ecs_cluster_name',
@@ -997,9 +1036,11 @@ describe('Platform safety controls', () => {
       .map((resource) => resource.Properties.RoleName as string)
       .sort();
     expect(namedRoles.filter((name) => name.endsWith('-github-actions-pipeline-role'))).toEqual([]);
-    // The six dedicated Beta identities are the only named role trusts this stack
-    // owns; the CDK OIDC custom-resource role stays unnamed.
+    // The seven dedicated Beta identities are the only named role trusts this stack
+    // owns; the CDK OIDC custom-resource role stays unnamed. Issue #415 adds the
+    // second sealed-artifact publisher.
     expect(namedRoles).toEqual([
+      'beta-agent-artifact-role',
       'beta-client-publish-role',
       'beta-e2e-qualification-role',
       'beta-infra-deploy-role',
@@ -1013,7 +1054,7 @@ describe('Platform safety controls', () => {
   // organization owner `anywear-ai@352675702`, with the repository half
   // (`@<repository id>`) unchanged from the step-8 transfer-window list. The
   // personal owner `git-malu@11473072` no longer authorizes any repository.
-  it('trusts only the new owner subject on all six synthesized role trusts', () => {
+  it('trusts only the new owner subject on all seven synthesized role trusts', () => {
     const template = synthesizeFoundation();
     const subjectsOf = (roleName: string): string[] => {
       const role = (Object.values(template.Resources) as any[]).find((resource) => (
@@ -1033,6 +1074,8 @@ describe('Platform safety controls', () => {
       'beta-infra-runtime-role': subject('AnyWear-Infra', 1409047265, 'beta'),
       'beta-service-data-role': subject('AnyWear-Service', 1158460323, 'beta'),
       'beta-service-artifact-role': subject('AnyWear-Service', 1158460323, 'service-artifacts'),
+      // Issue #415: the second sealed-artifact producer's publication environment.
+      'beta-agent-artifact-role': subject('AnyWear-Agent', 1487729267, 'anywear-agent-artifact-publication'),
       'beta-client-publish-role': subject('AnyWear-Infra', 1409047265, 'beta'),
       'beta-e2e-qualification-role': subject('AnyWear-E2E', 1317091305, 'beta'),
     };
@@ -1546,7 +1589,8 @@ describe('Explicit infrastructure identity cutover', () => {
         stage, artifactInputs, ecrImageRetention: true,
       });
       const template = Template.fromStack(protectedStack).toJSON();
-      const repository = (Object.values(template.Resources) as any[]).find((resource) => resource.Type === 'AWS::ECR::Repository');
+      const repository = (Object.values(template.Resources) as any[]).find((resource) => resource.Type === 'AWS::ECR::Repository'
+        && resource.Properties.RepositoryName === `${stage}-anywear-service`);
       const policy = JSON.parse(repository.Properties.LifecyclePolicy.LifecyclePolicyText);
       expect(policy.rules).toHaveLength(2);
       expect(policy.rules[0]).toEqual(expect.objectContaining({ rulePriority: 1,
@@ -1556,7 +1600,8 @@ describe('Explicit infrastructure identity cutover', () => {
         selection: { tagStatus: 'any', countType: 'imageCountMoreThan', countNumber: stage === 'beta' ? 30 : 100 },
         action: { type: 'expire' } }));
       const original = (Object.values(synthesizePlatform(stage).Resources) as any[])
-        .find((resource) => resource.Type === 'AWS::ECR::Repository');
+        .find((resource) => resource.Type === 'AWS::ECR::Repository'
+          && resource.Properties.RepositoryName === `${stage}-anywear-service`);
       const originalPolicy = JSON.parse(original.Properties.LifecyclePolicy.LifecyclePolicyText);
       expect(originalPolicy.rules).toHaveLength(1);
       expect(originalPolicy.rules[0].selection).toEqual({ tagStatus: 'any',
@@ -1754,5 +1799,67 @@ describe('Issue #166 runtime-role CloudFormation read surface', () => {
     for (const action of ['cloudformation:UpdateStack', 'cloudformation:DeleteStack', 'cloudformation:CreateStack']) {
       expect(effective).not.toContain(action);
     }
+  });
+});
+
+// Issue #415: the agent stack's deployed alarms must mean what the three-signal
+// bake means. The running-not-desired alarm in particular compares a desired-minus-
+// running gap of 0 or 1, so the contract's 120 seconds is encoded as two
+// consecutive 60-second periods above zero — not as a threshold of 120 next to a
+// 0/1 signal, which could never fire.
+describe('Agent Runtime stack (Issue #415)', () => {
+  function synthesizeAgent(): Record<string, any> {
+    const app = new cdk.App();
+    const stack = new AgentRuntimeStack(app, 'AnyWearAgentRuntimeStack-beta', {
+      stage: 'beta', env: { account: '650880818323', region: 'ap-east-1' },
+    });
+    return Template.fromStack(stack).toJSON();
+  }
+
+  it('encodes the contract bake tolerances in its three alarms', () => {
+    const resources = Object.values(synthesizeAgent().Resources) as any[];
+    const alarms = resources.filter((resource) => resource.Type === 'AWS::CloudWatch::Alarm');
+    expect(alarms.map((alarm) => alarm.Properties.AlarmName).sort()).toEqual([
+      'beta-anywear-agent-5xx',
+      'beta-anywear-agent-p95-latency',
+      'beta-anywear-agent-running-not-desired',
+    ]);
+    const byName = (name: string) => alarms.find((alarm) => alarm.Properties.AlarmName === name);
+    const running = byName('beta-anywear-agent-running-not-desired');
+    // The contract's 120 seconds: two consecutive 60-second periods above a zero
+    // threshold. A threshold of 120 against a 0/1 gap would never fire.
+    expect(running.Properties.Threshold).toBe(0);
+    expect(running.Properties.EvaluationPeriods).toBe(2);
+    // A CloudFormation `MathExpression` alarm carries each input metric's period
+    // inside `Metrics`; both are one minute, so two evaluation periods are the
+    // contract's 120 seconds.
+    const periods = (running.Properties.Metrics as any[])
+      .filter((row) => row.MetricStat).map((row) => row.MetricStat.Period);
+    expect(periods).toEqual([60, 60]);
+    expect(running.Properties.Period).toBeUndefined();
+    expect(running.Properties.ComparisonOperator).toBe('GreaterThanThreshold');
+    expect(JSON.stringify(running.Properties.Metrics)).toContain('DesiredTaskCount');
+    expect(JSON.stringify(running.Properties.Metrics)).toContain('RunningTaskCount');
+    expect(byName('beta-anywear-agent-5xx').Properties.Threshold).toBe(0);
+    expect(byName('beta-anywear-agent-p95-latency').Properties.Threshold).toBe(5);
+    const logGroup = resources.find((resource) => resource.Type === 'AWS::Logs::LogGroup');
+    expect(logGroup.Properties.LogGroupName).toBe('/anywear/beta/agent');
+    expect(logGroup.Properties.RetentionInDays).toBe(14);
+  });
+
+  // Issue #415 `### Execution plan` step 9 and `### E`: the four identity values
+  // are the whole deploy parameter surface, so a template that gains a fifth
+  // required parameter would otherwise surface only at deploy time.
+  it('declares exactly four required parameters and imports every other from SSM', () => {
+    const parameters = Object.entries(synthesizeAgent().Parameters ?? {}) as Array<[string, any]>;
+    const required = parameters.filter(([, parameter]) => parameter.Default === undefined)
+      .map(([name]) => name).sort();
+    expect(required).toEqual([
+      'AgentCommitSha', 'AgentDatabaseSecretArn', 'AgentImageDigest', 'AgentTargetGroupArn',
+    ]);
+    const imported = parameters.filter(([, parameter]) => parameter.Default !== undefined);
+    expect(imported.length).toBeGreaterThan(0);
+    expect(imported.filter(([, parameter]) => !/^AWS::SSM::Parameter::Value</.test(parameter.Type)))
+      .toEqual([]);
   });
 });

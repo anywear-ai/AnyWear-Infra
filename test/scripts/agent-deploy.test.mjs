@@ -1,0 +1,169 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { deployAgent, agentCdkDeployArguments, AGENT_DEPLOY_PARAMETER_KEYS } from '../../scripts/lib/agent-deploy.mjs';
+
+// Issue #415: `deploy-agent`'s two load-bearing refusals.
+//
+// 1. A pair mismatch is decided before `agent-bootstrap` and before any change set,
+//    so a refused run leaves no database, no secret value and no change set. The
+//    test's observable is that `deployAgentChangeSet` was never called.
+// 2. A change set containing a `Replacement: True` (or a `Remove`) is deleted and
+//    refused, never executed.
+const AGENT_COMMIT = 'b'.repeat(40);
+const SERVICE_COMMIT = 'd'.repeat(40);
+const API_COMMIT = 'c'.repeat(40);
+const IMAGE_DIGEST = `sha256:${'a'.repeat(64)}`;
+const TAG = `agent-artifacts-${AGENT_COMMIT}`;
+const AGENT_STACK = 'AnyWearAgentRuntimeStack-beta';
+const TARGET_GROUP_ARN = 'arn:aws:elasticloadbalancing:ap-east-1:650880818323:targetgroup/beta-anywear-agent/0123456789abcdef';
+const SECRET_ARN = 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_database';
+
+const image = () => ({
+  schema_version: 1,
+  record_type: 'anywear_agent_image',
+  repository: 'anywear-agent',
+  repository_uri: '650880818323.dkr.ecr.ap-east-1.amazonaws.com/anywear-agent',
+  tag: TAG,
+  digest: IMAGE_DIGEST,
+  service_contract: { api_commit: API_COMMIT, client_version: 13 },
+  service_source: { service_commit: SERVICE_COMMIT },
+});
+const env = () => ({ GITHUB_RUN_ID: '77', INFRA_RETENTION_PROTECTION: 'true' });
+const inputs = () => ({ agentArtifactTag: TAG, agentCommit: AGENT_COMMIT, serviceCommit: SERVICE_COMMIT });
+
+function fakeIo({ changeSet } = {}) {
+  const calls = [];
+  const io = {
+    now: () => Date.parse('2026-12-08T00:00:00.000Z'),
+    sleep: async () => {},
+    markChanged(stack) { calls.push(['changed', stack]); },
+    async aws(args) {
+      calls.push(['runtime-session', ...args.slice(0, 2)]);
+      if (args[0] === 'sts') return { Account: '650880818323' };
+      if (args[0] === 'ssm') return { Parameter: { Value: 'https://api.example.test' } };
+      if (args[0] === 'ecr') return { imageDetails: [{ imageDigest: IMAGE_DIGEST, imageTags: [TAG] }] };
+      if (args[0] === 'cloudformation' && args[1] === 'describe-stacks') {
+        const name = args[args.indexOf('--stack-name') + 1];
+        if (name === 'AnyWearPlatformStack-beta') {
+          return { Stacks: [{ StackName: name, StackStatus: 'UPDATE_COMPLETE',
+            Outputs: [{ OutputKey: 'AgentDatabaseSecretArn', OutputValue: SECRET_ARN }] }] };
+        }
+        if (name === 'AnyWearEgressStack-beta') return { Stacks: [{ StackName: name, StackStatus: 'CREATE_COMPLETE' }] };
+        if (name === 'AnyWearRuntimeStack-beta') {
+          return { Stacks: [{ StackName: name, StackStatus: 'UPDATE_COMPLETE',
+            Parameters: [{ ParameterKey: 'ServiceCommitSha', ParameterValue: SERVICE_COMMIT }],
+            Outputs: [{ OutputKey: 'AgentTargetGroupArn', OutputValue: TARGET_GROUP_ARN }] }] };
+        }
+      }
+      throw new Error(`unexpected runtime call ${args.slice(0, 2).join(' ')}`);
+    },
+    async awsAs(session, args) {
+      assert.equal(session, 'deploy');
+      calls.push(['deploy-session', ...args.slice(0, 2)]);
+      if (args[0] === 'cloudformation' && args[1] === 'describe-stacks') {
+        const name = args[args.indexOf('--stack-name') + 1];
+        assert.equal(name, AGENT_STACK);
+        return { Stacks: [{ StackName: name, StackStatus: 'CREATE_COMPLETE' }] };
+      }
+      if (args[1] === 'describe-change-set') return changeSet;
+      if (args[1] === 'delete-change-set') { calls.push(['deleted-change-set']); return {}; }
+      if (args[1] === 'execute-change-set') { calls.push(['executed-change-set']); return {}; }
+      return {};
+    },
+    async oneShot(role, revision) { calls.push(['oneShot', role, revision.digest]); },
+    async deployAgentChangeSet({ args }) { calls.push(['change-set', args.length]); },
+  };
+  return { io, calls };
+}
+
+const common = {
+  loadAsset: async () => ({ asset: image() }),
+  schemaGate: async () => ({}),
+  serviceFloor: async () => 13,
+};
+
+test('a pair mismatch creates no change set and starts no task', async () => {
+  for (const [label, github, floor, pattern] of [
+    ['api_commit', async () => ({ type: 'submodule', sha: 'f'.repeat(40) }), 13, /pair check refused/],
+    ['client_version', async () => ({ type: 'submodule', sha: API_COMMIT }), 14, /pair check refused/],
+  ]) {
+    const { io, calls } = fakeIo();
+    await assert.rejects(deployAgent({ ...common, io, env: env(), inputs: inputs(), github,
+      serviceFloor: async () => floor }), pattern, label);
+    assert.equal(calls.some((call) => call[0] === 'change-set'), false, `${label}: no create-change-set`);
+    assert.equal(calls.some((call) => call[0] === 'oneShot'), false, `${label}: no one-shot`);
+    assert.equal(calls.some((call) => call[0] === 'deleted-change-set'), false, label);
+  }
+});
+
+test('a declared client_version of 0 is refused as below the live floor, never as absent', async () => {
+  const { io, calls } = fakeIo();
+  await assert.rejects(deployAgent({ ...common, io, env: env(), inputs: inputs(),
+    github: async () => ({ type: 'submodule', sha: API_COMMIT }),
+    loadAsset: async () => ({ asset: { ...image(), service_contract: { api_commit: API_COMMIT, client_version: 0 } } }),
+    serviceFloor: async () => 13 }), /pair check refused/);
+  assert.equal(calls.some((call) => call[0] === 'change-set'), false, 'no create-change-set');
+  assert.equal(calls.some((call) => call[0] === 'oneShot'), false, 'no one-shot');
+});
+
+test('a replacement or a remove in the change set is deleted and refused', async () => {
+  for (const [label, row] of [
+    ['replacement', { Type: 'Modify', ResourceChange: { LogicalResourceId: 'AgentService', ResourceType: 'AWS::ECS::Service', Action: 'Modify', Replacement: 'True' } }],
+    ['remove', { Type: 'Remove', ResourceChange: { LogicalResourceId: 'AgentLogGroup', ResourceType: 'AWS::Logs::LogGroup', Action: 'Remove' } }],
+  ]) {
+    const { io, calls } = fakeIo({ changeSet: { Status: 'CREATE_COMPLETE', ExecutionStatus: 'AVAILABLE', Changes: [row] } });
+    await assert.rejects(deployAgent({ ...common, io, env: env(), inputs: inputs(),
+      github: async () => ({ type: 'submodule', sha: API_COMMIT }) }),
+    /deploy-agent refuses the agent change set .*would be replaced or removed/, label);
+    assert.equal(calls.some((call) => call[0] === 'deleted-change-set'), true, `${label}: the set is deleted`);
+    assert.equal(calls.some((call) => call[0] === 'executed-change-set'), false, `${label}: nothing executes`);
+  }
+});
+
+test('the change-set arguments are exactly the four reviewed parameters', () => {
+  const parameters = { AgentImageDigest: IMAGE_DIGEST, AgentCommitSha: AGENT_COMMIT,
+    AgentTargetGroupArn: TARGET_GROUP_ARN, AgentDatabaseSecretArn: SECRET_ARN };
+  const args = agentCdkDeployArguments({ parameters, changeSetName: 'anywear-agent-77', retentionProtection: 'true' });
+  assert.deepEqual(Object.keys(parameters).sort(), [...AGENT_DEPLOY_PARAMETER_KEYS].sort());
+  assert.ok(args.includes('deployScope=agent'));
+  assert.ok(args.includes('--previous-parameters=false'));
+  assert.equal(args.filter((arg) => arg === '--parameters').length, 4);
+  for (const key of AGENT_DEPLOY_PARAMETER_KEYS) {
+    assert.ok(args.includes(`${AGENT_STACK}:${key}=${parameters[key]}`), key);
+  }
+  assert.throws(() => agentCdkDeployArguments({ parameters: { ...parameters, Extra: 'x' },
+    changeSetName: 'anywear-agent-77', retentionProtection: 'true' }), /exactly the four reviewed parameters/);
+  assert.throws(() => agentCdkDeployArguments({ parameters,
+    changeSetName: 'bad name', retentionProtection: 'true' }), /Invalid agent change-set name/);
+});
+
+test('the agent one-shot task definitions carry an ARN and no connection string', async () => {
+  const script = await readFile(new URL('../../.github/scripts/run-one-shot-task.sh', import.meta.url), 'utf8');
+  // The three agent roles exist, each reads its Platform-owned task role output, and
+  // each's entry point is derived from the role (the probe appends the read-only
+  // action).
+  for (const [role, taskRoleOutput] of [['agent-bootstrap', 'AgentBootstrapTaskRoleArn'],
+    ['agent-verify', 'AgentVerifyTaskRoleArn'], ['agent-migrate', 'AgentMigrateTaskRoleArn']]) {
+    assert.match(script, new RegExp(role), role);
+    assert.match(script, new RegExp(taskRoleOutput), role);
+  }
+  assert.ok(script.includes('command="dist/${role}.js"'), 'the agent entry point is the role script');
+  assert.match(script, /if \$role == "agent-verify" then \["schema-journal"\] else \[\] end/);
+  assert.match(script, /aws ecs deregister-task-definition --task-definition "\$task_definition_arn"/);
+  // The agent environment branch is exactly the documented values; the Service
+  // branch keeps the DSN inputs. A host, port, database name or assembled URL in the
+  // agent branch would fail here.
+  const start = script.indexOf('if ($role | startswith("agent-")) then');
+  const end = script.indexOf('NODE_ENV', start);
+  assert.ok(start > 0 && end > start, 'the agent environment branch precedes the Service branch');
+  const agentBranch = script.slice(start, end);
+  for (const name of ['STAGE', 'AWS_REGION', 'AGENT_COMMIT_SHA', 'AGENT_DB_SECRET_ARN']) {
+    assert.ok(agentBranch.includes(`{name:"${name}"`), name);
+  }
+  assert.ok(agentBranch.includes('MASTER_SECRET_ARN'));
+  for (const forbidden of ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_SECRET_ARN', 'postgres://']) {
+    assert.equal(agentBranch.includes(`{name:"${forbidden}`), false,
+      `${forbidden} must not reach an agent task definition`);
+  }
+});

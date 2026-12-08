@@ -7,6 +7,11 @@ import { validateReleaseInput, SELECTED_RELEASE_DIRECTORY,
 import { SERVICE_REPOSITORY } from './lib/deployment-contract.mjs';
 import { loadLocalArtifactInputs } from './local-artifact-inputs.mjs';
 import { loadSchemaAsset } from './lib/schema-asset.mjs';
+import {
+  AGENT_CONSUMER_ASSETS, AGENT_SELECTED_DIRECTORY, assertAgentReleaseBytes,
+  loadAgentImage, validateAgentInputs,
+} from './lib/agent-release.mjs';
+import { loadAgentSchemaAsset } from './lib/schema-asset.mjs';
 
 // The pre-credential byte and identity proof (#207).
 //
@@ -82,4 +87,26 @@ if (!expectedRelease) {
   // one-shot without deploying anything.
   process.stdout.write(`${boundary.workflow} ${env.INFRA_OPERATION} consumes ${SERVICE_REPOSITORY} `
     + `${expectedRelease.releaseTag}@${expectedRelease.serviceCommit} with ${assetNames.length} proven asset(s).\n`);
+}
+
+// Issue #415: `deploy-agent` consumes no Service release. Its bytes are the agent
+// release's two acted-on documents, and they are proven the same way: the verify
+// job's published digest set must be exactly those two, the travelled directory
+// must hold exactly them, and each is strictly loaded before the first credential.
+const agentInputs = validateAgentInputs(env);
+if (agentInputs) {
+  const agentAssets = parseDigestOutput(env.VERIFIED_AGENT_ASSETS);
+  await assertAgentReleaseBytes(agentAssets, AGENT_SELECTED_DIRECTORY);
+  const travelled = (await readdir(AGENT_SELECTED_DIRECTORY)).sort();
+  const expected = [...AGENT_CONSUMER_ASSETS].sort();
+  if (JSON.stringify(travelled) !== JSON.stringify(expected)) {
+    throw new Error(`The travelled agent release directory holds [${travelled.join(', ')}], not exactly [${expected.join(', ')}]`);
+  }
+  await loadAgentImage(AGENT_SELECTED_DIRECTORY);
+  await loadAgentSchemaAsset(AGENT_SELECTED_DIRECTORY);
+  for (const name of expected) {
+    process.stdout.write(`${name} ${agentAssets[name]} matches the published digest\n`);
+  }
+  process.stdout.write(`${boundary.workflow} ${env.INFRA_OPERATION} consumes ${agentInputs.agentArtifactTag}@`
+    + `${agentInputs.agentCommit} against ${agentInputs.serviceCommit} with ${expected.length} proven asset(s).\n`);
 }
