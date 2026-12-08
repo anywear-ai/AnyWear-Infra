@@ -245,8 +245,9 @@ environment="$(jq -n \
      {name:"IMAGE_DIGEST",value:$digest}]
     + (if $role == "verify" and $api != "" and $api != "schema-journal" then [{name:"VERIFY_API_URL",value:$api}] else [] end)
     + (if $role == "lifecycle" or $role == "tester-cleanup" then [{name:"SQS_VTO_DLQ_URL",value:$vtoDlq},{name:"SQS_AUTO_TAGGING_DLQ_URL",value:$taggingDlq}] else [] end)
-    # #321: the re-arm's `last_rearmed_by` is the reviewed dispatch's actor and run
-    # id, so the Service can attribute the repair to a person and an audited run.
+    # #321: the re-arm records `last_rearmed_by` from the reviewed dispatch actor
+    # and run id, so the Service can attribute the repair to a person and an
+    # audited run.
     + (if $role == "lifecycle" and $api == "rearm-object-deletion" then [{name:"GITHUB_ACTOR",value:$actor},{name:"GITHUB_RUN_ID",value:$runId}] else [] end)
   end')"
 
