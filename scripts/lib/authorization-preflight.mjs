@@ -53,7 +53,7 @@ export const READ_RESOURCES = Object.freeze({
   'cloudformation/list-stack-resources': Object.freeze([STACKS[1], STACKS[5]]),
   'ssm/get-parameter': STAGE_PARAMETER_ARNS,
   'ssm/get-parameters': STAGE_PARAMETER_ARNS,
-  'ecs/describe-services': Object.freeze(['beta-anywear-api', 'beta-anywear-worker']
+  'ecs/describe-services': Object.freeze(['beta-anywear-api', 'beta-anywear-worker', 'beta-anywear-agent']
     .map((name) => arn('ecs', `service/beta-anywear/${name}`))),
   'ecs/describe-tasks': Object.freeze([arn('ecs', 'task/beta-anywear/00000000000000000000000000000000')]),
   // ECS DescribeTaskDefinition has no resource-level permissions: the simulator
