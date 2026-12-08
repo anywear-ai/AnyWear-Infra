@@ -64,9 +64,13 @@ test('one-shot roles are exactly the release-slice drivers that remain', () => {
   assert.deepEqual(operationRoles['admission-status'], ['lifecycle']);
   assert.deepEqual(operationRoles['set-testers'], ['lifecycle']);
   // Issue #194: `deploy-runtime` gains the existing `verify` family for the
-  // pre-mutation schema-journal read; no other operation gains one.
-  assert.deepEqual(operationRoles['deploy-runtime'], ['verify']);
+  // pre-mutation schema-journal read; no other operation gains one. Issue #421
+  // records the `migrate` family as well, but `operationOneShotFamilies` narrows it
+  // to `delivery_trigger=deploy`, so an unset trigger still yields `verify` alone.
+  assert.deepEqual(operationRoles['deploy-runtime'], ['verify', 'migrate']);
   assert.deepEqual(families(env('deploy-runtime'), 'operation'), ['verify']);
+  assert.deepEqual(families(env('deploy-runtime', { DELIVERY_TRIGGER: 'deploy' }), 'operation'),
+    ['verify', 'migrate']);
   assert.deepEqual(verifyActions('deploy-runtime'), ['schema-journal']);
   assert.deepEqual(verifyActions('deploy-platform'), []);
   assert.deepEqual(families(env('deploy-platform'), 'qualification'), []);
@@ -266,6 +270,81 @@ test('session policies carry only the operation\'s own families', () => {
       assert.equal(actionsOf(sessionPolicy('runtime', env(operation), 'operation')).includes(action), true,
         `the ${operation} runtime session policy must carry ${action}`);
     }
+  }
+});
+
+// Issue #421: the restricted runtime session of `deploy-runtime` gains exactly the
+// migrate family's task-definition ARN and the existing migration task role, and
+// only on the Service deploy chain's entry event. The manual (and unset-trigger)
+// session keeps `verify` only, so a hand-dispatched gate can never register the
+// migration task. The whole predicate is one narrowing helper, so the session, the
+// register/run/deregister allow-list and `assertOneShotAllowed` are proven together.
+test('the deploy-runtime runtime session carries the migrate family only for delivery_trigger=deploy', () => {
+  const policyOf = (trigger) => sessionPolicy('runtime',
+    env('deploy-runtime', trigger === undefined ? {} : { DELIVERY_TRIGGER: trigger }));
+  const statementsOf = (policy) => JSON.parse(policy).Statement;
+  const actionsOf = (policy) => statementsOf(policy).flatMap((statement) => [statement.Action].flat());
+  const resourcesFor = (policy, action) => {
+    const statement = statementsOf(policy).find((row) => [row.Action].flat().includes(action));
+    return [statement?.Resource ?? []].flat();
+  };
+
+  // A manual dispatch, a publish trigger and an absent trigger keep the read-only
+  // `verify` family: no migrate task definition and no migration task role.
+  for (const trigger of [undefined, 'manual', 'publish']) {
+    const scoped = env('deploy-runtime', trigger === undefined ? {} : { DELIVERY_TRIGGER: trigger });
+    const policy = policyOf(trigger);
+    assert.deepEqual(families(scoped, 'operation'), ['verify'], String(trigger));
+    assert.equal(policy.includes('beta-anywear-migrate'), false, `no migrate family for ${trigger}`);
+    assert.equal(policy.includes('beta-anywear-migration-task'), false, `no migration task role for ${trigger}`);
+    assert.throws(() => assertOneShotAllowed(scoped, 'migrate'), /forbidden/, String(trigger));
+    assert.ok(policy.length < 2048, `the ${trigger} session policy is ${policy.length} bytes`);
+  }
+
+  // The chain's `deploy` trigger adds exactly the two resource ARNs inside the
+  // statements that already exist: no statement, identity grant, role or action is
+  // added, and the policy stays inside the 2048-byte inline limit.
+  const deployEnv = env('deploy-runtime', { DELIVERY_TRIGGER: 'deploy' });
+  const deploy = policyOf('deploy');
+  assert.deepEqual(families(deployEnv, 'operation'), ['verify', 'migrate']);
+  const definitions = resourcesFor(deploy, 'ecs:RegisterTaskDefinition');
+  assert.deepEqual(definitions.sort(), [
+    'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-migrate:*',
+    'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-verify:*',
+  ]);
+  assert.deepEqual(resourcesFor(deploy, 'ecs:RunTask').sort(), definitions);
+  const passRole = statementsOf(deploy).find((row) => [row.Action].flat().includes('iam:PassRole'));
+  assert.deepEqual([passRole.Resource].flat().sort(), [
+    'arn:aws:iam::650880818323:role/beta-anywear-migration-task',
+    'arn:aws:iam::650880818323:role/beta-anywear-one-shot-execution',
+    'arn:aws:iam::650880818323:role/beta-anywear-verification-task',
+  ]);
+  assert.deepEqual(passRole.Condition,
+    { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } });
+  assert.deepEqual(actionsOf(deploy), actionsOf(policyOf('manual')), 'no action is added');
+  assert.equal(statementsOf(deploy).length, statementsOf(policyOf('manual')).length, 'no statement is added');
+  assert.ok(deploy.length < 2048, `the deploy-trigger session policy is ${deploy.length} bytes`);
+  assertOneShotAllowed(deployEnv, 'migrate');
+  assertOneShotAllowed(deployEnv, 'verify', 'schema-journal');
+  // The guard and the register/run/deregister allow-list agree with the session:
+  // exactly the migrate family's own registration and ARNs are admitted on the
+  // deploy trigger, and the manual dispatch refuses the same calls.
+  const migrate = { family: 'beta-anywear-migrate',
+    taskRoleArn: 'arn:aws:iam::650880818323:role/beta-anywear-migration-task',
+    executionRoleArn: 'arn:aws:iam::650880818323:role/beta-anywear-one-shot-execution',
+    containerDefinitions: [{ name: 'OneShot', command: ['node', 'dist/migrate.js'] }] };
+  const migrateArn = 'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-migrate:4';
+  assertAwsAllowed(deployEnv, ['ecs', 'register-task-definition', '--cli-input-json', JSON.stringify(migrate)]);
+  assertAwsAllowed(deployEnv, ['ecs', 'run-task', '--task-definition', migrateArn]);
+  assertAwsAllowed(deployEnv, ['ecs', 'deregister-task-definition', '--task-definition', migrateArn]);
+  const manualEnv = env('deploy-runtime', { DELIVERY_TRIGGER: 'manual' });
+  assert.throws(() => assertAwsAllowed(manualEnv, ['ecs', 'register-task-definition',
+    '--cli-input-json', JSON.stringify(migrate)]), /forbidden/);
+  assert.throws(() => assertAwsAllowed(manualEnv, ['ecs', 'run-task', '--task-definition', migrateArn]), /forbidden/);
+  // No other operation gains the family, whatever trigger it advertises.
+  for (const operation of ['deploy-platform', 'migrate', 'state', 'publish-client', 'deploy-agent']) {
+    assert.equal(families(env(operation, { DELIVERY_TRIGGER: 'deploy' }), 'operation').includes('migrate'),
+      operation === 'migrate', operation);
   }
 });
 

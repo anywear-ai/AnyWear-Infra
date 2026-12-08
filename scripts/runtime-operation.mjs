@@ -17,7 +17,7 @@ import { REARM_OBJECT_DELETION, rearmCommand, rearmRequest, runObjectDeletionRea
 import { runAuthorizationPreflight } from './lib/authorization-preflight.mjs';
 import { observeBetaState } from './lib/observe-beta-state.mjs';
 import { account, region } from './lib/deployment-contract.mjs';
-import { deployRuntime, stopRuntime, deployStackRead, AGENT_STACK } from './lib/runtime-deploy.mjs';
+import { deployRuntime, stopRuntime, deployStackRead, runReleaseMigration, AGENT_STACK } from './lib/runtime-deploy.mjs';
 import { validateAgentInputs } from './lib/agent-release.mjs';
 import { deployAgent } from './lib/agent-deploy.mjs';
 
@@ -590,48 +590,22 @@ export async function runOperation(env = process.env, {
     // #243: the migration runs the release the operator names, whether or not it
     // is deployed. There is no Runtime stack to read an image from — the stack
     // cannot be created before the migration it needs — so the sealed artifact
-    // identity resolved above is the only source of the image. The stack reads
-    // below are refusals, not image selection: they stop a stopped or racing
-    // environment by name before the task is registered, instead of letting the
-    // container fail at the image pull minutes later.
+    // identity resolved above is the only source of the image. Issue #421 moved the
+    // stack-read refusals, the identity line and the launch into the one shared
+    // helper the `deploy-runtime` carry-forward also runs, so the standalone
+    // operation and the delivery path cannot drift; this branch keeps its
+    // credential-free precondition and delegates the rest.
     if (!serviceRelease) throw new Error('migrate requires the explicit Service release tag');
-    const platform = await stackRead(io, baseStack);
-    if (!terminalStackStatuses.has(platform?.StackStatus)) {
-      throw new Error(`migrate requires a terminal ${baseStack}; observed ${platform?.StackStatus ?? 'unavailable'}`);
-    }
-    // Beta's Egress stack is on by default. An absent read is the stopped
-    // environment: the migration neither creates nor deletes it, and names Beta's
-    // start sequence as the remedy.
-    const egress = await stackRead(io, egressStack);
-    if (egress?.StackName !== egressStack) {
-      throw new Error(`migrate requires ${egressStack}; Beta is stopped, run its start sequence`);
-    }
-    if (!terminalStackStatuses.has(egress.StackStatus)) {
-      throw new Error(`migrate requires a terminal ${egressStack}; observed ${egress.StackStatus ?? 'unavailable'}`);
-    }
-    // The migration does not need the Runtime stack, so an absent one proceeds; a
-    // present one mid-update is refused rather than raced, because a schema
-    // changing under the run is not a schema it can migrate.
-    const runtime = await stackRead(io, runtimeStack);
-    if (runtimeExists(runtime)) assertTerminalRuntime(runtime, 'migrate');
-    // Issue #415: the agent stack's lifecycle is nested inside the Runtime
-    // stack's. The migration does not need the agent stack, so an absent one is
-    // normal; a present one mid-update is refused rather than raced, because the
-    // schema under it is changing and a migration must not cross that.
-    const agent = await stackRead(io, AGENT_STACK);
-    if (agent?.StackName === AGENT_STACK && !terminalStackStatuses.has(agent.StackStatus)) {
-      throw new Error(`migrate requires a terminal ${AGENT_STACK}; observed ${agent.StackStatus}`);
-    }
-    // The step log states the identity the run proves: tag, Service commit and the
-    // digest the release tag resolved to in this run.
-    process.stdout.write(`migrate runs Service release ${serviceRelease.releaseTag}@${serviceRelease.serviceCommit} `
-      + `from image ${serviceRelease.imageDigest}\n`);
-    await io.oneShot('migrate', { digest: serviceRelease.imageDigest, commit: serviceRelease.serviceCommit });
+    await runReleaseMigration({ io, release: serviceRelease });
   } else if (operation === 'deploy-runtime') {
     // Issue #195: one operation deploys a Service release, resolves the image
     // digest, judges the change set and bakes the six signals in this same
     // mutating job. Its job conclusion is the verdict; nothing follows it.
-    await deployRuntime({ ...deployRuntimeDependencies, io, env, release: serviceRelease });
+    // Issue #421: the schema carry-forward runs the same shared migrate helper this
+    // operation's `migrate` sibling runs, and it is wired here — not left to the
+    // dependency seam — so production cannot forget it.
+    await deployRuntime({ ...deployRuntimeDependencies, io, env, release: serviceRelease,
+      releaseMigration: runReleaseMigration });
   } else if (operation === 'deploy-agent') {
     // Issue #415: the second sealed-artifact identity's one deploy entry. Its own
     // module owns the order — bytes, identity, pair, bootstrap, schema, migrate,
