@@ -8,6 +8,7 @@ import { BillingStack } from '../lib/billing-stack';
 import { EgressStack } from '../lib/egress-stack';
 import { FoundationStack } from '../lib/foundation-stack';
 import { API_DISTRIBUTION_IDENTITY, DEFAULT_QWEATHER_API_HOST, PlatformStack } from '../lib/platform-stack';
+import { AgentRuntimeStack } from '../lib/agent-runtime-stack';
 import { BASE_EXPORTS } from '../lib/base-exports';
 import { stageContractInputs } from '../lib/stage-contract';
 import { DEPLOYMENT_SQS_DEPTH_ATTRIBUTES } from '../lib/contracts.mjs';
@@ -1798,5 +1799,51 @@ describe('Issue #166 runtime-role CloudFormation read surface', () => {
     for (const action of ['cloudformation:UpdateStack', 'cloudformation:DeleteStack', 'cloudformation:CreateStack']) {
       expect(effective).not.toContain(action);
     }
+  });
+});
+
+// Issue #415: the agent stack's deployed alarms must mean what the three-signal
+// bake means. The running-not-desired alarm in particular compares a desired-minus-
+// running gap of 0 or 1, so the contract's 120 seconds is encoded as two
+// consecutive 60-second periods above zero — not as a threshold of 120 next to a
+// 0/1 signal, which could never fire.
+describe('Agent Runtime stack (Issue #415)', () => {
+  function synthesizeAgent(): Record<string, any> {
+    const app = new cdk.App();
+    const stack = new AgentRuntimeStack(app, 'AnyWearAgentRuntimeStack-beta', {
+      stage: 'beta', env: { account: '650880818323', region: 'ap-east-1' },
+    });
+    return Template.fromStack(stack).toJSON();
+  }
+
+  it('encodes the contract bake tolerances in its three alarms', () => {
+    const resources = Object.values(synthesizeAgent().Resources) as any[];
+    const alarms = resources.filter((resource) => resource.Type === 'AWS::CloudWatch::Alarm');
+    expect(alarms.map((alarm) => alarm.Properties.AlarmName).sort()).toEqual([
+      'beta-anywear-agent-5xx',
+      'beta-anywear-agent-p95-latency',
+      'beta-anywear-agent-running-not-desired',
+    ]);
+    const byName = (name: string) => alarms.find((alarm) => alarm.Properties.AlarmName === name);
+    const running = byName('beta-anywear-agent-running-not-desired');
+    // The contract's 120 seconds: two consecutive 60-second periods above a zero
+    // threshold. A threshold of 120 against a 0/1 gap would never fire.
+    expect(running.Properties.Threshold).toBe(0);
+    expect(running.Properties.EvaluationPeriods).toBe(2);
+    // A CloudFormation `MathExpression` alarm carries each input metric's period
+    // inside `Metrics`; both are one minute, so two evaluation periods are the
+    // contract's 120 seconds.
+    const periods = (running.Properties.Metrics as any[])
+      .filter((row) => row.MetricStat).map((row) => row.MetricStat.Period);
+    expect(periods).toEqual([60, 60]);
+    expect(running.Properties.Period).toBeUndefined();
+    expect(running.Properties.ComparisonOperator).toBe('GreaterThanThreshold');
+    expect(JSON.stringify(running.Properties.Metrics)).toContain('DesiredTaskCount');
+    expect(JSON.stringify(running.Properties.Metrics)).toContain('RunningTaskCount');
+    expect(byName('beta-anywear-agent-5xx').Properties.Threshold).toBe(0);
+    expect(byName('beta-anywear-agent-p95-latency').Properties.Threshold).toBe(5);
+    const logGroup = resources.find((resource) => resource.Type === 'AWS::Logs::LogGroup');
+    expect(logGroup.Properties.LogGroupName).toBe('/anywear/beta/agent');
+    expect(logGroup.Properties.RetentionInDays).toBe(14);
   });
 });

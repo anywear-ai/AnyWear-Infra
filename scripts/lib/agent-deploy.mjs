@@ -4,7 +4,9 @@ import { describeStack, terminalStackStatuses, runtimeStack } from './one-writer
 import { classifyChangeSet, deployStackRead } from './runtime-deploy.mjs';
 import { loadAgentImage, AGENT_IMAGE_REPOSITORY } from './agent-release.mjs';
 import { runAgentSchemaGate } from './agent-schema-gate.mjs';
-import { runAgentBakeGate, agentBakeFailureLines, agentBakeFailureSummary } from './agent-bake.mjs';
+import {
+  AGENT_SERVICE_NAME, agentBakeFailureLines, agentBakeFailureSummary, runAgentBakeGate,
+} from './agent-bake.mjs';
 import {
   DEPLOYMENT_SETTLE_MAX_READS, DEPLOYMENT_SETTLE_POLL_SECONDS, DEPLOYMENT_SETTLE_SECONDS,
   ecsServiceObservation, rolloutVerdict, boundedServiceEvents, refusalEvidence, refusalLine,
@@ -24,7 +26,6 @@ const AGENT_STACK = agentRuntimeStackName('beta');
 export const AGENT_RUNTIME_STACK = runtimeStack;
 export const AGENT_PLATFORM_STACK = 'AnyWearPlatformStack-beta';
 export const AGENT_EGRESS_STACK = 'AnyWearEgressStack-beta';
-export const AGENT_SERVICE_NAME = 'beta-anywear-agent';
 export const AGENT_CLUSTER = 'beta-anywear';
 // The four template parameters a `deploy-agent` passes. The two identity values
 // identify the release, the target group is the Runtime stack's output and the

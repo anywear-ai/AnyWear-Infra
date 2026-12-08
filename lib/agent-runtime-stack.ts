@@ -222,8 +222,13 @@ export class AgentRuntimeStack extends cdk.Stack {
     new cloudwatch.Alarm(this, 'AgentRunningNotDesiredAlarm', {
       ...alarmProps,
       alarmName: alarmNames.agent_ecs_running_not_desired[0],
-      // The one agent service, judged as a positive desired-minus-running gap for
-      // the contract's 120-second continuous tolerance.
+      // The one agent service's count half. The bake's tolerance is a *positive
+      // desired-minus-running gap sustained for 120 seconds*
+      // (`longest_gap_seconds >= 120`), so the deployed alarm encodes the same
+      // thing: the expression is 0 or a positive gap, and the alarm needs two
+      // consecutive 60-second periods above 0 — exactly the contract's 120 seconds
+      // — before it fires. A threshold of the contract's 120 next to a 0/1 gap would
+      // never fire.
       metric: new cloudwatch.MathExpression({
         expression: 'MAX([desired - running, 0])',
         usingMetrics: {
@@ -232,7 +237,7 @@ export class AgentRuntimeStack extends cdk.Stack {
         },
         period: cdk.Duration.minutes(1),
       }),
-      threshold: AGENT_BAKE_THRESHOLDS.agent_ecs_running_not_desired.max_gap_seconds,
+      threshold: 0,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
       evaluationPeriods: 2,
     });
