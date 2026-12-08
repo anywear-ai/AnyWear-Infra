@@ -1,15 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { deployAgent, agentCdkDeployArguments, AGENT_DEPLOY_PARAMETER_KEYS } from '../../scripts/lib/agent-deploy.mjs';
+import { deployAgent, agentCdkDeployArguments, AGENT_DEPLOY_PARAMETER_KEYS, judgeAgentChangeSet }
+  from '../../scripts/lib/agent-deploy.mjs';
 
 // Issue #415: `deploy-agent`'s two load-bearing refusals.
 //
 // 1. A pair mismatch is decided before `agent-bootstrap` and before any change set,
 //    so a refused run leaves no database, no secret value and no change set. The
 //    test's observable is that `deployAgentChangeSet` was never called.
-// 2. A change set containing a `Replacement: True` (or a `Remove`) is deleted and
-//    refused, never executed.
+// 2. A change set that removes any resource, or replaces anything other than
+//    the agent stack's own task definition, is deleted and refused, never
+//    executed. The task-definition replacement is the normal image-bump shape.
 const AGENT_COMMIT = 'b'.repeat(40);
 const SERVICE_COMMIT = 'd'.repeat(40);
 const API_COMMIT = 'c'.repeat(40);
@@ -118,6 +120,48 @@ test('a replacement or a remove in the change set is deleted and refused', async
     /deploy-agent refuses the agent change set .*would be replaced or removed/, label);
     assert.equal(calls.some((call) => call[0] === 'deleted-change-set'), true, `${label}: the set is deleted`);
     assert.equal(calls.some((call) => call[0] === 'executed-change-set'), false, `${label}: nothing executes`);
+  }
+});
+
+// Issue #415 run 48064906839: an image bump replaces `AWS::ECS::TaskDefinition`
+// on every deploy, so the guard must allow that one replacement or every agent
+// update after the first (including the rollback's redeploy) is refused. Every
+// other replacement and every removal stays refused.
+test('the agent change-set guard allows only the task-definition replacement', async () => {
+  const classification = (resourceChanges) => ({ converged: false, resource_changes: resourceChanges });
+  const row = (overrides = {}) => ({
+    action_type: 'Modify', logical_id: 'AgentTaskDefinition51789D54',
+    resource_type: 'AWS::ECS::TaskDefinition', replacement: 'False', ...overrides,
+  });
+  const surface = () => {
+    const calls = [];
+    return { calls, io: { async awsAs() { calls.push('deleted-change-set'); } } };
+  };
+
+  // The exact shape the failing run printed: the service and an alarm are plain
+  // Modifies; only the task definition says Replacement: True.
+  const accepted = surface();
+  const result = await judgeAgentChangeSet(accepted.io, classification([
+    row({ logical_id: 'AgentRunningNotDesiredAlarm1130B045', resource_type: 'AWS::CloudWatch::Alarm' }),
+    row({ logical_id: 'AgentService17391595', resource_type: 'AWS::ECS::Service' }),
+    row({ replacement: 'True' }),
+  ]), 'anywear-agent-48064906839');
+  assert.equal(result.converged, false);
+  assert.deepEqual(accepted.calls, [], 'the accepted set is not deleted');
+
+  // Every other replacement or removal is still refused, and the set is deleted.
+  for (const [label, resourceChange] of [
+    ['service replacement', row({ logical_id: 'AgentService17391595', resource_type: 'AWS::ECS::Service', replacement: 'True' })],
+    ['alarm replacement', row({ logical_id: 'AgentRunningNotDesiredAlarm1130B045', resource_type: 'AWS::CloudWatch::Alarm', replacement: 'True' })],
+    ['log group replacement', row({ logical_id: 'AgentLogGroup', resource_type: 'AWS::Logs::LogGroup', replacement: 'Conditional' })],
+    ['task definition removed', row({ action_type: 'Remove', replacement: undefined })],
+    ['task definition conditional replacement', row({ replacement: 'Conditional' })],
+    ['other resource replacement', row({ logical_id: 'AgentTargetGroup', resource_type: 'AWS::ElasticLoadBalancingV2::TargetGroup', replacement: 'True' })],
+  ]) {
+    const refused = surface();
+    await assert.rejects(judgeAgentChangeSet(refused.io, classification([resourceChange]),
+      'anywear-agent-48064906839'), /would be replaced or removed/, label);
+    assert.deepEqual(refused.calls, ['deleted-change-set'], `${label}: the set is deleted`);
   }
 });
 
