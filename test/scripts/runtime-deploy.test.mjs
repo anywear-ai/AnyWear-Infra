@@ -11,6 +11,7 @@ import {
   ECS_STEADY_STATE_EVENT,
   RUNTIME_DEPLOY_PARAMETER_KEYS,
   RUNTIME_STACK,
+  SCHEMA_CARRY_FORWARD_EVENT,
   apiOriginUpdateArguments,
   classifyChangeSet,
   deployRuntime,
@@ -18,6 +19,7 @@ import {
   runtimeCdkDeployArguments,
   runtimeChangeSetName,
   runtimeDeployParameters,
+  schemaCarryForwardAdmitted,
   stopRuntime,
 } from '../../scripts/lib/runtime-deploy.mjs';
 import {
@@ -32,7 +34,10 @@ import {
 import { runOperation, validateOperationInputs } from '../../scripts/runtime-operation.mjs';
 import { sha256 } from '../../scripts/lib/json-contract.mjs';
 import { failedGate } from '../../scripts/lib/bake-gate.mjs';
-import { SchemaBoundaryError, SCHEMA_READER_EXITS, runSchemaBoundaryGate } from '../../scripts/lib/schema-gate.mjs';
+import {
+  SchemaBoundaryError, SCHEMA_GATE_STAGE_AFTER_CARRY_FORWARD, SCHEMA_GATE_STAGE_BEFORE_MUTATION,
+  SCHEMA_READER_EXITS, runSchemaBoundaryGate,
+} from '../../scripts/lib/schema-gate.mjs';
 import { DEPLOYMENT_GATE_SIGNAL_NAMES, taskDefinitionContentHash } from '../../lib/contracts.mjs';
 import { gateBlock, IMAGE_DIGEST, SERVICE_SHA } from '../contracts/gate-fixture.mjs';
 
@@ -121,6 +126,8 @@ function liveStack({ identityUnchanged = true, terminal = true, origin = API_ORI
 const API_ORIGIN_OLD = 'beta-anywear-api-2018499908.ap-east-1.elb.amazonaws.com';
 const API_ORIGIN_NEW = 'beta-anywear-api-1554590841.ap-east-1.elb.amazonaws.com';
 const BASE_STACK = 'AnyWearPlatformStack-beta';
+const EGRESS_STACK = 'AnyWearEgressStack-beta';
+const AGENT_STACK = 'AnyWearAgentRuntimeStack-beta';
 const baseStackFixture = ({ parameters } = {}) => ({
   StackName: BASE_STACK, StackStatus: 'UPDATE_COMPLETE', LastUpdatedTime: '2026-10-28T02:47:06.000Z',
   Parameters: parameters ?? [{ ParameterKey: 'BootstrapVersion', ParameterValue: '7' },
@@ -167,9 +174,17 @@ function fakeIo({ base = baseStackFixture(), runtime = liveStack(), changeSet = 
   pollReadError = undefined, pollAbsent = false,
   // Issue #415: the agent stack is absent unless a lifecycle test supplies it.
   agentStack = undefined,
+  // Issue #421: the migration preconditions read the Egress stack, and the launch
+  // of the `beta-anywear-migrate` one-shot is recorded (or made to fail) so the
+  // carry-forward is observable without an AWS call.
+  egressStack = { StackName: EGRESS_STACK, StackStatus: 'UPDATE_COMPLETE' },
+  oneShotError = undefined,
   ecsServices = ECS_SERVICES, ecsReads = undefined, ecsTasks = [], describeServicesError = undefined,
   taskDefinitions = TASK_DEFINITIONS, clock = undefined } = {}) {
   const calls = [];
+  // Issue #421: every one-shot the run launches, in order. A forced refusal before
+  // the launch leaves this empty, which is what the failed-run summary keys on.
+  const oneShots = [];
   // The changed-stack set the failed-run summary publishes. It starts as the
   // fake's own array and `runOperation` re-binds it to the array it owns.
   const changedStacks = [];
@@ -231,6 +246,16 @@ function fakeIo({ base = baseStackFixture(), runtime = liveStack(), changeSet = 
         if (name === RUNTIME_STACK) {
           if (runtimeObserved) return { Stacks: [runtimeObserved] };
           throw new Error(`Stack with id ${RUNTIME_STACK} does not exist`);
+        }
+        if (name === EGRESS_STACK) {
+          if (!egressStack) throw baseAbsenceError(EGRESS_STACK);
+          return { Stacks: [structuredClone(egressStack)] };
+        }
+        if (name === AGENT_STACK) {
+          // An absent agent stack is the normal never-deployed state for the
+          // migration preconditions.
+          if (!agentStack) throw baseAbsenceError(AGENT_STACK);
+          return { Stacks: [structuredClone(agentStack)] };
         }
         throw new Error(`unexpected stack ${name}`);
       }
@@ -304,8 +329,16 @@ function fakeIo({ base = baseStackFixture(), runtime = liveStack(), changeSet = 
     async deployRuntimeChangeSet({ args }) { calls.push({ session: 'deploy', key: 'cdk/deploy', args }); },
     async runtimeAwsRunner() { return () => '{}'; },
     async destroy(stack) { calls.push({ session: 'deploy', key: 'cdk/destroy', stack }); },
+    // Issue #421: the shared `migrate` helper's launch surface. The fake records
+    // the family and the release revision, and can throw the way a failed
+    // `beta-anywear-migrate` task does after it printed its identity.
+    async oneShot(role, revision) {
+      oneShots.push({ role, revision });
+      calls.push({ session: 'runtime', key: `one-shot/${role}`, role, revision });
+      if (oneShotError) throw oneShotError;
+    },
   };
-  return { io, calls, setRuntime: (value) => { runtimeObserved = value; } };
+  return { io, calls, oneShots, setRuntime: (value) => { runtimeObserved = value; } };
 }
 
 test('the five deploy parameters are the release identity, the retained sizing profile and the two reviewed constants', () => {
@@ -567,6 +600,253 @@ test('every named reader refusal (exits 5-11) fails the run before synthesis, th
       `${refusal.reason}: no change-set describe`);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Issue #421: the schema carry-forward on the service deploy chain's `deploy`
+// ---------------------------------------------------------------------------
+// The committed fixtures are the release's 26-migration declaration and the
+// compatible 26-row live read. The owed read is the synthetic truncated variant —
+// 23 applied rows at recorded version 19 — which violates both owed minima and
+// nothing else. The real gate runner runs with only its transport injected, so the
+// refusal, the re-read and the action text are the production ones.
+const SCHEMA_ASSET_BYTES = readFileSync('test/fixtures/schema-boundary/schema-asset.json');
+const LIVE_SCHEMA_READ = JSON.parse(readFileSync('test/fixtures/schema-boundary/live-read-compatible.json', 'utf8'));
+const OWED_SCHEMA_READ = (() => {
+  const owed = structuredClone(LIVE_SCHEMA_READ);
+  owed.applied_schema_version = 19;
+  owed.applied = owed.applied.slice(0, 23);
+  return owed;
+})();
+const OWED_MIGRATION_IDS = ['0023_sudden_the_order', '0024_fine_justice', '0025_new_human_fly'];
+// The chain's entry event and the dispatching run URL the preflight requires.
+const chainEnv = (overrides = {}) => env({ DELIVERY_TRIGGER: 'deploy',
+  DISPATCHED_BY: 'https://github.com/anywear-ai/AnyWear-Service/actions/runs/123', ...overrides });
+
+function verifyTask(exitCode) {
+  const definitionArn = 'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-verify:421';
+  return {
+    task: { taskArn: `arn:aws:ecs:ap-east-1:650880818323:task/beta-anywear/${'a'.repeat(32)}`,
+      clusterArn: 'arn:aws:ecs:ap-east-1:650880818323:cluster/beta-anywear', lastStatus: 'STOPPED',
+      taskDefinitionArn: definitionArn,
+      containers: [{ name: 'OneShot', exitCode, imageDigest: IMAGE_DIGEST }] },
+    definition: { family: 'beta-anywear-verify', taskDefinitionArn: definitionArn },
+  };
+}
+
+// The real gate runner with its transport injected. `reads` is the sequence of
+// applied journals returned, one per gate call; `probes` the task results. Each
+// call's options are recorded, so the stage of the first read and of the re-read is
+// an observed value.
+function gatedSchema(reads, { probes = [verifyTask(0)], assetBytes = SCHEMA_ASSET_BYTES } = {}) {
+  const calls = [];
+  const gate = async (options) => {
+    const index = calls.length;
+    calls.push(options);
+    const appliedRead = reads[Math.min(index, reads.length - 1)];
+    const task = probes[Math.min(index, probes.length - 1)];
+    return runSchemaBoundaryGate({ ...options,
+      loadAsset: async () => ({ asset: JSON.parse(assetBytes.toString('utf8')), bytes: assetBytes,
+        sha256: sha256(assetBytes) }),
+      probe: async () => task,
+      readLog: async () => (typeof appliedRead === 'function' ? appliedRead() : appliedRead) });
+  };
+  return { calls, gate };
+}
+
+test('an owed boundary on the deploy chain carries the migration, re-reads it and proceeds to the change set', async () => {
+  const { io, calls, oneShots } = fakeIo();
+  const schema = gatedSchema([OWED_SCHEMA_READ, LIVE_SCHEMA_READ]);
+  let synthesized = 0;
+  const captured = await captureStdout(() => deploy({ env: chainEnv(), release, io,
+    synthesize: async () => { synthesized += 1; return SYNTHESIZED; }, health: HEALTH, bake: BAKE,
+    schemaGate: schema.gate }));
+  // The refusal is carried; the shared helper launches exactly one migrate one-shot
+  // on the release image; the same gate re-reads; synthesis and the change set follow.
+  assert.equal(schema.calls.length, 2, 'the boundary is read twice');
+  assert.equal(schema.calls[0].stage, SCHEMA_GATE_STAGE_BEFORE_MUTATION);
+  assert.equal(schema.calls[1].stage, SCHEMA_GATE_STAGE_AFTER_CARRY_FORWARD);
+  assert.deepEqual(oneShots, [{ role: 'migrate', revision: { digest: IMAGE_DIGEST, commit: SERVICE_SHA } }],
+    'exactly one beta-anywear-migrate launch, on the release digest and commit');
+  assert.equal(synthesized, 1, 'synthesis runs only after the compatible re-read');
+  assert.ok(calls.some((call) => call.key === 'cdk/deploy'), 'the change set is created');
+  assert.ok(calls.some((call) => call.key === 'cloudformation/describe-change-set'));
+  // The log order the acceptance criterion states: the carried refusal, the named
+  // event line, the migrate task, then the compatible second gate line.
+  const stdout = captured.stdout;
+  const refusalAt = stdout.indexOf('below-minimum-version');
+  const carryAt = stdout.indexOf(`"gate":"${SCHEMA_CARRY_FORWARD_EVENT}"`);
+  const migrateAt = stdout.indexOf('migrate runs Service release');
+  const compatibleAt = stdout.indexOf('"gate":"schema-boundary","result":"compatible"');
+  assert.ok(refusalAt >= 0, 'the refusal was written to the run log');
+  assert.ok(carryAt > refusalAt, 'the carry-forward line follows the refusal');
+  assert.ok(migrateAt > carryAt, 'the migrate task line follows the carry-forward line');
+  assert.ok(compatibleAt > migrateAt, 'the compatible re-read follows the migrate task');
+  const refusalText = stdout.slice(refusalAt, carryAt);
+  assert.ok(refusalText.includes('operation=migrate'), 'the carried refusal names the owed operation');
+  assert.ok(refusalText.includes(`first owed migration ${OWED_MIGRATION_IDS[0]}`),
+    'the carried refusal names the first owed migration');
+  const carry = JSON.parse(stdout.split('\n').find((line) => line.includes(`"${SCHEMA_CARRY_FORWARD_EVENT}"`)));
+  assert.deepEqual(carry.release, { tag: release.releaseTag, service_commit: SERVICE_SHA });
+  assert.deepEqual(carry.owed_migrations, OWED_MIGRATION_IDS);
+  // The second gate line proves the advanced journal, not the truncated one.
+  assert.match(stdout, /"gate":"schema-boundary","result":"compatible".*"applied":\{"schema_version":22,"journal_length":26\}/);
+  // The stack reads the shared helper makes are the released environment's facts.
+  for (const stack of [BASE_STACK, EGRESS_STACK, AGENT_STACK]) {
+    assert.ok(calls.some((call) => call.key === 'cloudformation/describe-stacks'
+      && call.args.includes(stack)), `the migrate preconditions read ${stack}`);
+  }
+});
+
+test('every other refusal and a manual dispatch launch no migration task and synthesise nothing', async () => {
+  const divergence = structuredClone(LIVE_SCHEMA_READ);
+  divergence.applied[5].hash = 'f'.repeat(64);
+  const beyond = structuredClone(LIVE_SCHEMA_READ);
+  beyond.applied.push({ id: 134, tag: '0026_newer_fly',
+    created_at: beyond.applied.at(-1).created_at + 1000, hash: 'f'.repeat(64) });
+  const unproven = structuredClone(LIVE_SCHEMA_READ);
+  unproven.applied_schema_version = null;
+  const invalidAsset = Buffer.from(`${JSON.stringify({ ...JSON.parse(SCHEMA_ASSET_BYTES.toString('utf8')),
+    minimum_version: 23 })}\n`);
+  const cases = [
+    { label: 'journal-entry-differs', read: divergence },
+    { label: 'applied-beyond-release', read: beyond },
+    { label: 'live-version-unproven', read: unproven },
+    { label: 'asset-invalid', read: LIVE_SCHEMA_READ, assetBytes: invalidAsset },
+    { label: 'reader failure exit 6', read: LIVE_SCHEMA_READ, probes: [verifyTask(6)] },
+    // The same owed boundary on a hand dispatch: the read-only gate refuses and
+    // names the migrate dispatch, and this run launches nothing.
+    { label: 'manual dispatch', read: OWED_SCHEMA_READ, env: env() },
+  ];
+  for (const entry of cases) {
+    const { io, calls, oneShots } = fakeIo();
+    const schema = gatedSchema([entry.read], { probes: entry.probes, assetBytes: entry.assetBytes });
+    let synthesized = 0;
+    await assert.rejects(deploy({ env: entry.env ?? chainEnv(), release, io, schemaGate: schema.gate,
+      synthesize: async () => { synthesized += 1; return SYNTHESIZED; }, health: HEALTH, bake: BAKE }),
+    (error) => error instanceof SchemaBoundaryError, entry.label);
+    assert.equal(oneShots.length, 0, `${entry.label}: no migration task`);
+    assert.equal(synthesized, 0, `${entry.label}: no synthesis`);
+    assert.equal(calls.some((call) => call.key === 'cdk/deploy'), false, `${entry.label}: no change set`);
+    assert.equal(schema.calls.length, 1, `${entry.label}: one boundary read, no re-read`);
+  }
+});
+
+test('a failed migration task ends the run before synthesis and the summary states what ran', async () => {
+  await withSummary(async (summary) => {
+    const failure = new Error('One-shot execution failed; preserve task resources and inspect redacted run evidence');
+    const { io, calls, oneShots } = fakeIo({ oneShotError: failure });
+    const schema = gatedSchema([OWED_SCHEMA_READ, LIVE_SCHEMA_READ]);
+    let synthesized = 0;
+    await assert.rejects(deploy({ env: chainEnv({ GITHUB_STEP_SUMMARY: summary }), release, io,
+      schemaGate: schema.gate, synthesize: async () => { synthesized += 1; return SYNTHESIZED; },
+      health: HEALTH, bake: BAKE }), /One-shot execution failed/);
+    assert.deepEqual(oneShots, [{ role: 'migrate', revision: { digest: IMAGE_DIGEST, commit: SERVICE_SHA } }]);
+    assert.equal(schema.calls.length, 1, 'a failed migration adds no re-read');
+    assert.equal(synthesized, 0, 'no synthesis after a failed migration');
+    assert.equal(calls.some((call) => call.key === 'cdk/deploy'), false, 'no change set');
+    const text = await readFile(summary, 'utf8');
+    assert.match(text, /beta-anywear-migrate task ran in this run/);
+    assert.match(text, /applied journal may have advanced/);
+    assert.match(text, /no change set exists/);
+    assert.match(text, /beta-anywear-migrate\/OneShot\/<task-id>/);
+  });
+});
+
+test('a re-read that still refuses ends the run before synthesis with the stage-aware message and summary', async () => {
+  await withSummary(async (summary) => {
+    const { io, calls, oneShots } = fakeIo();
+    const schema = gatedSchema([OWED_SCHEMA_READ, OWED_SCHEMA_READ]);
+    let synthesized = 0;
+    let raised;
+    await assert.rejects(deploy({ env: chainEnv({ GITHUB_STEP_SUMMARY: summary }), release, io,
+      schemaGate: schema.gate, synthesize: async () => { synthesized += 1; return SYNTHESIZED; },
+      health: HEALTH, bake: BAKE }), (error) => { raised = error; return error instanceof SchemaBoundaryError; });
+    assert.equal(raised.reason, 'below-minimum-version');
+    assert.equal(schema.calls.length, 2);
+    assert.equal(schema.calls[1].stage, SCHEMA_GATE_STAGE_AFTER_CARRY_FORWARD);
+    assert.match(raised.message, /the beta-anywear-migrate task ran in this run/);
+    assert.match(raised.message, /the applied journal may have advanced/);
+    assert.match(raised.message, /no change set exists/);
+    assert.equal(raised.message.includes('nothing was synthesised or changed'), false,
+      'the re-read does not claim nothing ran');
+    assert.deepEqual(oneShots, [{ role: 'migrate', revision: { digest: IMAGE_DIGEST, commit: SERVICE_SHA } }]);
+    assert.equal(synthesized, 0, 'no synthesis after a still-refusing re-read');
+    assert.equal(calls.some((call) => call.key === 'cdk/deploy'), false, 'no change set');
+    const text = await readFile(summary, 'utf8');
+    assert.match(text, /beta-anywear-migrate task ran in this run/);
+    assert.match(text, /applied journal may have advanced/);
+    assert.match(text, /no change set exists/);
+    assert.match(text, /beta-anywear-migrate\/OneShot\/<task-id>/);
+  });
+});
+
+test('a stopped Beta refuses the carry-forward before launch and the summary never claims the task ran', async () => {
+  await withSummary(async (summary) => {
+    const { io, calls, oneShots } = fakeIo({ egressStack: null });
+    const schema = gatedSchema([OWED_SCHEMA_READ]);
+    let synthesized = 0;
+    await assert.rejects(deploy({ env: chainEnv({ GITHUB_STEP_SUMMARY: summary }), release, io,
+      schemaGate: schema.gate, synthesize: async () => { synthesized += 1; return SYNTHESIZED; },
+      health: HEALTH, bake: BAKE }),
+    /migrate requires AnyWearEgressStack-beta; Beta is stopped, run its start sequence/);
+    assert.equal(oneShots.length, 0, 'the stack precondition refuses before the task is registered');
+    assert.equal(schema.calls.length, 1);
+    assert.equal(synthesized, 0);
+    assert.equal(calls.some((call) => call.key === 'cdk/deploy'), false);
+    const text = await readFile(summary, 'utf8');
+    assert.match(text, /^The schema carry-forward refused before any beta-anywear-migrate task was registered/m);
+    assert.equal(text.includes('task ran in this run'), false, 'the summary must not claim a task ran');
+    assert.match(text, /no change set exists/);
+  });
+});
+
+// Issue #421: the admission predicate itself. It is the exact four-part rule: the
+// operation, the entry event, the gate's own error with at least one violation, and
+// a validated asset. It is exercised end to end by the cases above and pinned here.
+test('the carry-forward predicate admits only the deploy chain\'s owed, asset-valid refusal', () => {
+  const violated = (reasons) => reasons.map((reason) => ({ reason, expected: 'both sides', observed: 'both sides' }));
+  const admitted = { ...env(), DELIVERY_TRIGGER: 'deploy' };
+  const owed = new SchemaBoundaryError('below-minimum-version', 'the owed boundary',
+    violated(['below-minimum-version', 'below-minimum-migration-count']),
+    { asset_valid: true, owed_migrations: OWED_MIGRATION_IDS });
+  assert.equal(schemaCarryForwardAdmitted(owed, admitted), true);
+  // Every other entry event, every other operation and an absent trigger refuse.
+  assert.equal(schemaCarryForwardAdmitted(owed, { ...admitted, DELIVERY_TRIGGER: 'manual' }), false);
+  assert.equal(schemaCarryForwardAdmitted(owed, { ...admitted, DELIVERY_TRIGGER: 'publish' }), false);
+  assert.equal(schemaCarryForwardAdmitted(owed, { ...admitted, DELIVERY_TRIGGER: undefined }), false);
+  assert.equal(schemaCarryForwardAdmitted(owed, { ...admitted, INFRA_OPERATION: 'migrate' }), false);
+  // An unvalidated asset, no violation, another reason and a non-gate error refuse.
+  assert.equal(schemaCarryForwardAdmitted(new SchemaBoundaryError('below-minimum-version', 'x',
+    violated(['below-minimum-version']), { asset_valid: false }), admitted), false);
+  assert.equal(schemaCarryForwardAdmitted(new SchemaBoundaryError('below-minimum-version', 'x', [], {
+    asset_valid: true }), admitted), false);
+  for (const reason of ['journal-entry-differs', 'applied-beyond-release', 'live-version-unproven',
+    'asset-invalid', 'reader-failed', 'reader-unavailable']) {
+    assert.equal(schemaCarryForwardAdmitted(new SchemaBoundaryError(reason, 'x', violated([reason]),
+      { asset_valid: true }), admitted), false, reason);
+  }
+  assert.equal(schemaCarryForwardAdmitted(new Error('not the gate'), admitted), false);
+});
+
+test('the runOperation deploy-runtime branch wires the shared release migration helper', async () => {
+  // The wiring is a real risk: a production branch that forgot to pass the helper
+  // would silently skip the migration. This drives `runOperation` itself, with only
+  // the gate's transport injected, and observes the one-shot launch.
+  const { io, calls, oneShots } = fakeIo();
+  const schema = gatedSchema([OWED_SCHEMA_READ, LIVE_SCHEMA_READ]);
+  const createIo = async (_environment, { changedStacks }) => { io.changedStacks = changedStacks; return io; };
+  await runOperation(operationEnv({ DELIVERY_TRIGGER: 'deploy',
+    DISPATCHED_BY: 'https://github.com/anywear-ai/AnyWear-Service/actions/runs/123' }), {
+    createIo,
+    deployRuntimeDependencies: { schemaGate: schema.gate, synthesize: async () => SYNTHESIZED,
+      health: HEALTH, bake: BAKE },
+  });
+  assert.deepEqual(oneShots, [{ role: 'migrate', revision: { digest: IMAGE_DIGEST, commit: SERVICE_SHA } }],
+    'the deploy-runtime branch launches the release migration');
+  assert.equal(schema.calls.length, 2, 'the boundary is read twice through the real branch');
+  assert.ok(calls.some((call) => call.key === 'cdk/deploy'), 'the change set is created after the re-read');
+});
+
 
 test('a converged stack records an empty change set, executes nothing and returns the deployed identity', async () => {
   const { io, calls } = fakeIo({ changeSet: { Status: 'FAILED',
