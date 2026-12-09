@@ -33,11 +33,11 @@ on:
       # The deploy chain's context (#226) and the Client publication chain's (#344).
       # Only `deploy-runtime` accepts `deploy` and only `publish-client` accepts
       # `publish`; both accept the `manual` default with no run URL. No value names the
-      # release chain: a version tag proves a qualification record and changes nothing
+      # release chain: a version tag asserts the sealed artifact and changes nothing
       # in Beta, so the chain has no dispatch value and a tag-shaped dispatch is
       # rejected at the dispatch layer.
       delivery_trigger:
-        description: "Entry event; deploy (the Service deploy chain) for deploy-runtime, publish (the Client publication chain) for publish-client, or manual. No value names the release chain: a version tag proves a qualification record and changes nothing in Beta, so the chain has no dispatch value and a tag-shaped dispatch is rejected at the dispatch layer"
+        description: "Entry event; deploy (the Service deploy chain) for deploy-runtime, publish (the Client publication chain) for publish-client, or manual. No value names the release chain: a version tag asserts the sealed artifact and changes nothing in Beta, so the chain has no dispatch value and a tag-shaped dispatch is rejected at the dispatch layer"
         type: choice
         options: [deploy, manual, publish]
         default: manual
@@ -422,6 +422,13 @@ jobs:
   # gate run leaves the deployment's (or publication's) own success standing.
   # `delivery_trigger=manual` dispatches a `smoke` and takes no hold. The dispatch step
   # precedes the observation and the observation is the job's last step.
+  #
+  # #416: for `delivery_trigger=deploy` the job first reads the live agent identity
+  # (`GET <AGENT_URL>/chat/health`) with no credential, dispatches the `full` run
+  # whose name states `service=<sha> agent=<sha>`, and then requires that name to
+  # state exactly the pair it dispatched. A refused pair is recorded `failed` with
+  # the refusal text and exits non-zero, so the hold turns red while the deployment's
+  # own conclusion is untouched.
   e2e-hold:
     needs: deploy
     if: success() && (inputs.operation == 'deploy-runtime' || inputs.operation == 'publish-client')
@@ -429,6 +436,14 @@ jobs:
     timeout-minutes: 65
     permissions:
       contents: read
+    # #416: the Beta edge that serves both the Service API and the agent's `/chat/*`
+    # routes — the same origin as AnyWear-E2E's `E2E_SERVICE_URL` constant. The agent
+    # shares that CloudFront distribution and the Runtime stack's listener rule; if
+    # the distribution is ever recreated, this constant moves with the E2E constant
+    # in the same reviewed change. It is a reviewed literal, not an environment
+    # value, because this job declares no `environment`.
+    env:
+      AGENT_URL: 'https://d1pfqujqt29n11.cloudfront.net'
     # ADR 0033 §7's "job output": the one `passed`/`failed`/`unobserved`
     # outcome this run records, readable from the workflow run without opening the
     # step summary.
@@ -445,6 +460,17 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      # #416: the agent half of the qualification pair. The read is credential-free —
+      # one public `GET <AGENT_URL>/chat/health`, no token, no environment, no AWS —
+      # and it precedes the App-token mint, so a 503, a timeout, bad JSON or a
+      # malformed identity fails the hold before any credential exists and before any
+      # gate run is dispatched. The automatic chain never degrades to a Service-only
+      # run: when the pair cannot be named, nothing is dispatched.
+      - name: Read the live agent identity
+        id: agent-identity
+        if: env.INFRA_OPERATION == 'deploy-runtime' && env.DELIVERY_TRIGGER == 'deploy'
+        shell: bash
+        run: node scripts/e2e-agent-identity.mjs
       - name: Create the AnyWear-E2E gate dispatch token
         id: app
         uses: actions/create-github-app-token@v3
@@ -467,6 +493,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          # #416: the frozen live-agent revision the pair names. The job-level
+          # `AGENT_COMMIT` is the `deploy-agent` artifact input, which is empty on
+          # this operation; the step value is the identity this hold read.
+          AGENT_COMMIT: ${{ steps.agent-identity.outputs.agent_commit }}
+          AGENT_IMAGE_DIGEST: ${{ steps.agent-identity.outputs.agent_image_digest }}
         run: node scripts/e2e-dispatch.mjs
       # #338: the observation is the job's last step and runs even when an earlier
       # step failed, so every hold that ran leaves exactly one outcome. It records
@@ -474,7 +505,10 @@ jobs:
       # submitted (the job is already red from the step that failed); a dispatched
       # run it cannot read records `unobserved` and fails the job; a terminal
       # non-success run, the 55-minute ceiling and `passed` record their one
-      # outcome and exit zero. Its `outcome` is the job output above.
+      # outcome and exit zero. #416: a green run whose name states another pair (or
+      # an unknown shape) records the refusal text as one `failed` outcome and exits
+      # non-zero, so the hold turns red while the deployment's own conclusion stands.
+      # Its `outcome` is the job output above.
       - name: Observe the dispatched gate run and record its one outcome
         id: observe
         if: always() && (env.INFRA_OPERATION == 'deploy-runtime' && env.DELIVERY_TRIGGER == 'deploy' || env.INFRA_OPERATION == 'publish-client' && env.DELIVERY_TRIGGER == 'publish')
@@ -484,4 +518,6 @@ jobs:
           E2E_RUN_ID: ${{ steps.dispatch.outputs.run_id }}
           E2E_RUN_URL: ${{ steps.dispatch.outputs.run_url }}
           E2E_RECEIPT: ${{ steps.dispatch.outputs.receipt }}
+          # #416: the agent revision the outcome line names beside the Service one.
+          AGENT_COMMIT: ${{ steps.agent-identity.outputs.agent_commit }}
         run: node scripts/e2e-observe.mjs

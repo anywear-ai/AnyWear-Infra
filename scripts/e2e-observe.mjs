@@ -1,5 +1,6 @@
 import { pathToFileURL } from 'node:url';
-import { observeGateRun, recordGateOutcome, RUN_READ_ATTEMPTS,
+import { SHA } from './lib/json-contract.mjs';
+import { dispatchedPair, observeGateRun, recordGateOutcome, RUN_READ_ATTEMPTS,
   runReadWaits } from './e2e-dispatch.mjs';
 
 // #338/#354: the deploy chain's hold recorder. It is the `e2e-hold` job's last
@@ -18,6 +19,13 @@ import { observeGateRun, recordGateOutcome, RUN_READ_ATTEMPTS,
 // The record names the run when one was recorded, the reads it made, the wait
 // schedule's total and the dispatch receipt, so a reader can tell a slow-visible
 // run from a lost one.
+//
+// #416: for the deploy chain's Runtime deployment the record also carries the
+// qualification pair. The expected pair is derived from the same inputs the
+// dispatch used, and a green run whose name states any other pair — or a shape this
+// reader does not know — is recorded `failed` with the refusal text as its one
+// outcome line and exits non-zero. The `deploy` job's own conclusion is untouched:
+// a refused hold is a red hold job, not a failed deployment.
 const WAITS_MS = runReadWaits().reduce((total, milliseconds) => total + milliseconds, 0);
 const READ_FAILURES = Object.freeze(['not-readable', 'read-failed', 'id-mismatch', 'deadline-reached']);
 const readFailureOf = error => (READ_FAILURES.includes(error?.code) ? error.code : 'read-failed');
@@ -36,7 +44,16 @@ export async function runGateObservation(
     ? env.SERVICE_ARTIFACT_TAG.slice('service-artifacts-'.length) : undefined;
   const serviceCommit = [env.SERVICE_COMMIT, taggedCommit]
     .find(value => typeof value === 'string' && value !== '');
-  const tuple = serviceCommit === undefined ? {} : { service_commit: serviceCommit };
+  // #416: the outcome line names the agent half of the pair when this deployment
+  // dispatched one. The scheduled entry's own `full` run carries the same value and
+  // takes no pair assertion, so it is read from the environment rather than only
+  // from `dispatchedPair`.
+  const agentCommit = typeof env.AGENT_COMMIT === 'string' && SHA.test(env.AGENT_COMMIT)
+    ? env.AGENT_COMMIT : undefined;
+  const tuple = {
+    ...(serviceCommit === undefined ? {} : { service_commit: serviceCommit }),
+    ...(agentCommit === undefined ? {} : { agent_commit: agentCommit }),
+  };
   const recordedRun = {};
   const numericRunId = Number(runId);
   if (Number.isSafeInteger(numericRunId) && numericRunId > 0) recordedRun.run_id = numericRunId;
@@ -62,9 +79,24 @@ export async function runGateObservation(
       reason: 'no dispatched run could be identified, so no gate verdict was recorded', ...tuple } });
     return 1;
   }
+  // #416: the pair this deployment dispatched, derived from the same inputs
+  // `gatePayload` builds the dispatch from, so the expectation and the assertion
+  // cannot diverge. Only the deploy chain's Runtime row names a pair; a manual
+  // Runtime deployment and every Client publication dispatch a `smoke` and assert
+  // none. A deployment that says it dispatched a pair but cannot state it is
+  // refused here, before the run name is trusted.
+  let expectedPair;
+  try {
+    expectedPair = dispatchedPair(env);
+  } catch (error) {
+    await recordGateOutcome({ env, out, result: { outcome: 'failed', ...recordedRun, ...receiptField,
+      reason: 'the qualification pair this deployment dispatched could not be derived from its inputs'
+        + ` (${firstLine(error?.message ?? error)}), so the dispatched run's name cannot be checked`, ...tuple } });
+    return 1;
+  }
   let result;
   try {
-    result = await observeGateRun({ env, run, wait, out, now, runId, runUrl });
+    result = await observeGateRun({ env, run, wait, out, now, runId, runUrl, expectedPair });
   } catch (error) {
     await recordGateOutcome({ env, out, result: { outcome: 'unobserved', ...recordedRun, ...receiptField,
       reads: Number.isSafeInteger(error?.reads) ? error.reads : 0,
@@ -77,7 +109,9 @@ export async function runGateObservation(
     return 1;
   }
   await recordGateOutcome({ env, out, result: { ...result, ...receiptField, ...tuple } });
-  return 0;
+  // #416: a refused pair is recorded `failed` and exits non-zero, so the hold job
+  // turns red while the deployment's own `deploy` job conclusion is untouched.
+  return result.refused === true ? 1 : 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

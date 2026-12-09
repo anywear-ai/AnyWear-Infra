@@ -309,10 +309,33 @@ test('[c1] the E2E gate hold is credential-free, single-token and observes last'
   // #338: the dispatch precedes the observation and nothing follows the observation.
   const dispatchIndex = hold.steps.findIndex(step => step.run === 'node scripts/e2e-dispatch.mjs');
   const observationIndex = hold.steps.findIndex(step => step.run === 'node scripts/e2e-observe.mjs');
+
+  // #416: the live agent identity read is credential-free and precedes both the
+  // App-token mint and the dispatch, so a 503 or a malformed identity fails the hold
+  // before any token exists and before any gate run is dispatched. It carries no
+  // token and no AWS credential of its own; AGENT_URL is the job's reviewed literal.
+  const identityIndex = hold.steps.findIndex(step => step.run === 'node scripts/e2e-agent-identity.mjs');
+  assert.ok(identityIndex > 0, 'the hold reads the live agent identity');
+  const identity = hold.steps[identityIndex];
+  assert.equal(identity.name, 'Read the live agent identity');
+  assert.equal(identity.id, 'agent-identity');
+  assert.equal(identity.if, "env.INFRA_OPERATION == 'deploy-runtime' && env.DELIVERY_TRIGGER == 'deploy'",
+    'only the automatic deploy chain reads the pair');
+  assert.equal(Object.hasOwn(identity, 'env'), false, 'the identity step carries no token, environment or credential');
+  assert.equal(Object.hasOwn(identity, 'uses'), false);
+  assert.equal(hold.env.AGENT_URL, 'https://d1pfqujqt29n11.cloudfront.net',
+    'AGENT_URL is the reviewed Beta edge shared with AnyWear-E2E');
+  assert.equal(identityIndex, hold.steps.indexOf(token) - 1, 'the read immediately precedes the App-token mint');
+  assert.ok(identityIndex < dispatchIndex, 'the read precedes the dispatch');
+
   assert.ok(dispatchIndex > 0, 'the hold dispatches the qualification');
   assert.ok(observationIndex > dispatchIndex, 'the dispatch step precedes the observation step');
   assert.equal(observationIndex, hold.steps.length - 1, 'nothing runs after the observation');
   assert.equal(hold.steps[dispatchIndex].id, 'dispatch', 'the dispatch exposes the created run as a step output');
+  assert.equal(hold.steps[dispatchIndex].env.AGENT_COMMIT,
+    '${{ steps.agent-identity.outputs.agent_commit }}', 'the dispatch names the live agent commit');
+  assert.equal(hold.steps[dispatchIndex].env.AGENT_IMAGE_DIGEST,
+    '${{ steps.agent-identity.outputs.agent_image_digest }}', 'the dispatch names the live agent image digest');
   const observation = hold.steps[observationIndex];
   // #344: the observation must also run for the Client publication, whose hold is
   // `delivery_trigger=publish`; a manual dispatch of either operation takes none.
@@ -323,6 +346,8 @@ test('[c1] the E2E gate hold is credential-free, single-token and observes last'
   assert.equal(observation.env.GH_TOKEN, '${{ steps.app.outputs.token }}');
   assert.equal(observation.env.E2E_RUN_ID, '${{ steps.dispatch.outputs.run_id }}');
   assert.equal(observation.env.E2E_RUN_URL, '${{ steps.dispatch.outputs.run_url }}');
+  assert.equal(observation.env.AGENT_COMMIT, '${{ steps.agent-identity.outputs.agent_commit }}',
+    'the outcome line names the agent commit the hold read');
   assert.equal(observation.id, 'observe', 'the observation exposes the outcome as a step output');
   assert.deepEqual(hold.outputs, { outcome: '${{ steps.observe.outputs.outcome }}' },
     'the job publishes exactly the observation step\'s outcome: ADR 0033 §7\'s job output');
@@ -592,6 +617,17 @@ test('[c1] schedule.yml is a two-job, credential-free hold with the fixed job na
     assert.equal(inputs[name].default, '', name);
     assert.equal(inputs[name].required, undefined, name);
   }
+  // #416: the optional agent triple is a `full`-only dispatch input, forwarded to
+  // the validator and the dispatch; the observation names the agent commit so the
+  // recorded outcome can carry the pair.
+  for (const name of ['expected_agent_commit', 'expected_agent_image_digest', 'agent_url']) {
+    assert.equal(inputs[name].type, 'string', name);
+    assert.equal(inputs[name].default, '', name);
+    assert.equal(inputs[name].required, undefined, name);
+  }
+  assert.equal(schedule.env.EXPECTED_AGENT_COMMIT, '${{ inputs.expected_agent_commit }}');
+  assert.equal(schedule.env.EXPECTED_AGENT_IMAGE_DIGEST, '${{ inputs.expected_agent_image_digest }}');
+  assert.equal(schedule.env.AGENT_URL, '${{ inputs.agent_url }}');
   // Credential-free: no environment, no OIDC identity, no AWS credential name, and
   // no write permission. `contents: read` is the most it holds.
   assert.deepEqual(credentialJobs(schedule), []);
@@ -638,6 +674,8 @@ test('[c1] schedule.yml is a two-job, credential-free hold with the fixed job na
   assert.equal(observation.env.GH_TOKEN, '${{ steps.app.outputs.token }}');
   assert.equal(observation.env.E2E_RUN_ID, '${{ steps.dispatch.outputs.run_id }}');
   assert.equal(observation.env.E2E_RUN_URL, '${{ steps.dispatch.outputs.run_url }}');
+  assert.equal(observation.env.AGENT_COMMIT, '${{ inputs.expected_agent_commit }}',
+    'the scheduled full names the agent commit the entry dispatched');
   assert.deepEqual(hold.outputs, { outcome: '${{ steps.observe.outputs.outcome }}' });
   assert.equal(hold['timeout-minutes'], 65, 'the 65-minute job outlives the 55-minute observation ceiling');
   // The entry dispatches E2E only: it runs no writer gate of its own and launches

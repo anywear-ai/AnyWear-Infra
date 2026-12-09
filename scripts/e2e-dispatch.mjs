@@ -2,10 +2,20 @@ import { execFile } from 'node:child_process';
 import { appendFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { matches, parseJson, SHA } from './lib/json-contract.mjs';
+// #416: `e2e-admission.mjs` imports `E2E_REPOSITORY` from this module, so the
+// repository identity is initialized in a leaf module first and only then is the
+// run-name prefix read from the module that imports it back. The order of these two
+// module requests is load-bearing: `e2e-admission.mjs` reads the repository identity
+// in its own body, and `e2e-repository.mjs` has no dependency on either entry.
+import { E2E_REPOSITORY } from './lib/e2e-repository.mjs';
+import { E2E_FULL_RUN_NAME_PREFIX } from './e2e-admission.mjs';
+import { DIGEST, matches, parseJson, SHA } from './lib/json-contract.mjs';
 import { DELIVERY_TRIGGER_OPERATIONS, dispatchingRunUrl } from './lib/delivery-inputs.mjs';
 import { readCreatedRunById, RUN_READ_ATTEMPTS } from './lib/created-run-read.mjs';
 import { validateOperationInputs } from './runtime-operation.mjs';
+
+// Re-exported, never redefined: the one definition is `scripts/lib/e2e-repository.mjs`.
+export { E2E_REPOSITORY };
 
 // #354: the by-id read of the run this process just created has one
 // implementation, `scripts/lib/created-run-read.mjs`, byte-identical to the copies
@@ -38,7 +48,6 @@ export { RUN_READ_ATTEMPTS, RUN_READ_WAIT_MS, runReadWaits } from './lib/created
 // workflow renders `dispatched_by` into that name, and this run's own URL is the
 // value it sends.
 const execute = promisify(execFile);
-export const E2E_REPOSITORY = 'anywear-ai/AnyWear-E2E';
 export const E2E_WORKFLOW = 'beta-e2e.yml';
 export const E2E_REF = 'main';
 export const ACTIVE_RUN_STATUSES = Object.freeze(['queued', 'in_progress']);
@@ -51,11 +60,42 @@ const MAX_BUFFER = 10 * 1024 * 1024;
 const GH_OPTIONS = { timeout: 60_000, maxBuffer: MAX_BUFFER };
 
 /**
+ * The qualification pair this run's entry event dispatched, or `null` when the
+ * entry names none (ADR 0033 §7). Only the deploy chain's Runtime row names a pair:
+ * `deploy-runtime` with `delivery_trigger=deploy` reads the live agent identity
+ * before it dispatches (#416), freezes it into the gate payload and asserts the
+ * dispatched run's name against these same values. A manual Runtime deployment and
+ * every Client publication dispatch a `smoke` and name no member.
+ *
+ * The dispatch (`gatePayload`) and the hold's read-back of the run name both take
+ * the pair from here, so the expectation and the assertion cannot diverge. A value
+ * that cannot be named is refused, never degraded to a Service-only expectation:
+ * the automatic chain either names both revisions or dispatches nothing.
+ */
+export function dispatchedPair(env = process.env) {
+  if (env.INFRA_OPERATION !== 'deploy-runtime' || env.DELIVERY_TRIGGER !== 'deploy') return null;
+  return Object.freeze({
+    service_commit: matches(env.SERVICE_COMMIT, SHA, 'deployed Service commit'),
+    agent_commit: matches(env.AGENT_COMMIT, SHA, 'live agent commit'),
+  });
+}
+
+// The one shape each live-agent value must have before the pair can be dispatched.
+// The commit and digest are the `GET <AGENT_URL>/chat/health` fields the E2E gate compares
+// with the dispatch expectation; the URL is the endpoint it reads.
+const HTTPS_URL = /^https:\/\/[^\s]+$/;
+
+/**
  * The exact dispatch payload for this run's entry event, per ADR 0033 §7 and §8:
- * a Service merge sends `full` with `deploy-gate` and the deployed Service
- * commit; a manual Runtime deployment and every Client publication send `smoke`
- * with `deploy-smoke` and no expected commits. All carry `worker_slot_offset=0`
- * and this run's URL as `dispatched_by`.
+ * a Service merge sends `full` with `deploy-gate`, the deployed Service commit and —
+ * #416 — the live agent identity it read before the dispatch; a manual Runtime
+ * deployment and every Client publication send `smoke` with `deploy-smoke` and no
+ * expected commits. All carry `worker_slot_offset=0` and this run's URL as
+ * `dispatched_by`.
+ *
+ * The three agent keys are added only for the `deploy` trigger, so the `manual` and
+ * `publish` smoke payloads stay exactly as they were and the receiving workflow's
+ * scope rule (the agent triple is `full`-only) is matched by construction.
  */
 export function gatePayload(env = process.env) {
   if (!DELIVERY_TRIGGER_OPERATIONS.includes(env.INFRA_OPERATION)) {
@@ -72,8 +112,18 @@ export function gatePayload(env = process.env) {
     return { operation: 'smoke', trigger: 'deploy-smoke', worker_slot_offset: '0', dispatched_by: dispatchedBy };
   }
   if (env.DELIVERY_TRIGGER === 'deploy') {
-    matches(env.SERVICE_COMMIT, SHA, 'deployed Service commit');
-    return { operation: 'full', trigger: 'deploy-gate', expected_service_commit: env.SERVICE_COMMIT,
+    // #416: the pair is the dispatch expectation. The commit shapes are checked by
+    // `dispatchedPair`, and the digest and endpoint are checked here in the same
+    // fail-closed style, so the deploy chain cannot dispatch a payload whose pair
+    // cannot be named.
+    const expected = dispatchedPair(env);
+    matches(env.AGENT_IMAGE_DIGEST, DIGEST, 'live agent image digest');
+    matches(env.AGENT_URL, HTTPS_URL, 'live agent URL');
+    return { operation: 'full', trigger: 'deploy-gate',
+      expected_service_commit: expected.service_commit,
+      expected_agent_commit: expected.agent_commit,
+      expected_agent_image_digest: env.AGENT_IMAGE_DIGEST,
+      agent_url: env.AGENT_URL,
       worker_slot_offset: '0', dispatched_by: dispatchedBy };
   }
   if (env.DELIVERY_TRIGGER === 'manual') {
@@ -81,6 +131,138 @@ export function gatePayload(env = process.env) {
     return { operation: 'smoke', trigger: 'deploy-smoke', worker_slot_offset: '0', dispatched_by: dispatchedBy };
   }
   throw new Error('deploy-runtime requires delivery_trigger=deploy or manual to dispatch a gate run');
+}
+
+// #416: the dispatched gate run's name is the pair's carrier (ADR 0033 §7, ADR 0027
+// §4). The run name is a cross-repository read contract: four ` · ` segments,
+// `Beta E2E gate: <operation> · <trigger> · <third> · by <dispatcher>`, with the
+// third segment one of
+//
+//   -                      no expected Service commit (pre-change shape)
+//   <40-hex>               a Service commit only (pre-change shape)
+//   service=<sha|-> agent=<sha|->  the pair shape; `agent=-` names the Service alone
+//
+// This reader accepts exactly those shapes and refuses anything else instead of
+// guessing the nearest one: a fifth segment, a missing segment, a `service=` without
+// an `agent=` label, malformed hex, `service=- agent=<sha>` (an agent without the
+// Service it serves) and any other text are all unknown shapes. The `full` prefix is
+// imported from `e2e-admission.mjs`, which filters the repository run list on the
+// same frozen constant, so both readers share one definition of the gate's name.
+const PRE_CHANGE_SERVICE = /^[0-9a-f]{40}$/;
+const PAIR_MEMBER = /^service=([0-9a-f]{40}|-) agent=([0-9a-f]{40}|-)$/;
+
+/** A run name that does not state one of the documented shapes. */
+export class GateRunNameError extends Error {
+  constructor({ displayTitle, segment, reason }) {
+    super(reason);
+    this.name = 'GateRunNameError';
+    this.displayTitle = displayTitle;
+    this.segment = segment;
+  }
+}
+
+/** The operator-visible refusal: a dispatched run whose name is not this deployment's pair. */
+export class GateRunRefusal extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'GateRunRefusal';
+  }
+}
+
+const thirdSegmentOf = (displayTitle) => {
+  const segments = typeof displayTitle === 'string' ? displayTitle.split(' · ') : [];
+  return segments.length >= 3 ? segments[2] : String(displayTitle ?? '');
+};
+
+const unknownRunName = (displayTitle, reason) => new GateRunNameError({
+  displayTitle, segment: thirdSegmentOf(displayTitle), reason,
+});
+
+/**
+ * Parse the dispatched run's `display_title` into the shape its third segment
+ * states: `pair`, `service-only`, `pre-change-none` (no expected Service commit) or
+ * `pre-change-service` (a Service commit only). A name outside the documented
+ * grammar throws `GateRunNameError`, carrying the third segment so the refusal can
+ * quote it.
+ *
+ * `service=- agent=-` is the new shape's way of naming no member — the `smoke` and
+ * `reconcile` naming — so it parses as `pre-change-none`, exactly as the bare `-`
+ * does. `service=- agent=<sha>` is refused: an agent revision is only named as the
+ * Service it serves.
+ */
+export function parseGateRunName(displayTitle) {
+  if (typeof displayTitle !== 'string' || displayTitle === '') {
+    throw unknownRunName(displayTitle, 'the dispatched run states no run name');
+  }
+  // Only the release-gating run carries a qualification verdict, and the `full`
+  // prefix is the same one the pre-mutation admission filters on.
+  if (!displayTitle.startsWith(`${E2E_FULL_RUN_NAME_PREFIX} · `)) {
+    throw unknownRunName(displayTitle, `the run name does not start with "${E2E_FULL_RUN_NAME_PREFIX}"`);
+  }
+  const segments = displayTitle.split(' · ');
+  if (segments.length !== 4) {
+    throw unknownRunName(displayTitle, `the run name has ${segments.length} segments, not 4`);
+  }
+  const [, trigger, third, by] = segments;
+  if (trigger === '' || /\s/.test(trigger)) {
+    throw unknownRunName(displayTitle, `the run name states no trigger in its second segment ("${trigger}")`);
+  }
+  if (!/^by \S/.test(by)) {
+    throw unknownRunName(displayTitle, `the run name states no dispatcher in its fourth segment ("${by}")`);
+  }
+  if (third === '-') return Object.freeze({ shape: 'pre-change-none' });
+  if (PRE_CHANGE_SERVICE.test(third)) {
+    return Object.freeze({ shape: 'pre-change-service', service_commit: third });
+  }
+  const members = PAIR_MEMBER.exec(third);
+  if (members === null) throw unknownRunName(displayTitle, `the third segment "${third}" is not a documented shape`);
+  const [, service, agent] = members;
+  if (service === '-' && agent === '-') return Object.freeze({ shape: 'pre-change-none' });
+  if (service === '-') throw unknownRunName(displayTitle, `the third segment "${third}" names an agent without a Service`);
+  if (agent === '-') return Object.freeze({ shape: 'service-only', service_commit: service });
+  return Object.freeze({ shape: 'pair', service_commit: service, agent_commit: agent });
+}
+
+/** `service=<sha> agent=<sha>` for an expected pair; `agent=-` when no agent is named. */
+const dispatchedLabel = expected => `service=${expected?.service_commit ?? ''}`
+  + ` agent=${expected?.agent_commit ?? '-'}`;
+
+/**
+ * Assert that the dispatched run's name states exactly the pair this deployment
+ * dispatched. Returns the parsed shape or throws `GateRunRefusal` with the
+ * operator-visible refusal:
+ *
+ *   - an unknown shape names the run, its whole name, the third segment and the
+ *     dispatched pair;
+ *   - a recognized shape that states another pair (or another Service commit, or a
+ *     Service-only name when this deployment dispatched a pair) quotes the third
+ *     segment verbatim and names the dispatched pair.
+ *
+ * `expected.agent_commit` of `null`/`undefined` is the service-only expectation, so
+ * a dispatched `service=<sha> agent=-` is asserted the same way.
+ */
+export function assertRunNamesPair({ display_title: displayTitle, run_url: runUrl } = {}, expected = {}) {
+  const dispatched = dispatchedLabel(expected);
+  let parsed;
+  try {
+    parsed = parseGateRunName(displayTitle);
+  } catch (error) {
+    if (!(error instanceof GateRunNameError)) throw error;
+    const named = typeof displayTitle === 'string' ? displayTitle : String(displayTitle ?? '');
+    throw new GateRunRefusal(`Refusing the hold: the dispatched gate run ${runUrl} is named "${named}",`
+      + ` whose third segment "${error.segment}" is neither "-", a Service commit, nor`
+      + ` "service=<sha> agent=<sha>"; this deployment dispatched ${dispatched}.`);
+  }
+  const agentCommit = expected.agent_commit ?? null;
+  const statesThePair = agentCommit === null
+    ? parsed.shape === 'service-only' && parsed.service_commit === expected.service_commit
+    : parsed.shape === 'pair' && parsed.service_commit === expected.service_commit
+      && parsed.agent_commit === agentCommit;
+  if (!statesThePair) {
+    throw new GateRunRefusal(`Refusing the hold: the dispatched gate run ${runUrl} is named`
+      + ` "${thirdSegmentOf(displayTitle)}", not the pair this deployment dispatched (${dispatched}).`);
+  }
+  return parsed;
 }
 
 /**
@@ -287,11 +469,19 @@ export async function dispatchRun({ env = process.env, run = execute, out = proc
  * `dispatchRun` is called, so a failure here publishes `receipt=not_submitted`
  * itself — the only write outside `dispatchRun`'s single `finally` — and the two
  * never write together.
+ *
+ * #416: the hold's live-agent identity rides `AGENT_COMMIT`, which is also the
+ * `deploy-agent` artifact input's environment name, and `validateOperationInputs`
+ * refuses that input on every other operation. The credential-free preflight has
+ * already proved the dispatch's own operation inputs, so the hold's live read is
+ * removed from the copy validated here; `gatePayload` validates it as the
+ * qualification pair, and the deploy-agent scope rule still refuses an actual
+ * dispatch input at the preflight that reads it.
  */
 export async function dispatchGateRun({ env = process.env, ...options } = {}) {
   let payload;
   try {
-    validateOperationInputs(env);
+    validateOperationInputs({ ...env, AGENT_COMMIT: '' });
     payload = gatePayload(env);
   } catch (error) {
     await publishDispatchedRun(env, undefined, undefined, 'not_submitted');
@@ -365,9 +555,16 @@ async function failedJobNames({ run, ghEnv, runId }) {
  * Every interval read carries the deadline; a read that reaches it reports the
  * module's `deadline-reached` code, which is mapped here to the ceiling outcome
  * because the ceiling is the hold's own bound, not a broken read.
+ *
+ * #416: when `expectedPair` is supplied, a `success` conclusion is only `passed`
+ * once the run's own name states exactly that pair. A name that does not is a
+ * `failed` result with `refused: true` and the refusal text, so the recorder writes
+ * the refusal as the run's one outcome and the hold job turns red; the E2E run's
+ * own conclusion is untouched either way.
  */
 export async function observeGateRun({ env = process.env, run = execute, wait = sleep, out = process.stdout,
-  now = Date.now, runId, runUrl, ceilingMs = HOLD_CEILING_MS, intervalMs = OBSERVATION_INTERVAL_MS } = {}) {
+  now = Date.now, runId, runUrl, ceilingMs = HOLD_CEILING_MS, intervalMs = OBSERVATION_INTERVAL_MS,
+  expectedPair = null } = {}) {
   const id = observedRunId({ runId, runUrl });
   if (typeof env.GH_TOKEN !== 'string' || !env.GH_TOKEN) {
     throw new Error('A read-scoped AnyWear-E2E App token is required to observe the gate run');
@@ -397,6 +594,21 @@ export async function observeGateRun({ env = process.env, run = execute, wait = 
       const conclusion = typeof current.conclusion === 'string' && current.conclusion !== '' ? current.conclusion : 'unknown';
       if (conclusion === 'success') {
         out.write(`The gate run ${resolvedUrl} concluded success.\n`);
+        // #416: a green run is only this deployment's verdict when its name states
+        // exactly the pair this deployment dispatched. A refusal is a `failed`
+        // observation carrying the refusal text, never `unobserved` and never the
+        // raw success: the run exists and concluded, it just does not name this pair.
+        if (expectedPair !== null) {
+          try {
+            assertRunNamesPair({ display_title: current.display_title, run_url: resolvedUrl }, expectedPair);
+          } catch (error) {
+            if (!(error instanceof GateRunRefusal)) throw error;
+            out.write(`${error.message}\n`);
+            return { outcome: 'failed', run_id: id, run_url: resolvedUrl, conclusion,
+              failed_jobs: [], refused: true, refusal: error.message,
+              display_title: current.display_title };
+          }
+        }
         return { outcome: 'passed', run_id: id, run_url: resolvedUrl, conclusion, failed_jobs: [] };
       }
       const { jobs, note } = await failedJobNames({ run, ghEnv, runId: id });
@@ -434,10 +646,30 @@ export async function observeGateRun({ env = process.env, run = execute, wait = 
  * `unobserved` — the read failure plus the reads that were made and the dispatch
  * receipt. A failure to read is never reported as the ceiling and never as a
  * verdict the observation did not form.
+ *
+ * #416: a refused pair is its own line — the refusal text, verbatim — because it is
+ * the operator-visible record of why this green run is not this deployment's
+ * verdict. A passed or failed verdict names both commits when the pair is known:
+ * `for Service <S> + agent <A>`. The agent-free wording (`for Service commit <S>`)
+ * is kept for a run that names no agent.
  */
+function outcomeTuple(result) {
+  const service = typeof result.service_commit === 'string' && result.service_commit !== ''
+    ? result.service_commit : undefined;
+  const agent = typeof result.agent_commit === 'string' && result.agent_commit !== ''
+    ? result.agent_commit : undefined;
+  if (service !== undefined && agent !== undefined) return ` for Service ${service} + agent ${agent}`;
+  if (service !== undefined) return ` for Service commit ${service}`;
+  return '';
+}
+
 export function gateOutcomeLine(result) {
-  const tuple = typeof result.service_commit === 'string' && result.service_commit !== ''
-    ? ` for Service commit ${result.service_commit}` : '';
+  if (result.refused === true) {
+    return typeof result.refusal === 'string' && result.refusal !== ''
+      ? result.refusal
+      : 'Refusing the hold: the dispatched gate run name does not state the pair this deployment dispatched.';
+  }
+  const tuple = outcomeTuple(result);
   if (result.outcome === 'passed') {
     return `E2E gate passed: ${result.run_url} concluded ${result.conclusion}${tuple}.`;
   }
@@ -478,11 +710,13 @@ export function gateOutcomeLine(result) {
  * step output carries the verdict for the run. `unobserved` is an error annotation
  * because no verdict was formed and the step exits non-zero; the ceiling and the
  * unreadable job list are warnings on the step log, never errors, because the
- * deployment's own conclusion stands.
+ * deployment's own conclusion stands. #416: a refused pair is an error annotation
+ * too — the hold turned red on a run it will not accept — and its one line is the
+ * refusal text.
  */
 export async function recordGateOutcome({ env = process.env, result, out = process.stdout } = {}) {
   const line = gateOutcomeLine(result);
-  const annotation = result.outcome === 'unobserved' ? '::error::'
+  const annotation = result.outcome === 'unobserved' || result.refused === true ? '::error::'
     : result.ceiling === true || typeof result.failed_jobs_note === 'string' ? '::warning::' : '';
   out.write(`${annotation}${line}\n`);
   if (typeof env.GITHUB_STEP_SUMMARY === 'string' && env.GITHUB_STEP_SUMMARY !== '') {

@@ -257,7 +257,7 @@ except `publish-client`: `delivery_trigger` (choice
 `dispatched_by` (string, default `''`). The Service deploy chain sends
 `deploy` with its own HTTPS run URL, the Client publication chain sends `publish`
 with its run URL, and a human sends the `manual` default with no
-URL. No value names the release chain: a version tag proves a qualification record
+URL. No value names the release chain: a version tag asserts the sealed artifact
 and changes nothing in Beta, so the chain has no dispatch value and a tag-shaped
 dispatch is rejected at the dispatch layer before a run exists. The other twelve
 operations refuse a trigger that names an entry event. `release_version` does not exist: no tag reaches Infra, so the input has no
@@ -651,7 +651,7 @@ only for `add-testers`/`set-testers`, and the artifact identity only for
 admission-mode input. A hand-dispatched `deploy-runtime` leaves both context
 inputs at their defaults (`delivery_trigger=manual`, empty `dispatched_by`): the
 `deploy` value and its run URL belong to the Service deploy chain, and no value
-names the release chain: a version tag proves a qualification record and changes
+names the release chain: a version tag asserts the sealed artifact and changes
 nothing in Beta, so a tag-shaped dispatch is rejected at the dispatch layer.
 A deployment that changes a configured stack needs no separate observation
 dispatch: the run's own conclusions, the `beta` Environment deployment and the

@@ -139,7 +139,7 @@ and must not be relabeled as an Infra-produced deployment.
   accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client`
   (`publish`/`manual`) and proved in the same credential-free preflight: a chain
   event requires the dispatching run's HTTPS URL and `manual` requires no URL.
-  No value names the release chain: a version tag proves a qualification record and
+  No value names the release chain: a version tag asserts the sealed artifact and
   changes nothing in Beta, so the chain has no dispatch value and a tag-shaped
   dispatch is rejected at the dispatch layer. The other twelve operations refuse a
   trigger that names an entry event.
