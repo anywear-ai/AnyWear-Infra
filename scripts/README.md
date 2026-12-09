@@ -14,7 +14,7 @@ is the declaration a reviewer audits; the check is what keeps it true.
 
 ## Entry manifest
 
-One row per (entry, caller) pair, 27 rows over 20 entries. The file name is
+One row per (entry, caller) pair, 28 rows over 21 entries. The file name is
 relative to this directory.
 
 | Entry | Caller | Credential | Proof |
@@ -35,6 +35,7 @@ relative to this directory.
 | `production-preflight.mjs` | `workflow:.github/workflows/production.yml@promotion` | none | Resolves the reviewed Production release identity, the sealed stable release and the AnyWear-E2E `full` gate run this promotion dispatched and holds, before any Production credential; no environment, no `id-token`, and no gate artifact or verifier checkout. |
 | `promote-production.mjs` | `workflow:.github/workflows/production.yml@promotion` | none | The source blocker: fails before `npm ci`, the App token or any credential, so no activation variable can enable Production. |
 | `prove-release-bytes.mjs` | `action:.github/actions/deploy-operation/action.yml` | oidc-session | The `deploy-operation` composite's first step: re-derives the dispatch, requires the digest set to equal the operation's consumed set, hashes each travelled byte once and strictly loads the schema asset or policy before the step that requests an OIDC token. |
+| `e2e-agent-identity.mjs` | `workflow:.github/workflows/mutate.yml@e2e-hold` | none | The hold's credential-free live-agent read (#416): one `GET <AGENT_URL>/chat/health` with `Accept: application/json` and `Cache-Control: no-cache` under a 15-second timeout, freezing `agent_url`, `agent_commit` and `agent_image_digest` as step outputs. A `503`, any other status, a timeout or transport failure, bad JSON or a malformed identity fails the step before the App-token mint, so the automatic chain dispatches no service-only run and the error names the endpoint, the cause and the remedy. |
 | `e2e-admission.mjs` | `workflow:.github/workflows/mutate.yml@deploy` | oidc-session | The pre-mutation admission read: reads one page of the AnyWear-E2E repository's own run list (`/actions/runs?per_page=100`) per poll and filters it client-side on each run's `path`, `display_title` prefix and nonterminal status, waits while a `full` gate run exists, and refuses at a 30-minute budget by naming the holder's run URL and status; a failed or malformed listing never opens the gate, and the read runs before the release-byte download and the mutating composite. |
 | `e2e-dispatch.mjs` | `workflow:.github/workflows/mutate.yml@e2e-hold` | none | Dispatches the AnyWear-E2E `beta-e2e.yml` gate run with exactly one App token narrowed to AnyWear-E2E `actions: write`; no environment, no OIDC, no AWS permission. It exposes the created run's id and URL and the dispatch receipt (`created`, `not_submitted` or `acceptance_unknown`) to the observation step that follows it, which is the job's last step. |
 | `e2e-observe.mjs` | `workflow:.github/workflows/mutate.yml@e2e-hold` | none | The hold's last step: reads the dispatched E2E gate run to a terminal state under a 55-minute ceiling and records exactly one `passed`, `failed` or `unobserved` outcome in the step summary and the step output. `unobserved` means no verdict was formed — the dispatched run could not be read — so the step exits non-zero. |

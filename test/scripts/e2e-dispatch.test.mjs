@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { dispatchArguments, dispatchGateRun, FALLBACK_WAIT_MS, findDispatchedRun,
+import { assertRunNamesPair, dispatchedPair, dispatchArguments, dispatchGateRun,
+  FALLBACK_WAIT_MS, findDispatchedRun, GateRunNameError, GateRunRefusal,
   HOLD_CEILING_MS, observeGateRun, OBSERVATION_INTERVAL_MS, gateOutcomeLine,
-  gatePayload, recordGateOutcome, RUN_READ_ATTEMPTS, runReadWaits,
+  gatePayload, parseGateRunName, recordGateOutcome, RUN_READ_ATTEMPTS, runReadWaits,
   RUN_READ_WAIT_MS } from '../../scripts/e2e-dispatch.mjs';
 
 // #226: the deploy chain's qualification hop. The payloads are the two rows of the
@@ -17,6 +18,11 @@ const dispatchedBy = 'https://github.com/git-malu/AnyWear-Service/actions/runs/4
 const clientDispatchedBy = 'https://github.com/git-malu/AnyWear-Client/actions/runs/40123456790';
 const key = 'https://github.com/git-malu/AnyWear-Infra/actions/runs/77';
 const createdUrl = 'https://github.com/git-malu/AnyWear-E2E/actions/runs/4242';
+// #416: the live agent identity `e2e-agent-identity.mjs` freezes, as the step env
+// carries it into the dispatch and the observation.
+const agentCommit = 'c'.repeat(40);
+const agentImageDigest = `sha256:${'d'.repeat(64)}`;
+const agentUrl = 'https://d1pfqujqt29n11.cloudfront.net';
 const env = (overrides = {}) => ({
   GITHUB_REPOSITORY: 'git-malu/AnyWear-Infra', GITHUB_REPOSITORY_ID: '1409047265', GITHUB_REF: 'refs/heads/main',
   GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '77', GITHUB_RUN_ATTEMPT: '1',
@@ -25,6 +31,7 @@ const env = (overrides = {}) => ({
   AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1', ENABLE_BETA_MUTATION: 'true',
   INFRA_OPERATION: 'deploy-runtime', INFRA_RETENTION_PROTECTION: 'true',
   SERVICE_ARTIFACT_TAG: `service-artifacts-${serviceCommit}`, SERVICE_COMMIT: serviceCommit,
+  AGENT_COMMIT: agentCommit, AGENT_IMAGE_DIGEST: agentImageDigest, AGENT_URL: agentUrl,
   TESTER_EMAILS: '[]', DELIVERY_TRIGGER: 'manual', DISPATCHED_BY: '', GH_TOKEN: 'ghs_reviewed_token', ...overrides,
 });
 const dispatchEnv = (overrides = {}) => env(overrides);
@@ -84,16 +91,27 @@ const inputFields = args => args.reduce((fields, value) => {
   return fields;
 }, {});
 
-test('a merge dispatches full/deploy-gate and a manual deployment dispatches smoke/deploy-smoke', () => {
-  assert.deepEqual(gatePayload(dispatchEnv({ DELIVERY_TRIGGER: 'deploy', DISPATCHED_BY: dispatchedBy })), {
+test('a merge dispatches full/deploy-gate with the qualification pair and a manual deployment dispatches smoke/deploy-smoke', () => {
+  const deploy = gatePayload(dispatchEnv({ DELIVERY_TRIGGER: 'deploy', DISPATCHED_BY: dispatchedBy }));
+  assert.deepEqual(deploy, {
     operation: 'full', trigger: 'deploy-gate', expected_service_commit: serviceCommit,
+    expected_agent_commit: agentCommit, expected_agent_image_digest: agentImageDigest, agent_url: agentUrl,
     worker_slot_offset: '0', dispatched_by: key,
   });
+  // #416: the deploy payload carries exactly the three agent keys, beside the
+  // Service commit and the chain context, and nothing else.
+  assert.deepEqual(Object.keys(deploy).filter(name => name.includes('agent') || name === 'agent_url').sort(),
+    ['agent_url', 'expected_agent_commit', 'expected_agent_image_digest']);
+  assert.deepEqual(dispatchedPair(dispatchEnv({ DELIVERY_TRIGGER: 'deploy', DISPATCHED_BY: dispatchedBy })),
+    { service_commit: serviceCommit, agent_commit: agentCommit });
   const manual = gatePayload(dispatchEnv());
   assert.deepEqual(manual, { operation: 'smoke', trigger: 'deploy-smoke', worker_slot_offset: '0', dispatched_by: key });
-  // The manual row carries no expected commits at all.
+  // The manual row carries no expected commits and no agent keys at all: a manual
+  // Runtime deployment takes no pair and makes no pair assertion.
   assert.equal(Object.hasOwn(manual, 'expected_service_commit'), false);
   assert.equal(Object.hasOwn(manual, 'expected_client_commit'), false);
+  assert.deepEqual(Object.keys(manual).filter(name => name.includes('agent') || name === 'agent_url'), []);
+  assert.equal(dispatchedPair(dispatchEnv()), null);
   // Only the two operations that carry chain context dispatch.
   assert.throws(() => gatePayload(dispatchEnv({ INFRA_OPERATION: 'migrate', DELIVERY_TRIGGER: 'manual' })),
     /Only deploy-runtime and publish-client dispatches a gate run/);
@@ -101,6 +119,34 @@ test('a merge dispatches full/deploy-gate and a manual deployment dispatches smo
   // it, and the payload refuses to build without it.
   assert.throws(() => gatePayload(dispatchEnv({ DELIVERY_TRIGGER: 'deploy', DISPATCHED_BY: dispatchedBy,
     SERVICE_COMMIT: undefined })), /deployed Service commit/);
+});
+
+// #416: the pair is the dispatch expectation, so a value that cannot be named is
+// refused before any dispatch instead of being degraded to a service-only run.
+test('a missing or malformed agent identity refuses the deploy payload', () => {
+  const deployEnv = overrides => dispatchEnv({ DELIVERY_TRIGGER: 'deploy', DISPATCHED_BY: dispatchedBy, ...overrides });
+  for (const [name, overrides, pattern] of [
+    ['AGENT_COMMIT', { AGENT_COMMIT: undefined }, /live agent commit/],
+    ['AGENT_COMMIT short', { AGENT_COMMIT: agentCommit.slice(1) }, /live agent commit/],
+    ['AGENT_COMMIT uppercase', { AGENT_COMMIT: agentCommit.toUpperCase() }, /live agent commit/],
+    ['AGENT_IMAGE_DIGEST', { AGENT_IMAGE_DIGEST: undefined }, /live agent image digest/],
+    ['AGENT_IMAGE_DIGEST algorithm', { AGENT_IMAGE_DIGEST: `md5:${'d'.repeat(64)}` }, /live agent image digest/],
+    ['AGENT_IMAGE_DIGEST length', { AGENT_IMAGE_DIGEST: `sha256:${'d'.repeat(63)}` }, /live agent image digest/],
+    ['AGENT_URL', { AGENT_URL: undefined }, /live agent URL/],
+    ['AGENT_URL not https', { AGENT_URL: 'http://d1pfqujqt29n11.cloudfront.net' }, /live agent URL/],
+    ['AGENT_URL empty', { AGENT_URL: '' }, /live agent URL/],
+  ]) {
+    assert.throws(() => gatePayload(deployEnv(overrides)), pattern, name);
+  }
+  // A payload that cannot name its pair writes only the refusal receipt and makes
+  // no GitHub call, so nothing is dispatched with a guessed agent.
+  return withOutputFiles(async ({ output }) => {
+    const gh = fakeGh();
+    await assert.rejects(dispatchGateRun({ env: dispatchEnv({ DELIVERY_TRIGGER: 'deploy', DISPATCHED_BY: dispatchedBy,
+      GITHUB_OUTPUT: output, AGENT_COMMIT: '' }), run: gh.run, out: gh.out }), /live agent commit/);
+    assert.deepEqual(gh.calls, [], 'the deployment makes no request when its pair cannot be named');
+    assert.equal(await readFile(output, 'utf8'), 'receipt=not_submitted\n');
+  });
 });
 
 // #344: the Client publication dispatches the post-publication `smoke` inside its
@@ -114,6 +160,9 @@ test('a Client publication dispatches smoke/deploy-smoke and nothing else', () =
   assert.deepEqual(payload, { operation: 'smoke', trigger: 'deploy-smoke', worker_slot_offset: '0', dispatched_by: key });
   assert.equal(Object.hasOwn(payload, 'expected_service_commit'), false,
     'a publication seals no qualification record, so it names no expected commit');
+  // #416: a publication also names no agent — the smoke assertion is skipped.
+  assert.deepEqual(Object.keys(payload).filter(name => name.includes('agent') || name === 'agent_url'), []);
+  assert.equal(dispatchedPair(publishEnv()), null);
   // A manual publication keeps the same no-wait shape.
   assert.deepEqual(gatePayload(publishEnv({ DELIVERY_TRIGGER: 'manual', DISPATCHED_BY: '' })), payload);
   // The deploy chain's event belongs to the Runtime deployment, not to a publication.
@@ -246,6 +295,112 @@ test('the dispatch arguments carry exactly the payload inputs and the verbatim k
   // A run name only matches when it carries the whole key.
   assert.equal(findDispatchedRun([{ display_title: `by ${dispatchedBy}` }], key), undefined);
   assert.deepEqual(findDispatchedRun([{ display_title: runName(), html_url: createdUrl }], key).html_url, createdUrl);
+});
+
+// #416: the dispatched run's name is the qualification pair's carrier. The parser
+// accepts exactly the documented third-segment shapes; the assertion refuses a green
+// run whose name is not the pair this deployment dispatched.
+const gateRunName = third => `Beta E2E gate: full · deploy-gate · ${third} · by ${key}`;
+const otherService = 'e'.repeat(40);
+const otherAgent = 'f'.repeat(40);
+const pairRefusal = (segment, dispatched) => `Refusing the hold: the dispatched gate run ${createdUrl}`
+  + ` is named "${segment}", not the pair this deployment dispatched (${dispatched}).`;
+const unknownRefusal = (title, segment, dispatched) => `Refusing the hold: the dispatched gate run ${createdUrl}`
+  + ` is named "${title}", whose third segment "${segment}" is neither "-", a Service commit,`
+  + ` nor "service=<sha> agent=<sha>"; this deployment dispatched ${dispatched}.`;
+
+test('the run-name parser accepts exactly the documented third-segment shapes', () => {
+  assert.deepEqual(parseGateRunName(gateRunName(`service=${serviceCommit} agent=${agentCommit}`)),
+    { shape: 'pair', service_commit: serviceCommit, agent_commit: agentCommit });
+  assert.deepEqual(parseGateRunName(gateRunName(`service=${serviceCommit} agent=-`)),
+    { shape: 'service-only', service_commit: serviceCommit });
+  // The new shape's "names no member" form means no expected Service commit, exactly
+  // as the pre-change bare `-` does.
+  assert.deepEqual(parseGateRunName(gateRunName('-')), { shape: 'pre-change-none' });
+  assert.deepEqual(parseGateRunName(gateRunName('service=- agent=-')), { shape: 'pre-change-none' });
+  assert.deepEqual(parseGateRunName(gateRunName(serviceCommit)),
+    { shape: 'pre-change-service', service_commit: serviceCommit });
+});
+
+test('the run-name parser refuses every unknown shape instead of guessing', () => {
+  for (const [name, title, segment] of [
+    ['fifth segment', `${gateRunName(`service=${serviceCommit} agent=${agentCommit}`)} · extra`,
+      `service=${serviceCommit} agent=${agentCommit}`],
+    ['missing segment', `Beta E2E gate: full · deploy-gate · service=${serviceCommit} agent=${agentCommit}`,
+      `service=${serviceCommit} agent=${agentCommit}`],
+    ['service label without the agent label', gateRunName(`service=${serviceCommit} ${agentCommit}`),
+      `service=${serviceCommit} ${agentCommit}`],
+    ['malformed service hex', gateRunName(`service=${serviceCommit.slice(1)} agent=${agentCommit}`),
+      `service=${serviceCommit.slice(1)} agent=${agentCommit}`],
+    ['malformed agent hex', gateRunName(`service=${serviceCommit} agent=${agentCommit.toUpperCase()}`),
+      `service=${serviceCommit} agent=${agentCommit.toUpperCase()}`],
+    ['agent without the Service it serves', gateRunName(`service=- agent=${agentCommit}`),
+      `service=- agent=${agentCommit}`],
+    ['arbitrary text', gateRunName('whatever'), 'whatever'],
+    ['smoke operation', `Beta E2E gate: smoke · deploy-smoke · service=- agent=- · by ${key}`,
+      'service=- agent=-'],
+    ['no dispatcher', `Beta E2E gate: full · deploy-gate · service=${serviceCommit} agent=${agentCommit} · `,
+      `service=${serviceCommit} agent=${agentCommit}`],
+  ]) {
+    assert.throws(() => parseGateRunName(title), error => {
+      assert.ok(error instanceof GateRunNameError, name);
+      assert.equal(error.segment, segment, name);
+      return true;
+    }, name);
+  }
+});
+
+test('a name that states the dispatched pair passes the assertion', () => {
+  const pair = { service_commit: serviceCommit, agent_commit: agentCommit };
+  assert.deepEqual(assertRunNamesPair({ display_title: gateRunName(`service=${serviceCommit} agent=${agentCommit}`),
+    run_url: createdUrl }, pair), { shape: 'pair', service_commit: serviceCommit, agent_commit: agentCommit });
+  // A dispatched `service=<sha> agent=-` is asserted the same way: the third segment
+  // must be exactly that shape and exactly that Service commit.
+  assert.deepEqual(assertRunNamesPair({ display_title: gateRunName(`service=${serviceCommit} agent=-`),
+    run_url: createdUrl }, { service_commit: serviceCommit, agent_commit: null }),
+  { shape: 'service-only', service_commit: serviceCommit });
+});
+
+test('a recognized name that states another pair is refused with both pairs named', () => {
+  const dispatched = `service=${serviceCommit} agent=${agentCommit}`;
+  const otherPair = `service=${otherService} agent=${otherAgent}`;
+  const expectedPair = { service_commit: serviceCommit, agent_commit: agentCommit };
+  const refusalOf = (title, third) => {
+    let refusal;
+    assert.throws(() => assertRunNamesPair({ display_title: title, run_url: createdUrl }, expectedPair), error => {
+      assert.ok(error instanceof GateRunRefusal, `a refusal is ${error?.name ?? typeof error}`);
+      refusal = error.message;
+      return true;
+    });
+    assert.equal(refusal, pairRefusal(third, dispatched));
+  };
+  refusalOf(gateRunName(otherPair), otherPair);
+  // The pre-change bare forms and the service-only name are recognized shapes: they
+  // name another pair (or another Service member), not an unknown one, so they take
+  // the second refusal text.
+  refusalOf(gateRunName(serviceCommit), serviceCommit);
+  refusalOf(gateRunName('-'), '-');
+  refusalOf(gateRunName(`service=${serviceCommit} agent=-`), `service=${serviceCommit} agent=-`);
+  refusalOf(gateRunName(`service=${otherService} agent=${agentCommit}`), `service=${otherService} agent=${agentCommit}`);
+  refusalOf(gateRunName(`service=${serviceCommit} agent=${otherAgent}`), `service=${serviceCommit} agent=${otherAgent}`);
+});
+
+test('an unknown-shaped name is refused with the first refusal text and the dispatched pair', () => {
+  const dispatched = `service=${serviceCommit} agent=${agentCommit}`;
+  const expectedPair = { service_commit: serviceCommit, agent_commit: agentCommit };
+  for (const [title, segment] of [
+    [`${gateRunName(dispatched)} · extra`, dispatched],
+    [gateRunName(`service=- agent=${agentCommit}`), `service=- agent=${agentCommit}`],
+    [gateRunName('not a pair'), 'not a pair'],
+    [`Beta E2E gate: smoke · deploy-smoke · service=- agent=- · by ${key}`, 'service=- agent=-'],
+  ]) {
+    assert.throws(() => assertRunNamesPair({ display_title: title, run_url: createdUrl }, expectedPair),
+      error => {
+        assert.ok(error instanceof GateRunRefusal);
+        assert.equal(error.message, unknownRefusal(title, segment, dispatched));
+        return true;
+      }, title);
+  }
 });
 
 // #338: the hold. The dispatched run is read to a terminal state on a fixed
@@ -487,6 +642,48 @@ test('a success run passes at its first terminal read and polling stops there', 
     'a successful run names no failed jobs and reads no job list');
 });
 
+test('a green run whose name states another pair is a refused failure, never a pass', async () => {
+  const expectedPair = { service_commit: serviceCommit, agent_commit: agentCommit };
+  const otherPair = `service=${otherService} agent=${otherAgent}`;
+  const clock = observationClock();
+  const gh = observationGh({ reads: [runState('completed', 'success', { display_title: gateRunName(otherPair) })] });
+  const sink = sinkOf();
+  const result = await observeGateRun({ env: { GH_TOKEN: 'ghs_read_only' }, run: gh.run,
+    wait: clock.wait, now: clock.now, out: sink.out, runId: 4242, expectedPair });
+  assert.equal(result.outcome, 'failed', 'a green run that names another pair is not this deployment\'s verdict');
+  assert.equal(result.refused, true);
+  assert.equal(result.conclusion, 'success', 'the run\'s own conclusion is still reported');
+  assert.equal(result.refusal, pairRefusal(otherPair, `service=${serviceCommit} agent=${agentCommit}`));
+  assert.equal(sink.text().includes(result.refusal), true, 'the refusal is printed on the way to the record');
+  assert.equal(result.outcome === 'passed', false);
+});
+
+test('a green run whose name is unknown-shaped is a refused failure', async () => {
+  const title = `${gateRunName(`service=${serviceCommit} agent=${agentCommit}`)} · extra`;
+  const expectedPair = { service_commit: serviceCommit, agent_commit: agentCommit };
+  const clock = observationClock();
+  const gh = observationGh({ reads: [runState('completed', 'success', { display_title: title })] });
+  const sink = sinkOf();
+  const result = await observeGateRun({ env: { GH_TOKEN: 'ghs_read_only' }, run: gh.run,
+    wait: clock.wait, now: clock.now, out: sink.out, runId: 4242, expectedPair });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.refused, true);
+  assert.equal(result.refusal, unknownRefusal(title, `service=${serviceCommit} agent=${agentCommit}`,
+    `service=${serviceCommit} agent=${agentCommit}`));
+});
+
+test('a green run whose name states the dispatched pair passes when the pair is asserted', async () => {
+  const expectedPair = { service_commit: serviceCommit, agent_commit: agentCommit };
+  const clock = observationClock();
+  const gh = observationGh({ reads: [runState('completed', 'success',
+    { display_title: gateRunName(`service=${serviceCommit} agent=${agentCommit}`) })] });
+  const result = await observeGateRun({ env: { GH_TOKEN: 'ghs_read_only' }, run: gh.run,
+    wait: clock.wait, now: clock.now, out: sinkOf().out, runId: 4242, expectedPair });
+  assert.equal(result.outcome, 'passed');
+  assert.equal(result.conclusion, 'success');
+  assert.equal(Object.hasOwn(result, 'refused'), false);
+});
+
 test('a failure run fails with the names of the jobs that were neither success nor skipped', async () => {
   const clock = observationClock();
   const gh = observationGh({ reads: [runState('completed', 'failure')], jobs: { jobs: [
@@ -554,6 +751,14 @@ test('a terminal non-success run whose job list cannot be read records its concl
 test('the one outcome line names the run, the conclusion and the failed jobs, or the reason none ran', () => {
   assert.equal(gateOutcomeLine({ outcome: 'passed', run_url: createdUrl, conclusion: 'success' }),
     `E2E gate passed: ${createdUrl} concluded success.`);
+  // #416: a passed run that names an agent states both commits; the agent-free
+  // wording above stays for a run that names none.
+  assert.equal(gateOutcomeLine({ outcome: 'passed', run_url: createdUrl, conclusion: 'success',
+    service_commit: serviceCommit, agent_commit: agentCommit }),
+  `E2E gate passed: ${createdUrl} concluded success for Service ${serviceCommit} + agent ${agentCommit}.`);
+  assert.equal(gateOutcomeLine({ outcome: 'passed', run_url: createdUrl, conclusion: 'success',
+    service_commit: serviceCommit }),
+  `E2E gate passed: ${createdUrl} concluded success for Service commit ${serviceCommit}.`);
   assert.equal(gateOutcomeLine({ outcome: 'failed', run_url: createdUrl, conclusion: 'failure',
     failed_jobs: ['full', 'record'] }),
   `E2E gate failed: ${createdUrl} concluded failure; failed job(s): full, record.`);
@@ -569,6 +774,12 @@ test('the one outcome line names the run, the conclusion and the failed jobs, or
       + ' so this deployment names no qualification run' }),
   'E2E gate failed: no dispatched run id or URL was recorded by the dispatch step (receipt: not_submitted),'
     + ` so this deployment names no qualification run for Service commit ${serviceCommit}.`);
+  // #416: a refused pair's one line is the refusal text, never a passed/failed
+  // sentence that the E2E run's own conclusion could be read into.
+  const refusal = pairRefusal(`service=${otherService} agent=${otherAgent}`,
+    `service=${serviceCommit} agent=${agentCommit}`);
+  assert.equal(gateOutcomeLine({ outcome: 'failed', run_url: createdUrl, conclusion: 'success',
+    refused: true, refusal, service_commit: serviceCommit, agent_commit: agentCommit }), refusal);
 });
 
 // #354: a hold that could not read the dispatched run records `unobserved`, and
@@ -622,5 +833,20 @@ test('the recorder writes exactly one summary line, the step outcome and the rig
       result: { outcome: 'failed', run_url: createdUrl, conclusion: 'failure', failed_jobs: [],
         failed_jobs_note: 'gh: HTTP 502 Bad Gateway' }, out: note.out });
     assert.equal(note.text(), `::warning::${notedLine}\n`, 'an unread job list is a warning on a known conclusion');
+
+    // #416: the refusal is recorded as exactly one `failed` outcome with the
+    // `::error::` annotation, so the hold job turns red on it.
+    const refusedSink = sinkOf();
+    const refusal = pairRefusal(`service=${otherService} agent=${otherAgent}`,
+      `service=${serviceCommit} agent=${agentCommit}`);
+    const refusedLine = await recordGateOutcome({ env: { GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output },
+      result: { outcome: 'failed', run_url: createdUrl, conclusion: 'success', refused: true, refusal },
+      out: refusedSink.out });
+    assert.equal(refusedLine, refusal, 'the refusal text is the one outcome line, verbatim');
+    assert.equal(refusedSink.text(), `::error::${refusal}\n`, 'a refused pair is an error annotation');
+    assert.equal(await readFile(summary, 'utf8'), `${line}\n${ceilingLine}\n${unobservedLine}\n${notedLine}\n${refusal}\n`,
+      'the refusal appends exactly one line');
+    assert.equal(await readFile(output, 'utf8'),
+      'outcome=failed\noutcome=failed\noutcome=unobserved\noutcome=failed\noutcome=failed\n');
   });
 });

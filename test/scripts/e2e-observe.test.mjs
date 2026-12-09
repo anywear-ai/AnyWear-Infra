@@ -249,6 +249,90 @@ test('a passed run records passed and exits zero', async () => {
   assert.equal(result.output, 'outcome=passed\n');
 });
 
+// #416: the deploy chain's Runtime hold asserts the dispatched run's name against
+// the pair the deployment dispatched. Both members come from the same inputs the
+// dispatch used, so the check cannot drift from the payload.
+const agentCommit = 'c'.repeat(40);
+const otherService = 'e'.repeat(40);
+const otherAgent = 'f'.repeat(40);
+const deployEnv = overrides => ({
+  E2E_RUN_URL: createdUrl, E2E_RECEIPT: 'created', SERVICE_COMMIT: serviceCommit,
+  AGENT_COMMIT: agentCommit, INFRA_OPERATION: 'deploy-runtime', DELIVERY_TRIGGER: 'deploy', ...overrides,
+});
+const gateRunName = third => `Beta E2E gate: full · deploy-gate · ${third} · by ${key}`;
+const key = 'https://github.com/anywear-ai/AnyWear-Infra/actions/runs/77';
+const pairRefusal = (segment, dispatched) => `Refusing the hold: the dispatched gate run ${createdUrl}`
+  + ` is named "${segment}", not the pair this deployment dispatched (${dispatched}).`;
+
+test('a green run whose name states the dispatched pair records passed with both commits', async () => {
+  const result = await observeEntry({
+    env: deployEnv(),
+    reads: [runState('completed', 'success',
+      { display_title: gateRunName(`service=${serviceCommit} agent=${agentCommit}`) })],
+  });
+  assert.equal(result.code, 0);
+  assert.equal(result.output, 'outcome=passed\n');
+  assert.equal(result.summary, `E2E gate passed: ${createdUrl} concluded success`
+    + ` for Service ${serviceCommit} + agent ${agentCommit}.\n`);
+  assert.equal(result.log.includes('::error::'), false);
+});
+
+test('a green run whose name states another pair records the refusal and exits non-zero', async () => {
+  const otherPair = `service=${otherService} agent=${otherAgent}`;
+  const result = await observeEntry({
+    env: deployEnv(),
+    reads: [runState('completed', 'success', { display_title: gateRunName(otherPair) })],
+  });
+  const refusal = pairRefusal(otherPair, `service=${serviceCommit} agent=${agentCommit}`);
+  assert.equal(result.code, 1, 'a refused hold turns the job red');
+  assert.equal(result.output, 'outcome=failed\n', 'the run\'s own success is not recorded as passed');
+  assert.equal(result.summary, `${refusal}\n`, 'the refusal text is the one outcome line');
+  assert.match(result.log, /^::error::Refusing the hold: /m, 'the refusal carries the ::error:: annotation');
+  assert.equal(result.summary.includes('E2E gate passed'), false);
+});
+
+test('a green run whose name is unknown-shaped records the first refusal and exits non-zero', async () => {
+  const title = `${gateRunName(`service=${serviceCommit} agent=${agentCommit}`)} · extra`;
+  const segment = `service=${serviceCommit} agent=${agentCommit}`;
+  const result = await observeEntry({
+    env: deployEnv(),
+    reads: [runState('completed', 'success', { display_title: title })],
+  });
+  const refusal = `Refusing the hold: the dispatched gate run ${createdUrl} is named "${title}",`
+    + ` whose third segment "${segment}" is neither "-", a Service commit, nor "service=<sha> agent=<sha>";`
+    + ` this deployment dispatched service=${serviceCommit} agent=${agentCommit}.`;
+  assert.equal(result.code, 1);
+  assert.equal(result.output, 'outcome=failed\n');
+  assert.equal(result.summary, `${refusal}\n`);
+  assert.match(result.log, /^::error::Refusing the hold: /m);
+});
+
+test('a publish-client smoke hold asserts no pair and keeps the agent-free wording', async () => {
+  const result = await observeEntry({
+    env: { E2E_RUN_URL: createdUrl, E2E_RECEIPT: 'created', SERVICE_COMMIT: '',
+      INFRA_OPERATION: 'publish-client', DELIVERY_TRIGGER: 'publish' },
+    reads: [runState('completed', 'success',
+      { display_title: `Beta E2E gate: smoke · deploy-smoke · service=- agent=- · by ${key}` })],
+  });
+  assert.equal(result.code, 0, 'a smoke dispatch carries no expectation, so its name is not asserted');
+  assert.equal(result.output, 'outcome=passed\n');
+  assert.equal(result.summary, `E2E gate passed: ${createdUrl} concluded success.\n`);
+});
+
+test('a deployment that dispatched a pair but cannot state it records failed and exits non-zero', async () => {
+  const result = await observeEntry({
+    env: deployEnv({ AGENT_COMMIT: '' }),
+    reads: [runState('completed', 'success',
+      { display_title: gateRunName(`service=${serviceCommit} agent=${agentCommit}`) })],
+  });
+  assert.equal(result.code, 1);
+  assert.equal(result.output, 'outcome=failed\n');
+  assert.deepEqual(result.calls, [], 'the run is not read when its pair cannot be derived');
+  assert.match(result.summary, /^E2E gate failed: .*qualification pair this deployment dispatched could not be derived/);
+  assert.match(result.summary, /Invalid live agent commit/);
+  assert.match(result.summary, new RegExp(`for Service commit ${serviceCommit}\\.\\n$`));
+});
+
 test('the ceiling keeps failed with a warning and exits zero', async () => {
   // The run was created 55 minutes before the observation starts, so the deadline
   // has already passed on the first read: no wait is needed to reach the ceiling.

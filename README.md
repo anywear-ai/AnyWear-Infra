@@ -163,7 +163,7 @@ validates both, like the tester payload and the Egress EIP allocation. Only
 `delivery_trigger=deploy` with the dispatching run's HTTPS URL as `dispatched_by`,
 a Client `main` push sends `delivery_trigger=publish` with the same shape, a human
 sends the `manual` default with no run URL. No value names the release chain: a
-version tag proves a qualification record and changes nothing in Beta, so the chain
+version tag asserts the sealed artifact and changes nothing in Beta, so the chain
 has no dispatch value and a tag-shaped dispatch is rejected at the dispatch layer.
 The other twelve operations refuse a trigger that names an entry event. `publish-client`
 alone requires `client_run_id`, `client_run_attempt` and `client_bundle_digest` —

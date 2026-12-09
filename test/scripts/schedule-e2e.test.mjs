@@ -11,6 +11,9 @@ import { dispatchScheduledGate, SCHEDULE_OPERATIONS, SCHEDULE_TRIGGERS,
 // the dispatch exposes the created run to the same observation the deploy chain uses.
 const serviceCommit = 'b'.repeat(40);
 const clientCommit = 'c'.repeat(40);
+const agentCommit = 'd'.repeat(40);
+const agentImageDigest = `sha256:${'e'.repeat(64)}`;
+const agentUrl = 'https://d1pfqujqt29n11.cloudfront.net';
 const key = 'https://github.com/anywear-ai/AnyWear-Infra/actions/runs/77';
 const createdUrl = 'https://github.com/anywear-ai/AnyWear-E2E/actions/runs/4242';
 const env = (overrides = {}) => ({
@@ -18,7 +21,9 @@ const env = (overrides = {}) => ({
   GITHUB_REF: 'refs/heads/main', GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '77', GITHUB_RUN_ATTEMPT: '1',
   GITHUB_EVENT_NAME: 'schedule', AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1',
   ENABLE_BETA_MUTATION: 'true', SCHEDULE_OPERATION: 'reconcile',
-  EXPECTED_SERVICE_COMMIT: '', EXPECTED_CLIENT_COMMIT: '', GH_TOKEN: 'ghs_reviewed_token', ...overrides,
+  EXPECTED_SERVICE_COMMIT: '', EXPECTED_CLIENT_COMMIT: '',
+  EXPECTED_AGENT_COMMIT: '', EXPECTED_AGENT_IMAGE_DIGEST: '', AGENT_URL: '',
+  GH_TOKEN: 'ghs_reviewed_token', ...overrides,
 });
 
 function fakeGh({ queued = [], in_progress = [], dispatchResponse, created = { id: 4242, html_url: createdUrl } } = {}) {
@@ -51,7 +56,8 @@ test('the entry validates reviewed main, the stage switch and the operation menu
   assert.deepEqual(SCHEDULE_OPERATIONS, ['reconcile', 'smoke', 'full']);
   assert.deepEqual(SCHEDULE_TRIGGERS, { reconcile: 'scheduled', smoke: 'deploy-smoke', full: 'release-gate' });
   assert.deepEqual(validateScheduleEntry(env()),
-    { operation: 'reconcile', expected_service_commit: '', expected_client_commit: '', dispatched_by: key });
+    { operation: 'reconcile', expected_service_commit: '', expected_client_commit: '',
+      expected_agent_commit: '', expected_agent_image_digest: '', agent_url: '', dispatched_by: key });
   // The nightly run reaches the entry with no inputs at all, so the workflow names
   // `reconcile`; the operation must still be one of the three.
   for (const operation of ['smoke', 'reconcile']) {
@@ -69,7 +75,8 @@ test('the entry validates reviewed main, the stage switch and the operation menu
 
 test('only full takes an expected commit, and full requires the Service commit', () => {
   assert.deepEqual(validateScheduleEntry(env({ SCHEDULE_OPERATION: 'full', EXPECTED_SERVICE_COMMIT: serviceCommit })),
-  { operation: 'full', expected_service_commit: serviceCommit, expected_client_commit: '', dispatched_by: key });
+  { operation: 'full', expected_service_commit: serviceCommit, expected_client_commit: '',
+    expected_agent_commit: '', expected_agent_image_digest: '', agent_url: '', dispatched_by: key });
   for (const bad of ['', 'b'.repeat(39), `${serviceCommit}0`, 'B'.repeat(40), ' not-a-sha ']) {
     assert.throws(() => validateScheduleEntry(env({ SCHEDULE_OPERATION: 'full', EXPECTED_SERVICE_COMMIT: bad })),
       /expected_service_commit for a full gate run/, JSON.stringify(bad));
@@ -88,6 +95,53 @@ test('only full takes an expected commit, and full requires the Service commit',
   }
 });
 
+// #416: the agent triple is a `full`-only member, given together, and it needs the
+// Service revision it serves.
+const agentTriple = (overrides = {}) => ({ EXPECTED_AGENT_COMMIT: agentCommit,
+  EXPECTED_AGENT_IMAGE_DIGEST: agentImageDigest, AGENT_URL: agentUrl, ...overrides });
+
+test('only full takes the agent triple, and the triple is given together with a Service commit', () => {
+  assert.deepEqual(validateScheduleEntry(env({ SCHEDULE_OPERATION: 'full',
+    EXPECTED_SERVICE_COMMIT: serviceCommit, ...agentTriple() })),
+  { operation: 'full', expected_service_commit: serviceCommit, expected_client_commit: '',
+    expected_agent_commit: agentCommit, expected_agent_image_digest: agentImageDigest, agent_url: agentUrl,
+    dispatched_by: key });
+  // reconcile and smoke refuse each member, given alone or together.
+  for (const operation of ['reconcile', 'smoke']) {
+    for (const overrides of [{ EXPECTED_AGENT_COMMIT: agentCommit },
+      { EXPECTED_AGENT_IMAGE_DIGEST: agentImageDigest }, { AGENT_URL: agentUrl }, agentTriple()]) {
+      assert.throws(() => validateScheduleEntry(env({ SCHEDULE_OPERATION: operation, ...overrides })),
+        /Only full accepts an expected commit or the agent inputs/, `${operation} ${JSON.stringify(overrides)}`);
+    }
+  }
+  // A partial triple is refused: an agent revision without the endpoint or the image
+  // the gate compares cannot be dispatched.
+  for (const triple of [{ EXPECTED_AGENT_COMMIT: agentCommit },
+    { EXPECTED_AGENT_IMAGE_DIGEST: agentImageDigest },
+    { AGENT_URL: agentUrl },
+    { EXPECTED_AGENT_COMMIT: agentCommit, AGENT_URL: agentUrl },
+    { EXPECTED_AGENT_COMMIT: agentCommit, EXPECTED_AGENT_IMAGE_DIGEST: agentImageDigest },
+    { EXPECTED_AGENT_IMAGE_DIGEST: agentImageDigest, AGENT_URL: agentUrl }]) {
+    assert.throws(() => validateScheduleEntry(env({ SCHEDULE_OPERATION: 'full',
+      EXPECTED_SERVICE_COMMIT: serviceCommit, ...triple })),
+    /The agent inputs are accepted together only; missing /, JSON.stringify(triple));
+  }
+  // The triple without the Service revision it serves is refused by the Service
+  // commit's own requirement, which runs first.
+  assert.throws(() => validateScheduleEntry(env({ SCHEDULE_OPERATION: 'full', ...agentTriple() })),
+    /expected_service_commit for a full gate run/);
+  // Each member keeps its shape.
+  assert.throws(() => validateScheduleEntry(env({ SCHEDULE_OPERATION: 'full',
+    EXPECTED_SERVICE_COMMIT: serviceCommit, ...agentTriple({ EXPECTED_AGENT_COMMIT: 'short' }) })),
+  /expected_agent_commit/);
+  assert.throws(() => validateScheduleEntry(env({ SCHEDULE_OPERATION: 'full',
+    EXPECTED_SERVICE_COMMIT: serviceCommit, ...agentTriple({ EXPECTED_AGENT_IMAGE_DIGEST: `sha256:${'e'.repeat(63)}` }) })),
+  /expected_agent_image_digest/);
+  assert.throws(() => validateScheduleEntry(env({ SCHEDULE_OPERATION: 'full',
+    EXPECTED_SERVICE_COMMIT: serviceCommit, ...agentTriple({ AGENT_URL: 'http://d1pfqujqt29n11.cloudfront.net' }) })),
+  /agent_url/);
+});
+
 test('each operation maps to exactly its E2E trigger and payload', () => {
   assert.deepEqual(schedulePayload(env()), { operation: 'reconcile', trigger: 'scheduled', dispatched_by: key });
   assert.deepEqual(schedulePayload(env({ SCHEDULE_OPERATION: 'smoke' })),
@@ -99,10 +153,19 @@ test('each operation maps to exactly its E2E trigger and payload', () => {
   // A full without a Client commit names only the Service one.
   assert.deepEqual(schedulePayload(env({ SCHEDULE_OPERATION: 'full', EXPECTED_SERVICE_COMMIT: serviceCommit })),
     { operation: 'full', trigger: 'release-gate', expected_service_commit: serviceCommit, dispatched_by: key });
+  // #416: a full re-gate may name the pair, and only then does the payload carry the
+  // three agent keys. A triple-less full renders `agent=-` on the gate run.
+  const withPair = schedulePayload(env({ SCHEDULE_OPERATION: 'full',
+    EXPECTED_SERVICE_COMMIT: serviceCommit, ...agentTriple() }));
+  assert.deepEqual(withPair, { operation: 'full', trigger: 'release-gate',
+    expected_service_commit: serviceCommit, expected_agent_commit: agentCommit,
+    expected_agent_image_digest: agentImageDigest, agent_url: agentUrl, dispatched_by: key });
+  assert.equal(Object.hasOwn(schedulePayload(env({ SCHEDULE_OPERATION: 'full',
+    EXPECTED_SERVICE_COMMIT: serviceCommit })), 'expected_agent_commit'), false);
   // No payload restates the worker slot offset: the E2E workflow's reviewed default
   // is `0`, which every one of these triggers requires.
   for (const payload of [schedulePayload(env()), schedulePayload(env({ SCHEDULE_OPERATION: 'smoke' })),
-    schedulePayload(env({ SCHEDULE_OPERATION: 'full', EXPECTED_SERVICE_COMMIT: serviceCommit }))]) {
+    schedulePayload(env({ SCHEDULE_OPERATION: 'full', EXPECTED_SERVICE_COMMIT: serviceCommit })), withPair]) {
     assert.equal(Object.hasOwn(payload, 'worker_slot_offset'), false);
   }
 });
