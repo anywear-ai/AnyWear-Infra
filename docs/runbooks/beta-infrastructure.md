@@ -259,7 +259,7 @@ except `publish-client`: `delivery_trigger` (choice
 with its run URL, and a human sends the `manual` default with no
 URL. No value names the release chain: a version tag asserts the sealed artifact
 and changes nothing in Beta, so the chain has no dispatch value and a tag-shaped
-dispatch is rejected at the dispatch layer before a run exists. The other twelve
+dispatch is rejected at the dispatch layer before a run exists. The other thirteen
 operations refuse a trigger that names an entry event. `release_version` does not exist: no tag reaches Infra, so the input has no
 producer and no tag-to-commit proof runs here.
 

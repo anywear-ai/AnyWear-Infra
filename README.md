@@ -165,7 +165,7 @@ a Client `main` push sends `delivery_trigger=publish` with the same shape, a hum
 sends the `manual` default with no run URL. No value names the release chain: a
 version tag asserts the sealed artifact and changes nothing in Beta, so the chain
 has no dispatch value and a tag-shaped dispatch is rejected at the dispatch layer.
-The other twelve operations refuse a trigger that names an entry event. `publish-client`
+The other thirteen operations refuse a trigger that names an entry event. `publish-client`
 alone requires `client_run_id`, `client_run_attempt` and `client_bundle_digest` —
 the Client publisher run it proves and the SHA-256 of that run's
 `dist/bundle-manifest.json` — and every other operation refuses them. There is no
