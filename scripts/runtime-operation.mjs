@@ -294,6 +294,25 @@ export async function credentialEnvironment(kind, env = process.env, purpose = '
   return { ...cleanAwsEnvironment(env), AWS_ACCESS_KEY_ID: credentials.AccessKeyId, AWS_SECRET_ACCESS_KEY: credentials.SecretAccessKey, AWS_SESSION_TOKEN: credentials.SessionToken,
     AWS_REGION: 'ap-east-1', AWS_DEFAULT_REGION: 'ap-east-1' };
 }
+// Issue #434: the refusal `oneShotProbe` throws when a launch did not yield exactly
+// one task identity. Its three states are the launcher's own identity protocol, not
+// its exit status: `run-one-shot-task.sh` exits 1 both when no task started and when
+// the container exited non-zero. The sentence names no reader reason and no exit
+// code; `launchProbe` wraps it in the gate's own `reader-failed` refusal.
+function probeLaunchRefusal(status, taskCount, definitionCount) {
+  if (taskCount === 0 && definitionCount === 0) {
+    return `the one-shot launcher ${status} before any task existed: it registered no task definition, `
+      + 'and its own stdout and stderr are in this step log above';
+  }
+  if (taskCount === 0 && definitionCount === 1) {
+    return `the one-shot launcher ${status} after it registered a task definition but before any task existed: `
+      + 'the definition is preserved, and its own stdout and stderr are in this step log above';
+  }
+  const arns = `distinct task ARN${taskCount === 1 ? '' : 's'}`;
+  const definitions = `distinct task definition${definitionCount === 1 ? '' : 's'}`;
+  return `the one-shot launcher printed ${taskCount} ${arns} and ${definitionCount} ${definitions}, `
+    + 'so no single task identity can be read; its own stdout and stderr are in this step log above';
+}
 export async function createRuntimeIo(env = process.env, { run = execute, assume = credentialEnvironment, purpose = 'operation', directory = SELECTED_RELEASE_DIRECTORY, changedStacks = [] } = {}) {
   const credentials = new Map();
   const roleEnv = async kind => {
@@ -375,7 +394,7 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
         // The script prints `Task definition:` and `Task ARN:` before it waits and
         // exits non-zero after the task fails, so its captured output is the only
         // record of the task this run left behind. Write it to the step log before
-        // the refusal, the way `oneShotProbe` preserves a failed read.
+        // the refusal, the same rule `oneShotProbe` follows for a refused launch.
         const stdout = String(error.stdout ?? '');
         const stderr = String(error.stderr ?? '');
         if (stdout) process.stdout.write(stdout);
@@ -420,6 +439,10 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
     // but *returns* the container exit code so the schema gate can decide the
     // refusal (a non-zero read is a named reader refusal, not a launcher crash). A
     // launch or identity failure still throws, as it invalidates the evidence.
+    // Issue #434: the launcher's own stdout and stderr are written to the step log
+    // before the identity is judged, and a failed launch's refusal states which
+    // launch state occurred and the launcher's own exit status, so a broken launcher
+    // is readable from the run instead of only from the gate's source.
     async oneShotProbe(role, revision, argument = '') {
       if (purpose !== 'operation') throw new Error('Qualification cannot invoke operation helpers');
       assertOneShotAllowed(env, role, argument);
@@ -428,6 +451,7 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
       await runAuthorizationPreflight({ sessions: ['runtime'], env, purpose, assume, run });
       const awsEnv = await roleEnv('runtime');
       let result;
+      let launchStatus = 'exited 0';
       try {
         result = await run('bash', ['.github/scripts/run-one-shot-task.sh', 'beta', role, revision.digest, revision.commit, argument],
           { cwd: root, env: { ...awsEnv, BASH_ENV: path.join(root, '.github/scripts/operation-hook.sh'), INFRA_REPOSITORY_DIRECTORY: root }, timeout: 4_200_000, maxBuffer: 10 * 1024 * 1024 });
@@ -435,11 +459,21 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
         // The task script exits non-zero after it prints the stopped task identity,
         // so the runner can still read and judge the actual container result.
         result = { stdout: String(error.stdout ?? ''), stderr: String(error.stderr ?? '') };
+        launchStatus = Number.isSafeInteger(error.code)
+          ? `exited ${error.code}`
+          : error.signal ? `was killed by ${error.signal}` : 'reported no exit status';
       }
-      const tasks = [...new Set([...String(result.stdout ?? '').matchAll(/^Task ARN: (arn:aws:ecs:[^\s]+)$/gm)].map(match => match[1]))];
-      const definitions = [...new Set([...String(result.stdout ?? '').matchAll(/^Task definition: (arn:aws:ecs:[^\s]+)$/gm)].map(match => match[1]))];
+      const stdout = String(result.stdout ?? '');
+      const stderr = String(result.stderr ?? '');
+      // Issue #434: write the launcher's own bytes before any judgement, so every
+      // refusal below — identity, digest or command — still records what it said and
+      // which task identity it left behind. This is the order `oneShot` already uses.
+      if (stdout) process.stdout.write(stdout);
+      if (stderr) process.stderr.write(stderr);
+      const tasks = [...new Set([...stdout.matchAll(/^Task ARN: (arn:aws:ecs:[^\s]+)$/gm)].map(match => match[1]))];
+      const definitions = [...new Set([...stdout.matchAll(/^Task definition: (arn:aws:ecs:[^\s]+)$/gm)].map(match => match[1]))];
       if (tasks.length !== 1 || definitions.length !== 1) {
-        throw new Error('One-shot probe identity missing; inspect redacted run evidence');
+        throw new Error(probeLaunchRefusal(launchStatus, tasks.length, definitions.length));
       }
       const task = (await io.aws(['ecs', 'describe-tasks', '--cluster', 'beta-anywear', '--tasks', tasks[0]])).tasks?.[0];
       const definition = (await io.aws(['ecs', 'describe-task-definition', '--task-definition', definitions[0]])).taskDefinition;
@@ -454,8 +488,6 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
         throw new Error('Actual verify command differs from the requested action');
       }
       const exitCode = Number.isSafeInteger(actualContainer.exitCode) ? actualContainer.exitCode : 'unavailable';
-      process.stdout.write(String(result.stdout ?? ''));
-      if (result.stderr) process.stderr.write(String(result.stderr));
       return { exitCode, task, definition };
     },
     async deploy(stack) {

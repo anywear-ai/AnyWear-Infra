@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRuntimeIo, validateOperationInputs, deleteOperationStack,
   resolveServiceImageDigest, runOperation, serviceImageTag } from '../../scripts/runtime-operation.mjs';
+import { SCHEMA_READER_REFUSAL_ACTIONS } from '../../scripts/lib/schema-gate.mjs';
 import { runtimeStack } from '../../scripts/lib/one-writer.mjs';
 
 const egressStack = 'AnyWearEgressStack-beta';
@@ -219,8 +220,10 @@ const verifyDefinition = (command = ['node', 'dist/verify.js', 'schema-journal']
 
 // The probe's launch surface: the preflight simulator answers allowed, the script
 // prints the two identities, and the two ECS describes return the stopped task.
-function probeIo({ exitCode = 0, scriptFailure = false, stdout, task = verifyTask(exitCode),
-  definition = verifyDefinition() } = {}) {
+// Issue #434: `stderr`, `launcherExitCode` (default 1) and `launcherSignal` are what
+// the failing launcher reports on the error `execFile` rejects with.
+function probeIo({ exitCode = 0, scriptFailure = false, stdout, stderr = '', launcherExitCode = 1,
+  launcherSignal, task = verifyTask(exitCode), definition = verifyDefinition() } = {}) {
   const calls = [];
   const assumeCalls = [];
   const run = async (command, args) => {
@@ -237,8 +240,11 @@ function probeIo({ exitCode = 0, scriptFailure = false, stdout, task = verifyTas
     }
     if (command === 'bash') {
       const printed = stdout ?? `Task ARN: ${verifyTaskArn}\nTask definition: ${verifyDefinitionArn}\n`;
-      if (scriptFailure) throw Object.assign(new Error('script exited 1'), { stdout: printed, stderr: '' });
-      return { stdout: printed, stderr: '' };
+      if (scriptFailure) {
+        throw Object.assign(new Error('script exited 1'),
+          { stdout: printed, stderr, code: launcherExitCode, signal: launcherSignal });
+      }
+      return { stdout: printed, stderr };
     }
     throw new Error(`unexpected run ${command} ${args.join(' ')}`);
   };
@@ -266,14 +272,19 @@ test('the one-shot probe returns a zero container exit from the measured task', 
 });
 
 test('the one-shot probe returns a non-zero container exit instead of throwing', async () => {
-  const surface = probeIo({ exitCode: 3, scriptFailure: true });
+  const surface = probeIo({ exitCode: 3, scriptFailure: true, stderr: 'One-shot task failed with exit code 3\n' });
   const io = await surface.io();
   // run-one-shot-task.sh exits 1 after printing the identity; the container exit
   // code is the probe result the schema gate judges as a named reader refusal (one
   // of the nine exit-coded reasons) or as the `reader-failed` residual when it
-  // names no class.
-  const result = await io.oneShotProbe('verify', revision, 'schema-journal');
+  // names no class. Issue #434: the launcher's own failure line is in the step log.
+  let result;
+  const captured = await captureStreams(async () => {
+    result = await io.oneShotProbe('verify', revision, 'schema-journal');
+  });
   assert.equal(result.exitCode, 3);
+  assert.match(captured.stdout, new RegExp(`Task ARN: ${verifyTaskArn}`));
+  assert.match(captured.stderr, /One-shot task failed with exit code 3/);
 });
 
 test('the one-shot probe refuses a wrong action, command, image or missing identity', async () => {
@@ -293,7 +304,139 @@ test('the one-shot probe refuses a wrong action, command, image or missing ident
   // A launch that prints no unique identity is a launch failure, not a result.
   const noIdentity = probeIo({ stdout: 'no identity here' });
   await assert.rejects((await noIdentity.io()).oneShotProbe('verify', revision, 'schema-journal'),
-    /One-shot probe identity missing/);
+    /the one-shot launcher exited 0 before any task existed: it registered no task definition/);
+});
+
+// Issue #434: a failed launch used to throw `One-shot probe identity missing`
+// before writing the launcher's captured streams, so the step log held nothing that
+// named the cause. The three observable launch states are the launcher's own
+// identity protocol, not its exit status: `run-one-shot-task.sh` exits 1 both when
+// no task starts and when the container exits non-zero.
+test('a failed probe launch writes the launcher\'s stdout and stderr before it refuses and names the launch class', async () => {
+  const refusal = async (surface) => {
+    const io = await surface.io();
+    let failure;
+    const captured = await captureStreams(async () => {
+      failure = await io.oneShotProbe('verify', revision, 'schema-journal')
+        .then(() => assert.fail('a launch without one unique identity must refuse'), (error) => error);
+    });
+    return { failure, captured };
+  };
+  // Class (i): the launcher aborts before it registers a task definition. The
+  // fixture's stderr is the 2026-12-08 quoting failure's own message.
+  const aborted = probeIo({ stdout: '', stderr: 'bash: line 250: last_rearmed_by: command not found\n',
+    scriptFailure: true });
+  const first = await refusal(aborted);
+  assert.equal(first.failure.message, 'the one-shot launcher exited 1 before any task existed: '
+    + 'it registered no task definition, and its own stdout and stderr are in this step log above');
+  assert.equal(first.captured.stdout, '');
+  // No prefix, label or truncation: the step log holds exactly the captured bytes.
+  assert.equal(first.captured.stdout + first.captured.stderr,
+    'bash: line 250: last_rearmed_by: command not found\n');
+  assert.equal(aborted.calls.some(([command, args]) => command === 'aws' && args[1] === 'describe-tasks'), false,
+    'the identity guard fires before any describe-tasks read');
+  // Class (ii): a task definition exists, but no task started.
+  const defined = probeIo({ stdout: `Task definition: ${verifyDefinitionArn}\n`, scriptFailure: true });
+  const second = await refusal(defined);
+  assert.equal(second.failure.message, 'the one-shot launcher exited 1 after it registered a task definition '
+    + 'but before any task existed: the definition is preserved, and its own stdout and stderr are in this step log above');
+  assert.equal(second.captured.stdout, `Task definition: ${verifyDefinitionArn}\n`);
+  assert.equal(defined.calls.some(([command, args]) => command === 'aws' && args[1] === 'describe-tasks'), false,
+    'no task is described when the launcher never started one');
+  // Class (iii): two distinct task ARNs against one task definition.
+  const otherTaskArn = `arn:aws:ecs:ap-east-1:650880818323:task/beta-anywear/${'b'.repeat(32)}`;
+  const ambiguous = probeIo({ stdout: `Task ARN: ${verifyTaskArn}\nTask ARN: ${otherTaskArn}\n`
+    + `Task definition: ${verifyDefinitionArn}\n` });
+  const third = await refusal(ambiguous);
+  assert.equal(third.failure.message, 'the one-shot launcher printed 2 distinct task ARNs and 1 distinct task definition, '
+    + 'so no single task identity can be read; its own stdout and stderr are in this step log above');
+  assert.equal(ambiguous.calls.some(([command, args]) => command === 'aws' && args[1] === 'describe-tasks'), false,
+    'the identity guard fires before any describe-tasks read');
+  // B4: the new sentences add no frozen reader phrase and no timeout claim.
+  for (const sentence of [first.failure.message, second.failure.message, third.failure.message]) {
+    for (const phrase of SCHEMA_READER_REFUSAL_ACTIONS) assert.equal(sentence.includes(phrase), false, phrase);
+    assert.equal(/timeout/i.test(sentence), false, sentence);
+  }
+});
+
+// Issue #434 B5: the gate may make two launches of different images. Each launch
+// writes its own captured bytes before that launch's identity is judged, so the
+// second refusal still leaves both launches' output in the step log.
+test('a second launch that refuses still leaves both launches\' output in the step log', async () => {
+  const base = probeIo({ stdout: `Task ARN: ${verifyTaskArn}\nTask definition: ${verifyDefinitionArn}\n` });
+  const calls = [];
+  let launches = 0;
+  const run = async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'bash') {
+      launches += 1;
+      if (launches === 2) {
+        throw Object.assign(new Error('script exited 1'), {
+          stdout: `Task definition: ${verifyDefinitionArn}\n`,
+          stderr: 'ECS did not start the task\n', code: 1 });
+      }
+    }
+    return base.run(command, args);
+  };
+  const io = await createRuntimeIo(verifyEnv, { purpose: 'operation', run, assume: base.assume });
+  let failure;
+  const captured = await captureStreams(async () => {
+    const first = await io.oneShotProbe('verify', revision, 'schema-journal');
+    assert.equal(first.exitCode, 0);
+    failure = await io.oneShotProbe('verify', revision, 'schema-journal')
+      .then(() => assert.fail('the second launch must refuse'), (error) => error);
+  });
+  assert.equal(failure.message, 'the one-shot launcher exited 1 after it registered a task definition '
+    + 'but before any task existed: the definition is preserved, and its own stdout and stderr are in this step log above');
+  // The first launch printed both identity lines, the second only the definition.
+  assert.equal(captured.stdout.split(`Task ARN: ${verifyTaskArn}`).length - 1, 1);
+  assert.equal(captured.stdout.split(`Task definition: ${verifyDefinitionArn}`).length - 1, 2);
+  assert.equal(captured.stderr.split('ECS did not start the task').length - 1, 1);
+  assert.equal(calls.filter(([command]) => command === 'bash').length, 2, 'exactly two launches');
+});
+
+// Issue #434 B1: the refusal states the launcher's observed outcome. A resolved
+// run is exit 0; `execFile` reports a kill by signal with a null code and a spawn
+// failure with a non-numeric code, so neither may be rendered as an exit.
+test('the probe\'s refusal states the launcher\'s exit, signal or missing status', async () => {
+  const cases = [
+    ['exited 0', { stdout: '' }],
+    ['was killed by SIGKILL', { stdout: '', scriptFailure: true, launcherExitCode: null, launcherSignal: 'SIGKILL' }],
+    ['reported no exit status', { stdout: '', scriptFailure: true, launcherExitCode: 'ENOENT' }],
+  ];
+  for (const [status, options] of cases) {
+    const surface = probeIo(options);
+    const io = await surface.io();
+    let failure;
+    const captured = await captureStreams(async () => {
+      failure = await io.oneShotProbe('verify', revision, 'schema-journal')
+        .then(() => assert.fail(`${status}: an empty launch must refuse`), (error) => error);
+    });
+    assert.equal(failure.message, `the one-shot launcher ${status} before any task existed: `
+      + 'it registered no task definition, and its own stdout and stderr are in this step log above', status);
+    assert.equal(captured.stdout, '', status);
+    assert.equal(captured.stderr, '', status);
+  }
+});
+
+// Issue #434 B6: the successful launch is a pin. One launcher invocation, one
+// emission of each captured stream, the same two ECS reads and the same result.
+test('the probe\'s successful launch writes the launcher output once and adds no launch', async () => {
+  const surface = probeIo();
+  const io = await surface.io();
+  let result;
+  const captured = await captureStreams(async () => {
+    result = await io.oneShotProbe('verify', revision, 'schema-journal');
+  });
+  assert.equal(surface.calls.filter(([command]) => command === 'bash').length, 1, 'exactly one launch');
+  assert.equal(captured.stdout.split(`Task ARN: ${verifyTaskArn}`).length - 1, 1);
+  assert.equal(captured.stdout.split(`Task definition: ${verifyDefinitionArn}`).length - 1, 1);
+  assert.equal(captured.stderr, '');
+  assert.equal(surface.calls.filter(([command, args]) => command === 'aws' && args[0] === 'ecs').length, 2,
+    'no AWS read beyond describe-tasks and describe-task-definition');
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.task.taskArn, verifyTaskArn);
+  assert.equal(result.definition.taskDefinitionArn, verifyDefinitionArn);
 });
 
 // #243: `migrate` takes the sealed Service artifact identity instead of reading an
