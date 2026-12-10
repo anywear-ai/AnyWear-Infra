@@ -10,9 +10,9 @@ import { matches, HASH } from './json-contract.mjs';
 //
 // `DELIVERY_TRIGGERS` is the accepted entry-event set: `deploy` from the Service
 // deploy chain, `publish` from the Client publication chain, and `manual` for a
-// hand dispatch. No value names the release chain: a version tag proves a
-// qualification record and changes nothing in Beta, so the chain has no dispatch
-// value and a tag-shaped dispatch is rejected at the dispatch layer.
+// hand dispatch. No value names the release chain: a version tag
+// asserts the sealed artifact and changes nothing in Beta, so the chain has no
+// dispatch value and a tag-shaped dispatch is rejected at the dispatch layer.
 export const DELIVERY_TRIGGERS = Object.freeze(['deploy', 'manual', 'publish']);
 // The two operations that may carry an entry event. `deploy-runtime` takes the
 // Service deploy chain's `deploy`; `publish-client` takes the Client publication
