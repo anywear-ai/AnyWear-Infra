@@ -2005,20 +2005,21 @@ describe('Agent Runtime stack (Issue #415)', () => {
   // Issue #436 acceptance 1: the four values the deployed image's
   // `readRuntimeConfig` reads are stage configuration, not release identity, so the
   // template carries them as environment entries — the fourth as the secret's
-  // partial ARN — and no container `Secrets` injection. Issue #439 widens the
-  // exact list to thirteen: the two stage-base Cognito identifiers join the eleven
-  // entries as the same kind of reviewed diff.
+  // partial ARN — and no container `Secrets` injection. Issue #439 widened the
+  // exact list to thirteen with the two stage-base Cognito identifiers, and #440
+  // widens it to fourteen with the Service base URL: the same kind of reviewed
+  // diff.
   it('carries the exact reviewed environment name list, the four model values and no secrets', () => {
     const resources = Object.values(synthesizeAgent().Resources) as any[];
     const definition = resources.find((resource) => resource.Type === 'AWS::ECS::TaskDefinition');
     const [container] = definition.Properties.ContainerDefinitions;
     const environment = container.Environment as Array<{ Name: string; Value: any }>;
-    // The seven entries the stack already had, the four model values and #439's two
-    // Cognito identifiers.
+    // The seven entries the stack already had, the four model values, #439's two
+    // Cognito identifiers and #440's Service base URL.
     expect(environment.map((entry) => entry.Name).sort()).toEqual([
       'AGENT_COMMIT_SHA', 'AGENT_DB_SECRET_ARN', 'AGENT_MODEL_API_KEY_SECRET_ARN', 'AGENT_MODEL_BASE_URL',
       'AGENT_MODEL_ID', 'AGENT_MODEL_PROVIDER', 'AWS_REGION', 'COGNITO_CLIENT_ID', 'COGNITO_USER_POOL_ID',
-      'IMAGE_DIGEST', 'NODE_ENV', 'PORT', 'STAGE',
+      'IMAGE_DIGEST', 'NODE_ENV', 'PORT', 'SERVICE_API_BASE_URL', 'STAGE',
     ]);
     const value = (name: string) => environment.find((entry) => entry.Name === name)?.Value;
     // The reviewed declaration, pinned here so a value change is a reviewed diff.
@@ -2119,6 +2120,34 @@ describe('Agent Runtime stack (Issue #415)', () => {
     // A pasted pool id or client id would appear here as a literal value.
     expect(JSON.stringify(environment)).not.toMatch(/ap-east-1_/);
     // The identifiers are not credentials: no `Secrets` block injects either.
+    expect(container.Secrets).toBeUndefined();
+  });
+
+  // Issue #440 acceptance 1: the tools' Service address is stage configuration, so
+  // the stack takes it from the published `/anywear/beta/api_base_url` as a
+  // defaulted SSM import — the value resolves at deploy time to the API CloudFront
+  // base — never as a pasted endpoint and never through `Secrets`.
+  it('imports the Service base URL from the published stage parameter', () => {
+    const template = synthesizeAgent();
+    const parameters = (template.Parameters ?? {}) as Record<string, any>;
+    const container = (Object.values(template.Resources) as any[])
+      .find((resource) => resource.Type === 'AWS::ECS::TaskDefinition').Properties.ContainerDefinitions[0];
+    const environment = container.Environment as Array<{ Name: string; Value: any }>;
+
+    // Exactly once: a second entry could shadow the first at task registration.
+    const entries = environment.filter((entry) => entry.Name === 'SERVICE_API_BASE_URL');
+    expect(entries.length).toBe(1);
+    // A `Ref` to a defaulted SSM import, so CloudFormation resolves the published
+    // value at deploy and the sealed release needs no new parameter.
+    const logicalId = entries[0].Value?.Ref;
+    expect(typeof logicalId).toBe('string');
+    expect(parameters[logicalId].Type).toBe('AWS::SSM::Parameter::Value<String>');
+    expect(parameters[logicalId].Default).toBe('/anywear/beta/api_base_url');
+
+    // A pasted endpoint would appear here as a literal; the published value is the
+    // API CloudFront base and must stay out of the template.
+    expect(JSON.stringify(environment)).not.toMatch(/cloudfront\.net/);
+    // A URL is not a credential: no `Secrets` block injects it.
     expect(container.Secrets).toBeUndefined();
   });
 });

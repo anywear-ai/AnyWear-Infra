@@ -507,11 +507,13 @@ the task definition, no `Secrets`, the one model read on the task role and no KM
 statement (`test/infra.test.ts`, `test/scripts/agent-deploy.test.mjs`,
 `test/contracts/surface.test.mjs`). The end-to-end half — a signed-in `POST /chat`
 returning the event stream — is deferred to the single coordinated `deploy-agent`
-after #436, #440 and #437 have merged. The agent's auth gate is [#439](#agent-cognito-configuration-439),
+after #436, #439, #440 and #437 have merged. The agent's auth gate is [#439](#agent-cognito-configuration-439),
 merged beside this section: its two identifiers sit in the same task definition, so
 the gate answers `401` for an unverifiable bearer instead of the
 `503 auth_not_configured` that a task without them produces, and the agent's Service
-URL (#440) is the next missing input after the model gate. That run's
+base URL is [#440](#agent-service-base-url-440), merged beside this section into the
+same task definition, so the chat runtime has no missing Service address once that
+deployment has run. That run's
 `beta-anywear-agent-model-configuration` line, the settled task definition,
 `/chat/health` and the 300-second bake are its configuration evidence, and one
 signed-in `POST /chat` is the end-to-end check.
@@ -629,6 +631,69 @@ its cognito-configuration line, the settled task definition, the equality of the
 agent's and API's two live `COGNITO_*` values, `POST /chat` answering `401` both for a
 missing and for an unverifiable bearer instead of `503 auth_not_configured`, and one
 live Beta access token passing the gate.
+
+### Agent Service base URL (#440)
+
+The agent's `wardrobe_scout` tools call the Service — `query_wardrobe` reads
+`GET /wardrobe` and `start_vto` starts `POST /vto/generations` — and the image reads
+that address from one environment name, `SERVICE_API_BASE_URL`, with no fallback.
+`deploy-agent` takes no input for it: the agent stack resolves it at synthesis from
+the stage-base parameter the Platform stack already publishes, so the four
+release-identity parameters stay the whole deploy parameter surface.
+
+| Environment entry | Stage parameter |
+| --- | --- |
+| `SERVICE_API_BASE_URL` | `/anywear/beta/api_base_url` |
+
+The entry reaches the template as a defaulted `AWS::SSM::Parameter::Value<String>`
+import, so CloudFormation resolves the published value at deploy time and the same
+sealed release redeploys. It is a URL, not a credential: no Secrets Manager read, no
+container `secrets:` injection and no new grant on the agent task role.
+
+#### Why the published API base, not the load balancer
+
+The value is the public API CloudFront base the stage publishes, not the Service
+load balancer's DNS name. The load balancer is `internet-facing`, so reachability is
+not the obstacle — admission is. Its security group admits port 80 only from
+CloudFront's origin-facing prefix list (`pl-14b2577d`), and a private-subnet task
+reaches it through the NAT gateway, whose address is not on that list, so the
+connection is dropped before any listener runs. Both listener rules also require the
+`X-AnyWear-Origin-Verify` header that only the distribution injects, and the default
+rule answers a fixed `403 {"error":"forbidden_origin"}`. Calling the load balancer
+directly would cost a Runtime-stack ingress rule plus that shared header in the
+agent's task environment; the published base costs the public edge instead — NAT and
+CloudFront before the load balancer — and adds no rule, no secret and no second
+base.
+
+#### What the deploy already proves, and what it does not
+
+`deploy-agent` already reads the parameter before its first mutation, under the
+runtime session; a value that is absent, empty or not `https://` refuses the run
+with `The stage contract api_base_url is unavailable` before `readServiceFloor`,
+#439's Cognito read, the pair rules, `agent-bootstrap`, the schema-journal probe,
+`agent-migrate` and the change set, so Beta is unchanged. The same value feeds the
+run's three endpoint reads — `GET {base}/health` for the Service floor,
+`GET {base}/chat/health` for the agent's identity, and the 300-second bake's
+`GET {base}/chat/readyz` — so every run exercises the published base against the
+live Service and agent, and a base that cannot answer fails the run before the bake.
+
+All three calls originate from the deploy job's network position, not the task's.
+They prove the base is a real, answering Service endpoint; they do not prove the
+settled task definition carries the entry, and they do not prove a task in the
+private subnets reaches that endpoint.
+
+#### What this source proves, and what the coordinated deployment proves
+
+The merged source and its template prove the configuration half: one
+`SERVICE_API_BASE_URL` entry, a `Ref` to a defaulted
+`AWS::SSM::Parameter::Value<String>` whose `Default` is exactly
+`/anywear/beta/api_base_url`, no `cloudfront.net` literal in the environment and no
+`Secrets` (`test/infra.test.ts`). The deployed half belongs to the coordinated
+`deploy-agent` after this merge: the settled task definition, `POST /chat` answering
+from the wardrobe instead of `503 {"error":"service_not_configured"}`, and
+`query_wardrobe` / `start_vto` `tool-result` events carrying data rather than
+`service_unavailable` or `service_timeout`. The run prints no line for this value;
+the settled task definition is where an operator first sees it.
 
 ### E2E gate outcomes and recovery (#338, #358)
 

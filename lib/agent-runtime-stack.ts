@@ -45,7 +45,10 @@ const ZONES = ['ap-east-1a', 'ap-east-1b'];
  * parameter, so the deploy's parameter surface stays exactly the four. Since #439
  * the environment also carries the two Cognito identifiers the image verifies a
  * bearer against, read from `/anywear/beta/cognito_user_pool_id` and
- * `/anywear/beta/cognito_client_id` like every other stage-base input.
+ * `/anywear/beta/cognito_client_id` like every other stage-base input. Since #440
+ * it also carries the Service base the image's tools call, read from
+ * `/anywear/beta/api_base_url` — the API CloudFront base — as the third stage-base
+ * input beside #436's model values and #439's Cognito pair.
  */
 export class AgentRuntimeStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: AgentRuntimeStackProps) {
@@ -186,6 +189,11 @@ export class AgentRuntimeStack extends cdk.Stack {
         PORT: '3000',
         ...agentModel,
         ...agentCognito,
+        // Issue #440: the Service the tools call. The stage publishes its base at
+        // `/anywear/beta/api_base_url`; the value resolves to the API CloudFront
+        // base, the only Service endpoint a private-subnet task reaches without an
+        // ingress rule or the distribution's origin-verify header.
+        SERVICE_API_BASE_URL: read('api_base_url'),
       },
       logging: ecs.LogDrivers.awsLogs({ logGroup, streamPrefix: 'agent' }),
       portMappings: [{ containerPort: 3000, name: 'http', appProtocol: ecs.AppProtocol.http }],
