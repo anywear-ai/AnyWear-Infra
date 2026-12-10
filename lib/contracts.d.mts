@@ -228,9 +228,9 @@ export declare const AGENT_MODEL_ENVIRONMENT_NAMES: readonly [
 
 /** One reviewed agent model declaration. */
 export interface AgentModelDeclaration {
-  /** The provider label the image selects a client for, for example `ark`. */
+  /** The provider label the image selects a client for, for example `deepseek`. */
   readonly provider: string;
-  /** The provider's model id, for example `doubao-seed-2-0-lite-260428`. */
+  /** The provider's model id, for example `deepseek-v4-pro`. */
   readonly modelId: string;
   /** The provider's API base URL; `https://` only. */
   readonly baseUrl: string;
