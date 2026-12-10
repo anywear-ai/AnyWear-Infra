@@ -11,7 +11,7 @@ import { API_DISTRIBUTION_IDENTITY, DEFAULT_QWEATHER_API_HOST, PlatformStack } f
 import { AgentRuntimeStack } from '../lib/agent-runtime-stack';
 import { BASE_EXPORTS } from '../lib/base-exports';
 import { stageContractInputs } from '../lib/stage-contract';
-import { DEPLOYMENT_SQS_DEPTH_ATTRIBUTES } from '../lib/contracts.mjs';
+import { AGENT_MODEL_DECLARATION, DEPLOYMENT_SQS_DEPTH_ATTRIBUTES, agentModelEnvironment } from '../lib/contracts.mjs';
 import runtimePolicies from './fixtures/runtime-policy.json';
 import * as path from 'node:path';
 import type { ArtifactInputs } from '../lib/artifact-inputs';
@@ -23,6 +23,18 @@ const artifactInputs: ArtifactInputs = {
   runtimePolicy: runtimePolicies,
 };
 import cdkConfig from '../cdk.json';
+
+// Issue #436 rewind: the deploy operation is plain ESM JavaScript with no
+// declaration file, and this test uses exactly one of its proofs — the same one the
+// deployment runs against the deployed template. The shape is declared here rather
+// than in a new ambient module.
+const { assertAgentModelPolicy } = require('../scripts/lib/agent-deploy.mjs') as {
+  assertAgentModelPolicy: (template: unknown, expected: Record<string, string>) => {
+    grants: number;
+    statements: number;
+    resource: string;
+  };
+};
 
 const root = path.resolve(__dirname, '..');
 
@@ -1947,6 +1959,22 @@ describe('Agent Runtime stack (Issue #415)', () => {
     return Template.fromStack(stack).toJSON();
   }
 
+  // Issue #436 rewind: the deployment synthesizes through `bin/infra.ts` with
+  // `cdk.json`'s context, and that context carries the feature flags the plain
+  // `synthesizeAgent()` above does not: `@aws-cdk/aws-iam:minimizePolicies` merges
+  // the two task-role secret grants into one statement holding both resources, and
+  // `@aws-cdk/core:enablePartitionLiterals` writes the model ARN as a literal
+  // instead of an `Fn::Join` over `AWS::Partition`. A test that synthesized without
+  // the app's flags therefore disagreed with the deployed template; this helper is
+  // the app's own shape.
+  function synthesizeAgentLikeApp(): Record<string, any> {
+    const app = new cdk.App({ context: cdkConfig.context });
+    const stack = new AgentRuntimeStack(app, 'AnyWearAgentRuntimeStack-beta', {
+      stage: 'beta', env: { account: '650880818323', region: 'ap-east-1' },
+    });
+    return Template.fromStack(stack).toJSON();
+  }
+
   it('encodes the contract bake tolerances in its three alarms', () => {
     const resources = Object.values(synthesizeAgent().Resources) as any[];
     const alarms = resources.filter((resource) => resource.Type === 'AWS::CloudWatch::Alarm');
@@ -2035,11 +2063,14 @@ describe('Agent Runtime stack (Issue #415)', () => {
     expect(String(value('AGENT_MODEL_API_KEY_SECRET_ARN'))).not.toMatch(/-[A-Za-z0-9]{6}$/);
   });
 
-  // Issue #436 acceptance 2: the task role carries exactly two secretsmanager
-  // reads — the DSN container and the model reference — with no `kms:` action and
-  // nothing naming the stage VLM credential.
-  it('grants the task role exactly the DSN and model secret reads and no KMS action', () => {
-    const template = synthesizeAgent();
+  // Issue #436 acceptance 2: exactly two secretsmanager grants on the task role —
+  // the DSN container and the model reference — with no third resource, no `kms:`
+  // action and nothing naming the stage VLM credential. The grant count is the
+  // criterion, not CDK's statement packing: the app's `minimizePolicies` flag puts
+  // both grants in one statement with two resources, and this test synthesizes with
+  // the app's own context and hands that template to the deploy read-back.
+  it('carries exactly the DSN and model secret grants under the app packing and the read-back accepts it', () => {
+    const template = synthesizeAgentLikeApp();
     const resources = Object.values(template.Resources) as any[];
     const modelArn = 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key-??????';
     // Render the synthesized `Fn::Join` the way the deployed template resolves it.
@@ -2070,25 +2101,36 @@ describe('Agent Runtime stack (Issue #415)', () => {
       .filter((resource) => resource.Type === 'AWS::IAM::Policy')
       .filter((policy) => (policy.Properties.Roles ?? []).some((entry: any) => entry?.Ref === roleId))
       .flatMap((policy) => [policy.Properties.PolicyDocument.Statement].flat() as any[]);
-    const secrets = statements.filter((statement) => [statement.Action].flat()
+    const secretStatements = statements.filter((statement) => [statement.Action].flat()
       .some((action: string) => typeof action === 'string' && action.startsWith('secretsmanager:')));
-    // Exactly two: the DSN read the stack already had plus the model reference.
-    expect(secrets.length).toBe(2);
-    const model = secrets.filter((statement) => [statement.Resource].flat().map(render).includes(modelArn));
-    expect(model.length).toBe(1);
-    expect([model[0].Action].flat().sort())
+    // The app's packing: one statement holding both grants, with exactly the two
+    // reviewed actions — a shape that must not be mistaken for a single grant.
+    expect(secretStatements.length).toBe(1);
+    expect([secretStatements[0].Action].flat().sort())
       .toEqual(['secretsmanager:DescribeSecret', 'secretsmanager:GetSecretValue']);
-    expect(model[0].Effect).toBe('Allow');
-    expect(secrets.filter((statement) => [statement.Resource].flat().map(render)
-      .includes('{Ref:AgentDatabaseSecretArn}')).length).toBe(1);
+    expect(secretStatements[0].Effect).toBe('Allow');
+    // The grants are the criterion: one on the model reference, one on the DSN ref,
+    // and nothing else.
+    const grants = secretStatements.flatMap((statement: any) => [statement.Resource].flat().map(render));
+    expect(grants.sort()).toEqual(['{Ref:AgentDatabaseSecretArn}', modelArn].sort());
     // The name-only import leaves the encryption key undefined, so no `kms:`
-    // action and no KMS ARN appears anywhere on the role.
+    // action and nothing naming the stage VLM credential appears on the role.
     for (const statement of statements) {
       for (const action of [statement.Action].flat()) expect(action).not.toMatch(/^kms:/);
     }
-    expect(JSON.stringify(statements)).not.toMatch(/kms:/i);
-    // Nothing on the task role names the stage VLM credential.
-    expect(JSON.stringify({ role, statements })).not.toMatch(/vlm/i);
+    expect(JSON.stringify({ role, statements })).not.toMatch(/kms:|vlm/i);
+    // The same template the deployment submits passes the deploy read-back in full:
+    // two grants across one statement.
+    const expected = agentModelEnvironment(AGENT_MODEL_DECLARATION,
+      { account: '650880818323', region: 'ap-east-1' });
+    expect(assertAgentModelPolicy(template, expected)).toEqual({
+      grants: 2, statements: 1, resource: modelArn,
+    });
+    // The unminimized synthesis — the shape a test without the app's flags sees —
+    // proves the same two grants in two statements.
+    expect(assertAgentModelPolicy(synthesizeAgent(), expected)).toEqual({
+      grants: 2, statements: 2, resource: modelArn,
+    });
   });
 
   // Issue #439 acceptance 1: the two Cognito identifiers the deployed image's
