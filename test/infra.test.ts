@@ -1912,4 +1912,88 @@ describe('Agent Runtime stack (Issue #415)', () => {
     expect(imported.filter(([, parameter]) => !/^AWS::SSM::Parameter::Value</.test(parameter.Type)))
       .toEqual([]);
   });
+
+  // Issue #436 acceptance 1: the four values the deployed image's
+  // `readRuntimeConfig` reads are stage configuration, not release identity, so the
+  // template carries them as environment entries — the fourth as the secret's
+  // partial ARN — and no container `Secrets` injection.
+  it('carries exactly the four reviewed agent model environment entries and no secrets', () => {
+    const resources = Object.values(synthesizeAgent().Resources) as any[];
+    const definition = resources.find((resource) => resource.Type === 'AWS::ECS::TaskDefinition');
+    const [container] = definition.Properties.ContainerDefinitions;
+    const environment = container.Environment as Array<{ Name: string; Value: any }>;
+    // The seven entries the stack already had plus the four model values.
+    expect(environment.map((entry) => entry.Name).sort()).toEqual([
+      'AGENT_COMMIT_SHA', 'AGENT_DB_SECRET_ARN', 'AGENT_MODEL_API_KEY_SECRET_ARN', 'AGENT_MODEL_BASE_URL',
+      'AGENT_MODEL_ID', 'AGENT_MODEL_PROVIDER', 'AWS_REGION', 'IMAGE_DIGEST', 'NODE_ENV', 'PORT', 'STAGE',
+    ]);
+    const value = (name: string) => environment.find((entry) => entry.Name === name)?.Value;
+    // The reviewed declaration, pinned here so a value change is a reviewed diff.
+    expect(value('AGENT_MODEL_PROVIDER')).toBe('ark');
+    expect(value('AGENT_MODEL_ID')).toBe('doubao-seed-2-0-lite-260428');
+    expect(value('AGENT_MODEL_BASE_URL')).toBe('https://ark.cn-beijing.volces.com/api/v3');
+    expect(value('AGENT_MODEL_API_KEY_SECRET_ARN')).toBe(
+      'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key');
+    // Only the reference reaches the task: no `Secrets` block injects a value, and
+    // the model entry is a name-derived partial ARN — no six-character suffix, so
+    // no operator-supplied complete ARN could have been pasted in.
+    expect(container.Secrets).toBeUndefined();
+    expect(String(value('AGENT_MODEL_API_KEY_SECRET_ARN'))).not.toMatch(/-[A-Za-z0-9]{6}$/);
+  });
+
+  // Issue #436 acceptance 2: the task role carries exactly two secretsmanager
+  // reads — the DSN container and the model reference — with no `kms:` action and
+  // nothing naming the stage VLM credential.
+  it('grants the task role exactly the DSN and model secret reads and no KMS action', () => {
+    const template = synthesizeAgent();
+    const resources = Object.values(template.Resources) as any[];
+    const modelArn = 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key-??????';
+    // Render the synthesized `Fn::Join` the way the deployed template resolves it.
+    const render = (value: any): string => {
+      if (typeof value === 'string') return value;
+      if (Array.isArray(value)) return value.map(render).join(',');
+      if (value?.['Fn::Join']) {
+        const [separator, parts] = value['Fn::Join'];
+        return parts.map((part: any) => {
+          if (part?.Ref === 'AWS::Partition') return 'aws';
+          if (part?.Ref === 'AWS::Region') return 'ap-east-1';
+          if (part?.Ref === 'AWS::AccountId') return '650880818323';
+          if (part?.Ref) return `{Ref:${part.Ref}}`;
+          return render(part);
+        }).join(separator);
+      }
+      if (value?.Ref) return `{Ref:${value.Ref}}`;
+      return JSON.stringify(value);
+    };
+    const definition = resources.find((resource) => resource.Type === 'AWS::ECS::TaskDefinition');
+    // The task definition names the role it runs under; the role's grants are the
+    // policies attached to that logical id.
+    const roleId = definition.Properties.TaskRoleArn['Fn::GetAtt'][0];
+    const role = template.Resources[roleId];
+    expect(role.Type).toBe('AWS::IAM::Role');
+    expect(role.Properties.RoleName).toBe('beta-anywear-agent-task');
+    const statements = resources
+      .filter((resource) => resource.Type === 'AWS::IAM::Policy')
+      .filter((policy) => (policy.Properties.Roles ?? []).some((entry: any) => entry?.Ref === roleId))
+      .flatMap((policy) => [policy.Properties.PolicyDocument.Statement].flat() as any[]);
+    const secrets = statements.filter((statement) => [statement.Action].flat()
+      .some((action: string) => typeof action === 'string' && action.startsWith('secretsmanager:')));
+    // Exactly two: the DSN read the stack already had plus the model reference.
+    expect(secrets.length).toBe(2);
+    const model = secrets.filter((statement) => [statement.Resource].flat().map(render).includes(modelArn));
+    expect(model.length).toBe(1);
+    expect([model[0].Action].flat().sort())
+      .toEqual(['secretsmanager:DescribeSecret', 'secretsmanager:GetSecretValue']);
+    expect(model[0].Effect).toBe('Allow');
+    expect(secrets.filter((statement) => [statement.Resource].flat().map(render)
+      .includes('{Ref:AgentDatabaseSecretArn}')).length).toBe(1);
+    // The name-only import leaves the encryption key undefined, so no `kms:`
+    // action and no KMS ARN appears anywhere on the role.
+    for (const statement of statements) {
+      for (const action of [statement.Action].flat()) expect(action).not.toMatch(/^kms:/);
+    }
+    expect(JSON.stringify(statements)).not.toMatch(/kms:/i);
+    // Nothing on the task role names the stage VLM credential.
+    expect(JSON.stringify({ role, statements })).not.toMatch(/vlm/i);
+  });
 });

@@ -214,6 +214,51 @@ export declare function agentAlarmName(stage: string, signalName: string): reado
 /** The three agent signals' deployed alarm names, keyed by signal name. */
 export declare function agentAlarmNames(stage: string): Readonly<Record<string, readonly string[]>>;
 
+// Issue #436: the four model values the agent image reads from its task
+// environment. They are reviewed stage configuration, not release identity, and
+// the API key is referenced by name — never by value.
+
+/** The four exact task-environment names the agent image reads. */
+export declare const AGENT_MODEL_ENVIRONMENT_NAMES: readonly [
+  'AGENT_MODEL_PROVIDER',
+  'AGENT_MODEL_ID',
+  'AGENT_MODEL_BASE_URL',
+  'AGENT_MODEL_API_KEY_SECRET_ARN',
+];
+
+/** One reviewed agent model declaration. */
+export interface AgentModelDeclaration {
+  /** The provider label the image selects a client for, for example `ark`. */
+  readonly provider: string;
+  /** The provider's model id, for example `doubao-seed-2-0-lite-260428`. */
+  readonly modelId: string;
+  /** The provider's API base URL; `https://` only. */
+  readonly baseUrl: string;
+  /** The reviewed API-key secret name the operator must create byte for byte. */
+  readonly apiKeySecretName: string;
+}
+
+/** The reviewed agent model declaration (provider, model id, base URL, secret name). */
+export declare const AGENT_MODEL_DECLARATION: AgentModelDeclaration;
+
+/** The stack or run coordinates the partial API-key secret ARN is derived from. */
+export interface AgentModelCoordinates {
+  /** The twelve-digit AWS account, for example `650880818323`. */
+  readonly account?: string;
+  /** The AWS region, for example `ap-east-1`. */
+  readonly region?: string;
+}
+
+/**
+ * Resolve one agent model declaration to the four task environment entries, or
+ * throw. The fourth entry is the partial API-key secret ARN built from `account`
+ * and `region`; a malformed declaration, name, account or region throws.
+ */
+export declare function agentModelEnvironment(
+  declaration?: AgentModelDeclaration,
+  coordinates?: AgentModelCoordinates,
+): Readonly<Record<(typeof AGENT_MODEL_ENVIRONMENT_NAMES)[number], string>>;
+
 // Issue #195 retired the Foundation per-service deploy roles. The Runtime stack is
 // deployed by the existing `beta-infra-deploy-role` through the standard CDK
 // bootstrap path, so the role-naming and OIDC-subject helpers left with them.

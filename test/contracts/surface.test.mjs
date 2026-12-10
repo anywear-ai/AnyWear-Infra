@@ -54,6 +54,8 @@ const KEPT_EXPORTS = Object.freeze([
   // Issue #415: the second sealed-artifact identity's stage-free bake surface.
   'AGENT_BAKE_NAME_SUFFIX', 'AGENT_BAKE_SIGNAL_NAMES', 'AGENT_BAKE_THRESHOLDS',
   'AGENT_BAKE_COMPARISONS', 'agentBakeName', 'agentStageFromStack', 'agentAlarmName', 'agentAlarmNames',
+  // Issue #436: the agent image's four reviewed model values.
+  'AGENT_MODEL_ENVIRONMENT_NAMES', 'AGENT_MODEL_DECLARATION', 'agentModelEnvironment',
 ]);
 
 test('every removed record/gate export is undefined and every kept export is present', () => {
@@ -104,4 +106,73 @@ test('the retirement leaves no in-repo package boundary behind', () => {
   assert.equal(manifest.scripts['test:contracts'],
     'node --test test/scripts/*.test.mjs test/contracts/*.test.mjs .github/scripts/*.test.mjs');
   assert.equal(exists('packages'), false, 'the retired in-repo package directory must not return');
+});
+
+// Issue #436: the four model values the agent image reads are pinned in one
+// reviewed declaration. The resolver returns the four environment entries — the
+// fourth the name-derived partial ARN — or throws, so no incomplete configuration
+// can reach a template.
+test('the agent model declaration resolves to exactly the four task environment entries', () => {
+  const { AGENT_MODEL_ENVIRONMENT_NAMES, AGENT_MODEL_DECLARATION, agentModelEnvironment } = contracts;
+  assert.deepEqual([...AGENT_MODEL_ENVIRONMENT_NAMES], [
+    'AGENT_MODEL_PROVIDER', 'AGENT_MODEL_ID', 'AGENT_MODEL_BASE_URL', 'AGENT_MODEL_API_KEY_SECRET_ARN',
+  ]);
+  assert.ok(Object.isFrozen(AGENT_MODEL_ENVIRONMENT_NAMES));
+  assert.deepEqual({ ...AGENT_MODEL_DECLARATION }, {
+    provider: 'ark',
+    modelId: 'doubao-seed-2-0-lite-260428',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    apiKeySecretName: '/anywear/beta/agent_model_api_key',
+  });
+  assert.ok(Object.isFrozen(AGENT_MODEL_DECLARATION));
+
+  // The reviewed declaration is the default declaration.
+  const resolved = agentModelEnvironment(undefined, { account: '650880818323', region: 'ap-east-1' });
+  assert.deepEqual({ ...resolved }, {
+    AGENT_MODEL_PROVIDER: 'ark',
+    AGENT_MODEL_ID: 'doubao-seed-2-0-lite-260428',
+    AGENT_MODEL_BASE_URL: 'https://ark.cn-beijing.volces.com/api/v3',
+    AGENT_MODEL_API_KEY_SECRET_ARN:
+      'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key',
+  });
+  assert.deepEqual(Object.keys(resolved).sort(), [...AGENT_MODEL_ENVIRONMENT_NAMES].sort());
+  assert.ok(Object.isFrozen(resolved));
+  // Only the partial ARN: no six-character suffix, so the reviewed name is the one
+  // source of the reference and the name-based grant covers exactly that secret.
+  assert.equal(/-[A-Za-z0-9]{6}$/.test(resolved.AGENT_MODEL_API_KEY_SECRET_ARN), false);
+});
+
+test('the agent model resolver refuses every incomplete or malformed declaration', () => {
+  const { agentModelEnvironment } = contracts;
+  const coordinates = { account: '650880818323', region: 'ap-east-1' };
+  const declaration = () => ({ ...contracts.AGENT_MODEL_DECLARATION });
+  const refuse = (candidate, pattern, where = coordinates) => assert.throws(
+    () => agentModelEnvironment(candidate, where), pattern);
+
+  // Empty, null and partial declarations, and one extra or unknown field.
+  refuse({}, /Invalid agent model declaration fields/);
+  refuse(null, /Invalid agent model declaration fields/);
+  const partial = declaration();
+  delete partial.baseUrl;
+  refuse(partial, /Invalid agent model declaration fields/);
+  refuse({ ...declaration(), apiKeySecretArn: 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/x' },
+    /Invalid agent model declaration fields/);
+  // Empty, whitespace-padded and malformed values.
+  refuse({ ...declaration(), provider: '' }, /Invalid agent model provider/);
+  refuse({ ...declaration(), provider: ' ark' }, /Invalid agent model provider/);
+  refuse({ ...declaration(), modelId: '' }, /Invalid agent model id/);
+  refuse({ ...declaration(), modelId: 'doubao seed' }, /Invalid agent model id/);
+  refuse({ ...declaration(), baseUrl: 'http://ark.cn-beijing.volces.com/api/v3' }, /Invalid agent model base URL/);
+  refuse({ ...declaration(), baseUrl: 'https://' }, /Invalid agent model base URL/);
+  // Wrong secret names: a foreign shape, and one that looks like a complete ARN.
+  refuse({ ...declaration(), apiKeySecretName: 'anywear/beta/agent_model_api_key' },
+    /Invalid agent model API-key secret name/);
+  refuse({ ...declaration(), apiKeySecretName: '/anywear/beta/agent_model_api_key-abc123' },
+    /must not end in a six-character secret ARN suffix/);
+  // Missing or malformed coordinates.
+  assert.throws(() => agentModelEnvironment(declaration()), /Invalid agent model account/);
+  refuse(declaration(), /Invalid agent model account/, { region: 'ap-east-1' });
+  refuse(declaration(), /Invalid agent model account/, { account: '650818323', region: 'ap-east-1' });
+  refuse(declaration(), /Invalid agent model region/, { account: '650880818323' });
+  refuse(declaration(), /Invalid agent model region/, { account: '650880818323', region: 'AP-EAST-1' });
 });

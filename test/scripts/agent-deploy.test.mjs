@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
   deployAgent, agentCdkDeployArguments, AGENT_DEPLOY_PARAMETER_KEYS, judgeAgentChangeSet, readChatHealth,
+  assertAgentModelTaskDefinition, assertAgentModelPolicy,
 } from '../../scripts/lib/agent-deploy.mjs';
+import { AGENT_MODEL_DECLARATION, agentModelEnvironment } from '../../lib/contracts.mjs';
 
 // Issue #415: `deploy-agent`'s two load-bearing refusals.
 //
@@ -41,10 +43,61 @@ const image = () => ({
   service_contract: { api_commit: API_COMMIT, client_version: 13 },
   service_source: { service_commit: SERVICE_COMMIT },
 });
-const env = () => ({ GITHUB_RUN_ID: '77', INFRA_RETENTION_PROTECTION: 'true' });
+// Issue #436: the deploy resolves the expected model environment from the one
+// reviewed declaration and the run's own account/region.
+const env = () => ({ GITHUB_RUN_ID: '77', INFRA_RETENTION_PROTECTION: 'true',
+  AWS_ACCOUNT_ID: '650880818323', AWS_REGION: 'ap-east-1' });
 const inputs = () => ({ agentArtifactTag: TAG, agentCommit: AGENT_COMMIT, serviceCommit: SERVICE_COMMIT });
+const MODEL_SECRET_ARN = 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key';
+const expectedModel = () => agentModelEnvironment(AGENT_MODEL_DECLARATION,
+  { account: '650880818323', region: 'ap-east-1' });
 
-function fakeIo({ changeSet } = {}) {
+// The deployed agent stack's task definition and task role, in the shape
+// `cloudformation get-template` returns: the four model values as environment
+// entries and one name-derived `-??????` secret statement on the task role.
+const deployedTemplate = () => ({
+  Resources: {
+    AgentTaskDefinition51789D54: {
+      Type: 'AWS::ECS::TaskDefinition',
+      Properties: { TaskRoleArn: { 'Fn::GetAtt': ['AgentTaskRoleAB8558E5', 'Arn'] } },
+    },
+    AgentTaskRoleAB8558E5: {
+      Type: 'AWS::IAM::Role',
+      Properties: { RoleName: 'beta-anywear-agent-task' },
+    },
+    AgentTaskRoleDefaultPolicyD9D35507: {
+      Type: 'AWS::IAM::Policy',
+      Properties: {
+        Roles: [{ Ref: 'AgentTaskRoleAB8558E5' }],
+        PolicyDocument: {
+          Version: '2012-10-17',
+          Statement: [
+            { Action: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+              Effect: 'Allow', Resource: { Ref: 'AgentDatabaseSecretArn' } },
+            { Action: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+              Effect: 'Allow',
+              Resource: { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' },
+                ':secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key-??????']] } },
+          ],
+        },
+      },
+    },
+  },
+});
+
+// The seven entries the stack had before #436, plus the four model values.
+const taskEnvironment = () => [
+  ['STAGE', 'beta'], ['NODE_ENV', 'production'], ['AWS_REGION', 'ap-east-1'],
+  ['AGENT_COMMIT_SHA', AGENT_COMMIT], ['IMAGE_DIGEST', IMAGE_DIGEST],
+  ['AGENT_DB_SECRET_ARN', SECRET_ARN], ['PORT', '3000'],
+].map(([name, value]) => ({ name, value })).concat(
+  Object.entries(expectedModel()).map(([name, value]) => ({ name, value })));
+
+const deployedTaskDefinition = (overrides = {}) => ({
+  containerDefinitions: [{ name: 'AgentContainer', environment: taskEnvironment(), ...overrides }],
+});
+
+function fakeIo({ changeSet, definition = deployedTaskDefinition(), template = deployedTemplate() } = {}) {
   const calls = [];
   const io = {
     now: () => Date.parse('2026-12-08T00:00:00.000Z'),
@@ -57,6 +110,12 @@ function fakeIo({ changeSet } = {}) {
       if (args[0] === 'sts') return { Account: '650880818323' };
       if (args[0] === 'ssm') return { Parameter: { Value: API_BASE_URL } };
       if (args[0] === 'ecr') return { imageDetails: [{ imageDigest: IMAGE_DIGEST, imageTags: [TAG] }] };
+      // Issue #436: the post-settle read-back reads the settled service's own task
+      // definition under this existing runtime session.
+      if (args[0] === 'ecs' && args[1] === 'describe-task-definition') {
+        calls.push(['describe-task-definition', args[args.indexOf('--task-definition') + 1]]);
+        return { taskDefinition: definition };
+      }
       if (args[0] === 'cloudformation' && args[1] === 'describe-stacks') {
         const name = args[args.indexOf('--stack-name') + 1];
         if (name === 'AnyWearPlatformStack-beta') {
@@ -85,7 +144,7 @@ function fakeIo({ changeSet } = {}) {
       }
       if (args[0] === 'cloudformation' && args[1] === 'get-template') {
         assert.equal(args[args.indexOf('--stack-name') + 1], AGENT_STACK);
-        return { TemplateBody: JSON.stringify({ Resources: {} }) };
+        return { TemplateBody: JSON.stringify(template) };
       }
       if (args[1] === 'describe-change-set') return changeSet;
       if (args[1] === 'delete-change-set') { calls.push(['deleted-change-set']); return {}; }
@@ -342,4 +401,137 @@ test('the settle-time identity proof reads /chat/health and names each mismatche
         return { ok: true, status: 200, json: async () => altered };
       } }), new RegExp(`/chat/health identity differs: ${escapeRegExp(field)} `), field);
   }
+});
+
+// --------------------------------------------------------------------------
+// Issue #436: the model configuration read-back. After the settle, the operation
+// reads the settled service's own registered task definition under the existing
+// runtime session, proves it against the reviewed declaration, proves the deployed
+// template's task role carries the one model read, and prints one proof line.
+// No Secrets Manager call is made.
+
+test('the model-configuration read-back runs after settle on the settled task definition', async () => {
+  const { io, calls } = fakeIo();
+  const settled = settledService();
+  const settleSpy = async () => { calls.push(['settle']); return settled; };
+  const { lines } = await captureStdout(() => deployAgent({ ...common, io, env: env(), inputs: inputs(),
+    github: async () => ({ type: 'submodule', sha: API_COMMIT }),
+    settle: settleSpy, chatHealth: async () => chatHealthBody(), bake: async () => passingBake() }));
+
+  const settleIndex = calls.findIndex((call) => call[0] === 'settle');
+  const read = calls.find((call) => call[0] === 'describe-task-definition');
+  assert.ok(settleIndex >= 0, 'the settle ran');
+  assert.ok(read, 'the registered task definition is read back');
+  assert.equal(read[1], settled.service.task_definition,
+    'the read-back names the settled service task definition');
+  assert.ok(calls.indexOf(read) > settleIndex, 'the read-back runs after the settle');
+  // The proof is a read of the existing runtime session, never a Secrets Manager call.
+  assert.equal(calls.some((call) => call[0] === 'secretsmanager'), false, 'no Secrets Manager call');
+
+  const line = lines.find((entry) => entry.includes('"gate":"beta-anywear-agent-model-configuration"'));
+  assert.ok(line, 'the model-configuration proof line is printed');
+  assert.deepEqual(JSON.parse(line), {
+    gate: 'beta-anywear-agent-model-configuration',
+    result: 'proven',
+    task_definition: settled.service.task_definition,
+    environment: ['AGENT_MODEL_PROVIDER', 'AGENT_MODEL_ID', 'AGENT_MODEL_BASE_URL', 'AGENT_MODEL_API_KEY_SECRET_ARN'],
+    provider: 'ark',
+    model_id: 'doubao-seed-2-0-lite-260428',
+    base_url: 'https://ark.cn-beijing.volces.com/api/v3',
+    secret_arn: MODEL_SECRET_ARN,
+    task_role_secret_statements: 2,
+  });
+  // The post-settle identity proof and the bake still follow it.
+  const identity = lines.find((entry) => entry.includes('"gate":"beta-anywear-agent-ecs-identity"'));
+  assert.ok(identity && lines.indexOf(line) < lines.indexOf(identity),
+    'the model-configuration line precedes the identity proof');
+});
+
+test('a settled task definition without the model values refuses the run before health', async () => {
+  const environment = taskEnvironment().filter((entry) => !entry.name.startsWith('AGENT_MODEL_'));
+  const { io } = fakeIo({ definition: deployedTaskDefinition({ environment }) });
+  let health = 0;
+  await assert.rejects(deployAgent({ ...common, io, env: env(), inputs: inputs(),
+    github: async () => ({ type: 'submodule', sha: API_COMMIT }),
+    settle: async () => settledService(),
+    chatHealth: async () => { health += 1; return chatHealthBody(); },
+    bake: async () => passingBake() }), /does not carry AGENT_MODEL_PROVIDER/);
+  assert.equal(health, 0, 'no health probe after a refused model read-back');
+});
+
+test('assertAgentModelTaskDefinition accepts only the four reviewed entries and no secrets', () => {
+  const expected = expectedModel();
+  assert.deepEqual(assertAgentModelTaskDefinition(deployedTaskDefinition(), expected), expected);
+
+  const refuse = (definition, pattern) =>
+    assert.throws(() => assertAgentModelTaskDefinition(definition, expected), pattern);
+  // Missing values: the old seven-entry environment, and one removed value.
+  refuse({ containerDefinitions: [{ name: 'AgentContainer',
+    environment: taskEnvironment().filter((entry) => !entry.name.startsWith('AGENT_MODEL_')) }] },
+  /does not carry AGENT_MODEL_PROVIDER/);
+  refuse(deployedTaskDefinition({ environment: taskEnvironment()
+    .filter((entry) => entry.name !== 'AGENT_MODEL_BASE_URL') }), /does not carry AGENT_MODEL_BASE_URL/);
+  // A wrong value is refused naming both sides.
+  refuse(deployedTaskDefinition({ environment: taskEnvironment().map((entry) =>
+    entry.name === 'AGENT_MODEL_ID' ? { ...entry, value: 'doubao-seed-2-0-pro-260215' } : entry) }),
+  /carries AGENT_MODEL_ID doubao-seed-2-0-pro-260215, not the reviewed doubao-seed-2-0-lite-260428/);
+  // Duplicated and unreviewed model names.
+  refuse(deployedTaskDefinition({ environment: taskEnvironment()
+    .concat([{ name: 'AGENT_MODEL_ID', value: expected.AGENT_MODEL_ID }]) }), /duplicate name/);
+  refuse(deployedTaskDefinition({ environment: taskEnvironment()
+    .concat([{ name: 'AGENT_MODEL_TEMPERATURE', value: '0.2' }]) }),
+  /unreviewed model environment name AGENT_MODEL_TEMPERATURE/);
+  // A `secrets:` injection would put a value in the task definition.
+  refuse(deployedTaskDefinition({ secrets: [{ name: 'AGENT_MODEL_API_KEY', valueFrom: MODEL_SECRET_ARN }] }),
+    /must not inject container secrets/);
+  // Shape refusals.
+  refuse(undefined, /task definition is unavailable/);
+  refuse({ containerDefinitions: [{ name: 'One' }, { name: 'Two' }] }, /exactly one container/);
+  refuse({ containerDefinitions: [{ name: 'AgentContainer' }] }, /environment is unavailable/);
+});
+
+test('assertAgentModelPolicy accepts only the one model read and no KMS or VLM statement', () => {
+  const expected = expectedModel();
+  const modelStatement = (overrides = {}) => ({
+    Action: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+    Effect: 'Allow',
+    Resource: { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' },
+      ':secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key-??????']] },
+    ...overrides,
+  });
+  const dsnStatement = () => ({
+    Action: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+    Effect: 'Allow', Resource: { Ref: 'AgentDatabaseSecretArn' },
+  });
+  const withStatements = (statements) => {
+    const template = deployedTemplate();
+    template.Resources.AgentTaskRoleDefaultPolicyD9D35507.Properties.PolicyDocument.Statement = statements;
+    return template;
+  };
+  assert.deepEqual(assertAgentModelPolicy(deployedTemplate(), expected), {
+    statements: 2, resource: `${MODEL_SECRET_ARN}-??????`,
+  });
+
+  // The pre-#436 surface: the DSN read alone.
+  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement()]), expected),
+    /exactly two secretsmanager statements/);
+  // A different secret name is not the reviewed reference.
+  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(), modelStatement({
+    Resource: { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' },
+      ':secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/other_model_key-??????']] },
+  })]), expected), /exactly one read on/);
+  // The model statement's actions are exactly the two reviewed ones.
+  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(),
+    modelStatement({ Action: ['secretsmanager:GetSecretValue'] })]), expected),
+  /must carry exactly secretsmanager:DescribeSecret and secretsmanager:GetSecretValue/);
+  // A KMS statement would mean a customer-managed key the name-only import cannot use.
+  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(), modelStatement(),
+    { Action: ['kms:Decrypt'], Effect: 'Allow', Resource: '*' }]), expected), /must carry no KMS action/);
+  // The stage VLM credential is a different model credential.
+  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(), modelStatement(),
+    { Action: ['ssm:GetParameter'], Effect: 'Allow',
+      Resource: 'arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/vlm_config_arn' }]), expected),
+  /must not name the stage VLM credential/);
+  // A template that does not name the task role cannot prove the grant.
+  assert.throws(() => assertAgentModelPolicy({ Resources: {} }, expected), /exactly one task definition/);
 });
