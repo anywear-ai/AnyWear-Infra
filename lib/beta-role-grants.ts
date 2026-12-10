@@ -187,6 +187,21 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
   describeStacks(e2e, [arn('cloudformation', 'stack', 'AnyWearRuntimeStack-beta/*')]);
   getParameters(e2e, [...publicParameters, ...admissionNames, 'infra_selection', 'infra_deployment']);
   describeRuntime(e2e);
+  // Issue #418: the gate's recovery scene stops the agent task while a live run
+  // still owns it, then asserts the recovery scan reclaimed the run with no second
+  // effect. `ecs:StopTask` is resource-level, so the statement reuses the cluster
+  // task ARN `describeRuntime` above already reads. That ARN is
+  // `task/<cluster>/<task-id>` and carries no service segment, so the service is
+  // not part of the resource and the existing cluster condition is the bound: it
+  // is the same reviewed resource/condition pair the cleanup operation's state
+  // machine role already carries (`lib/cleanup-operation.ts`, Runtime stack). This
+  // is the qualification principal's one mutating action. No other action is added,
+  // nothing starts or registers a task, and the run/describe/one-shot surface above
+  // is unchanged — the statement only lets the gate end a task that is already
+  // running.
+  e2e.addToPrincipalPolicy(new iam.PolicyStatement({
+    actions: ['ecs:StopTask'], resources: [tasks], conditions: clusterCondition,
+  }));
   // The stage-contract prefix read on the runtime principal: the Runtime conversion
   // replaced the Base stack-output reads with the contract, so `deploy-runtime`
   // reads the 39 contract names under `/anywear/beta/`. The E2E principal keeps the
