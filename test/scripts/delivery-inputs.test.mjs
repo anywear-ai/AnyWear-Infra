@@ -51,7 +51,7 @@ const clientEnv = (overrides = {}) => operationEnv('publish-client', {
 
 test('delivery-runtime accepts deploy with a run URL and manual without one', () => {
   // `publish` is the Client chain's event, and `release` is not declared: a version
-  // tag proves a qualification record and never reaches this workflow.
+  // tag asserts the sealed artifact and never reaches this workflow.
   assert.deepEqual(DELIVERY_TRIGGERS, ['deploy', 'manual', 'publish']);
   assert.deepEqual(DELIVERY_TRIGGER_OPERATIONS, ['deploy-runtime', 'publish-client']);
   assert.deepEqual(validateDeliveryInput(env({ DELIVERY_TRIGGER: 'deploy', DISPATCHED_BY: dispatchedBy })),

@@ -125,7 +125,7 @@ test('[c1] mutate.yml keeps one preflight → verify → deploy → e2e-hold cha
   assert.deepEqual(mutate.on.workflow_dispatch.inputs.operation.options, mutateOperations);
   assert.equal(mutate.on.workflow_dispatch.inputs.operation.required, true);
   // #226/#344: the two chain context inputs. No value names the release chain: a
-  // version tag proves a qualification record, so the chain has no dispatch value.
+  // version tag asserts the sealed artifact, so the chain has no dispatch value.
   const deliveryTrigger = mutate.on.workflow_dispatch.inputs.delivery_trigger;
   assert.equal(deliveryTrigger.type, 'choice');
   assert.deepEqual(deliveryTrigger.options, ['deploy', 'manual', 'publish']);

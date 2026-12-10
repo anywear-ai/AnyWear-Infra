@@ -159,7 +159,7 @@ test('a Client publication dispatches smoke/deploy-smoke and nothing else', () =
   const payload = gatePayload(publishEnv());
   assert.deepEqual(payload, { operation: 'smoke', trigger: 'deploy-smoke', worker_slot_offset: '0', dispatched_by: key });
   assert.equal(Object.hasOwn(payload, 'expected_service_commit'), false,
-    'a publication seals no qualification record, so it names no expected commit');
+    'a publication dispatches only the post-publication smoke, so it names no expected commit');
   // #416: a publication also names no agent — the smoke assertion is skipped.
   assert.deepEqual(Object.keys(payload).filter(name => name.includes('agent') || name === 'agent_url'), []);
   assert.equal(dispatchedPair(publishEnv()), null);
