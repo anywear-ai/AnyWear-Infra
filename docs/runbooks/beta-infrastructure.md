@@ -380,9 +380,9 @@ four release-identity parameters:
 
 | Environment entry | Reviewed value |
 | --- | --- |
-| `AGENT_MODEL_PROVIDER` | `ark` |
-| `AGENT_MODEL_ID` | `doubao-seed-2-0-lite-260428` (the `Published` member of the Stylist family `doubao-seed-2-0` on 2026-12-10) |
-| `AGENT_MODEL_BASE_URL` | `https://ark.cn-beijing.volces.com/api/v3` |
+| `AGENT_MODEL_PROVIDER` | `deepseek` |
+| `AGENT_MODEL_ID` | `deepseek-v4-pro` (DeepSeek's model id; the vendor's model version is DeepSeek-V4-Pro-0813) |
+| `AGENT_MODEL_BASE_URL` | `https://api.deepseek.com` (the documented OpenAI-format base; the client appends `/chat/completions`) |
 | `AGENT_MODEL_API_KEY_SECRET_ARN` | `arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key` |
 
 The fourth value is a **partial** ARN, not a complete one: the stack imports
@@ -397,15 +397,16 @@ resolver refuses a name with that shape.
 #### The secret the operator creates
 
 The value never enters source, the template, the stack parameters, the deploy log or
-the three agent release assets. The operator creates it once, in their own session
+the three agent release assets. The operator writes it once, in their own session
 under a separate explicit authorization, after this change merges and before the
-coordinated re-deploy:
+coordinated re-deploy — `create-secret` when the name is absent, and
+`put-secret-value` on the same name when an earlier ARK key is already there:
 
 ```sh
 # account 650880818323 / ap-east-1, the operator's own session
 aws secretsmanager create-secret --region ap-east-1 \
   --name /anywear/beta/agent_model_api_key \
-  --description 'ARK chat model API key for beta-anywear-agent; bare key, no JSON envelope' \
+  --description 'DeepSeek chat model API key for beta-anywear-agent; bare key, no JSON envelope' \
   --secret-string file://<protected-file> \
   --query '{ARN:ARN,Name:Name,VersionId:VersionId}' --output json
 
@@ -414,6 +415,16 @@ aws secretsmanager describe-secret --region ap-east-1 \
   --query '{ARN:ARN,Name:Name,KmsKeyId:KmsKeyId}' --output json
 
 aws sts get-caller-identity --query '{Account:Account,Arn:Arn}' --output json
+```
+
+If the name already exists — the ARK value this switch replaces — `create-secret` fails
+on it. Write the new value on the same name instead, then run the same two reads:
+
+```sh
+aws secretsmanager put-secret-value --region ap-east-1 \
+  --secret-id /anywear/beta/agent_model_api_key \
+  --secret-string file://<protected-file> \
+  --query '{ARN:ARN,Name:Name,VersionId:VersionId}' --output json
 ```
 
 - `--name` must match `/anywear/beta/agent_model_api_key` byte for byte; any other
@@ -435,7 +446,7 @@ definition (`ecs describe-task-definition`, an existing runtime-session grant) a
 deployed template it already fetched, and prints one line:
 
 ```json
-{"gate":"beta-anywear-agent-model-configuration","result":"proven","task_definition":"arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent:<n>","environment":["AGENT_MODEL_PROVIDER","AGENT_MODEL_ID","AGENT_MODEL_BASE_URL","AGENT_MODEL_API_KEY_SECRET_ARN"],"provider":"ark","model_id":"doubao-seed-2-0-lite-260428","base_url":"https://ark.cn-beijing.volces.com/api/v3","secret_arn":"arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key","task_role_secret_statements":2}
+{"gate":"beta-anywear-agent-model-configuration","result":"proven","task_definition":"arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent:<n>","environment":["AGENT_MODEL_PROVIDER","AGENT_MODEL_ID","AGENT_MODEL_BASE_URL","AGENT_MODEL_API_KEY_SECRET_ARN"],"provider":"deepseek","model_id":"deepseek-v4-pro","base_url":"https://api.deepseek.com","secret_arn":"arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key","task_role_secret_statements":2}
 ```
 
 It refuses the run, naming the field, when the registered task definition
@@ -470,11 +481,12 @@ base-URL change is one reviewed diff to `AGENT_MODEL_DECLARATION` in
 `lib/contracts.mjs` plus one `deploy-agent` of the same image — no reseal, no new
 parameter, no stage-contract name. To retire a model:
 
-1. Read the live ARK catalog for a `Published` successor in the same family, for
-   example `arkcli models search "seed-2-0" --modality text`.
+1. Read the provider's published model list for a successor, for example DeepSeek's
+   [Models & Pricing](https://api-docs.deepseek.com/quick_start/pricing/) page.
 2. Change the one `modelId` line (the base URL too only if the provider moved) and
-   pin the new id in `test/infra.test.ts` and `test/contracts/surface.test.mjs`, so
-   the value stays a reviewed diff rather than a deploy-time choice.
+   pin the new id in `test/contracts/surface.test.mjs`, `test/infra.test.ts` and the
+   proof-record fixture in `test/scripts/agent-deploy.test.mjs`, so the value stays a
+   reviewed diff rather than a deploy-time choice.
 3. Merge and dispatch `deploy-agent` with the same three inputs; the read-back
    refuses the run if the deployed task does not carry the new value.
 

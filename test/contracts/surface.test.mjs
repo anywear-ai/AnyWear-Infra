@@ -119,9 +119,9 @@ test('the agent model declaration resolves to exactly the four task environment 
   ]);
   assert.ok(Object.isFrozen(AGENT_MODEL_ENVIRONMENT_NAMES));
   assert.deepEqual({ ...AGENT_MODEL_DECLARATION }, {
-    provider: 'ark',
-    modelId: 'doubao-seed-2-0-lite-260428',
-    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    provider: 'deepseek',
+    modelId: 'deepseek-v4-pro',
+    baseUrl: 'https://api.deepseek.com',
     apiKeySecretName: '/anywear/beta/agent_model_api_key',
   });
   assert.ok(Object.isFrozen(AGENT_MODEL_DECLARATION));
@@ -129,9 +129,9 @@ test('the agent model declaration resolves to exactly the four task environment 
   // The reviewed declaration is the default declaration.
   const resolved = agentModelEnvironment(undefined, { account: '650880818323', region: 'ap-east-1' });
   assert.deepEqual({ ...resolved }, {
-    AGENT_MODEL_PROVIDER: 'ark',
-    AGENT_MODEL_ID: 'doubao-seed-2-0-lite-260428',
-    AGENT_MODEL_BASE_URL: 'https://ark.cn-beijing.volces.com/api/v3',
+    AGENT_MODEL_PROVIDER: 'deepseek',
+    AGENT_MODEL_ID: 'deepseek-v4-pro',
+    AGENT_MODEL_BASE_URL: 'https://api.deepseek.com',
     AGENT_MODEL_API_KEY_SECRET_ARN:
       'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key',
   });
@@ -159,10 +159,10 @@ test('the agent model resolver refuses every incomplete or malformed declaration
     /Invalid agent model declaration fields/);
   // Empty, whitespace-padded and malformed values.
   refuse({ ...declaration(), provider: '' }, /Invalid agent model provider/);
-  refuse({ ...declaration(), provider: ' ark' }, /Invalid agent model provider/);
+  refuse({ ...declaration(), provider: ' deepseek' }, /Invalid agent model provider/);
   refuse({ ...declaration(), modelId: '' }, /Invalid agent model id/);
-  refuse({ ...declaration(), modelId: 'doubao seed' }, /Invalid agent model id/);
-  refuse({ ...declaration(), baseUrl: 'http://ark.cn-beijing.volces.com/api/v3' }, /Invalid agent model base URL/);
+  refuse({ ...declaration(), modelId: 'deepseek v4' }, /Invalid agent model id/);
+  refuse({ ...declaration(), baseUrl: 'http://api.deepseek.com' }, /Invalid agent model base URL/);
   refuse({ ...declaration(), baseUrl: 'https://' }, /Invalid agent model base URL/);
   // Wrong secret names: a foreign shape, and one that looks like a complete ARN.
   refuse({ ...declaration(), apiKeySecretName: 'anywear/beta/agent_model_api_key' },
