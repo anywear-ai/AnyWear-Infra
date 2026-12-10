@@ -407,6 +407,38 @@ test('the reader rule reads the selected image first, falls back exactly once an
     (error) => error instanceof SchemaBoundaryError && error.reason === 'reader-unavailable');
 });
 
+// Issue #434 AC3: the one deployed-image fallback keeps its own attribution. A
+// failing second launch is wrapped by `launchProbe` with the fallback's source and
+// arrives with the completed selected-image attempt already recorded, so the
+// operator can tell which image failed and that the first read succeeded. This is a
+// pin: every assertion is true of the unchanged gate, and the runtime-operation
+// test pins the byte half of the same B5 case.
+test('the deployed-image launch failure names the fallback and keeps the selected attempt', async () => {
+  const launches = [];
+  const launcherMessage = 'the one-shot launcher exited 1 before any task existed: '
+    + 'it registered no task definition, and its own stdout and stderr are in this step log above';
+  await assert.rejects(readSchemaBoundaryEvidence({ io: {}, release, deployedRevision,
+    probe: async (io, revision) => {
+      launches.push(revision);
+      if (launches.length === 1) return taskOf(0);
+      throw new Error(launcherMessage);
+    },
+    readLog: async () => null }),
+  (error) => error instanceof SchemaBoundaryError
+    && error.reason === 'reader-failed'
+    && error.message.startsWith('reader-failed: the deployed-image verify task could not be launched: ')
+    && error.message.endsWith(launcherMessage)
+    && error.evidence.reader.source === 'deployed-image'
+    && error.evidence.reader.service_sha === deployedRevision.serviceCommit
+    && error.evidence.reader.image_digest === deployedRevision.imageDigest
+    && error.evidence.readers.length === 1
+    && error.evidence.readers[0].source === 'selected-image'
+    && error.evidence.readers[0].exit_code === 0
+    && error.evidence.applied_rows.length === 0);
+  assert.equal(launches.length, 2, 'the selected launch and one fallback, never a third');
+  assert.deepEqual(launches.map((revision) => revision.digest), [IMAGE_DIGEST, deployedRevision.imageDigest]);
+});
+
 // Issue #252: the verify one-shot's exit 4 is a `schema-journal` connect timeout
 // (`CONNECT_TIMEOUT`), not a schema-boundary disagreement. The selected image is
 // judged first, so the refusal happens before any journal read or fallback.
@@ -1072,6 +1104,9 @@ test('the Beta runbook lists every boundary reason and the reader rule names all
   // reads plus its one migration task cannot be misread against it.
   assert.match(paragraph, /At most two one-shot launches happen per gate\s+invocation/);
   assert.match(paragraph, /600 seconds/);
+  // Issue #434: a launch that starts no task, or prints no single readable task
+  // identity, states the observed launch state above the launcher's own bytes.
+  assert.match(paragraph, /the launcher's own stdout and stderr/);
 });
 
 // Issue #421: the runbook records the delivery path's carry-forward and the one

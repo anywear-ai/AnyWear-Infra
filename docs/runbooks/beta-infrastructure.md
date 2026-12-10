@@ -870,7 +870,12 @@ template synthesis, so a refusal that is not carried leaves the Runtime stack's
   timeout: the ECS `TasksStopped` waiter's shipped 100 attempts of 6 seconds
   (about 600 seconds), inside the runner's 4,200-second process timeout and the
   `deploy` job's 120 minutes. A run that reaches the waiter's ceiling fails,
-  leaves the task running and names the task it left.
+  leaves the task running and names the task it left. A launch that starts no
+  task, or prints no single readable task identity, makes the gate refuse
+  `reader-failed` with a sentence stating which launch state it observed, and
+  the launcher's own stdout and stderr are written to the step log above that
+  refusal; that launch state is never inferred from the launcher's exit status
+  alone.
 - **The follow-up the message cannot carry.** The exit code proves one class and
   the message carries one action; three classes need a second step. For
   `reader-configuration-invalid` (5) read the task stream: it names which
