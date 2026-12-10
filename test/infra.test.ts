@@ -1849,6 +1849,95 @@ describe('Issue #415 runtime-role agent service read surface', () => {
   });
 });
 
+// Issue #418: the gate's recovery scene stops the agent task while a live run
+// still owns it and then asserts the recovery scan reclaimed that run with no
+// second effect, so `beta-e2e-qualification-role` needs exactly one
+// `ecs:StopTask` on the Beta cluster's tasks. The statement reuses the task ARN
+// and cluster condition `describeRuntime(e2e)` already reads. Removing it,
+// dropping or rewording the cluster condition, or widening the resource fails
+// here, and no other dedicated principal may carry the stop.
+describe('Issue #418 E2E gate task-stop surface', () => {
+  const e2eRole = 'beta-e2e-qualification-role';
+  const taskArn = 'arn:aws:ecs:ap-east-1:650880818323:task/beta-anywear/*';
+  const clusterArn = 'arn:aws:ecs:ap-east-1:650880818323:cluster/beta-anywear';
+  // The synthesized ARNs are `Fn::Join`s over partition/region/account refs;
+  // render them the way the deployed template resolves those refs.
+  const render = (value: any): any => {
+    if (Array.isArray(value)) return value.map(render);
+    if (value && typeof value === 'object') {
+      if (value.Ref === 'AWS::Partition') return 'aws';
+      if (value.Ref === 'AWS::Region') return 'ap-east-1';
+      if (value.Ref === 'AWS::AccountId') return '650880818323';
+      if (value['Fn::Join']) {
+        const [separator, parts] = value['Fn::Join'];
+        return parts.map(render).join(separator);
+      }
+      return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, render(entry)]));
+    }
+    return value;
+  };
+  const policiesFor = (template: any): any[] => (Object.values(template.Resources) as any[])
+    .filter((resource) => ['AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy'].includes(resource.Type)
+      && Array.isArray(resource.Properties?.PolicyDocument?.Statement));
+  const grantsFor = (template: any, name: string): any[] => policiesFor(template)
+    .filter((policy) => policy.Properties.Roles?.includes(name))
+    .flatMap((policy) => policy.Properties.PolicyDocument.Statement);
+  const stopGrants = (template: any, name: string): any[] => grantsFor(template, name)
+    .filter((statement) => [statement.Action].flat().includes('ecs:StopTask'));
+
+  it('grants the gate principal one cluster-bound stop on the Beta cluster tasks', () => {
+    const template = synthesizePlatform('beta');
+    const stops = stopGrants(template, e2eRole);
+    expect(stops).toHaveLength(1);
+    const [stop] = stops;
+    expect(stop.Effect).toBe('Allow');
+    // Exactly the one action: no describe, run, register or update rides on this
+    // statement, so the grant cannot widen into a task-launch or service surface.
+    expect([stop.Action].flat()).toEqual(['ecs:StopTask']);
+    expect(Object.keys(stop).sort()).toEqual(['Action', 'Condition', 'Effect', 'Resource']);
+    // The resource is the cluster's whole task family — ECS task ARNs carry no
+    // service segment — and never `*`, a service, or a task definition.
+    expect(render([stop.Resource].flat())).toEqual([taskArn]);
+    // The cluster condition is the bound: it names Beta's one cluster, which is
+    // also the `ecs:cluster` context the authorization preflight simulates.
+    const clusters = (Object.entries(template.Resources) as [string, any][])
+      .filter(([, resource]) => resource.Type === 'AWS::ECS::Cluster');
+    expect(clusters).toHaveLength(1);
+    const [clusterId, cluster] = clusters[0];
+    expect(cluster.Properties.ClusterName).toBe('beta-anywear');
+    expect(`arn:aws:ecs:ap-east-1:650880818323:cluster/${cluster.Properties.ClusterName}`).toBe(clusterArn);
+    expect(render(stop.Condition)).toEqual({ ArnEquals: { 'ecs:cluster': { 'Fn::GetAtt': [clusterId, 'Arn'] } } });
+  });
+
+  it('keeps the task stop on the reviewed Beta principals only', () => {
+    const template = synthesizePlatform('beta');
+    // Resolve every policy holder to its role name, so a new statement on any
+    // role — not only a renamed one — is visible here. The one pre-existing Beta
+    // task stop in this template is the Foundation-era pipeline role's drill; the
+    // cleanup operation's state machine stop lives in the Runtime stack and is
+    // neither widened nor removed by #418.
+    const stoppingRoles = policiesFor(template)
+      .filter((policy) => policy.Properties.PolicyDocument.Statement
+        .some((statement: any) => [statement.Action].flat().includes('ecs:StopTask')))
+      .flatMap((policy) => [policy.Properties.Roles].flat().map((role: any) => (
+        typeof role === 'string' ? role : template.Resources[role.Ref]?.Properties?.RoleName)))
+      .sort();
+    expect(stoppingRoles).toEqual(['beta-e2e-qualification-role', 'beta-github-actions-pipeline-role']);
+    for (const name of ['beta-infra-deploy-role', 'beta-infra-runtime-role', 'beta-service-data-role',
+      'beta-client-publish-role']) {
+      expect(stopGrants(template, name)).toHaveLength(0);
+    }
+    // The narrowed E2E surface from #358 keeps its other ECS actions: the new
+    // statement adds the stop without touching the describe/list/one-shot grants.
+    const e2eEcs = grantsFor(template, e2eRole)
+      .flatMap((statement) => [statement.Action].flat())
+      .filter((action) => action.startsWith('ecs:'));
+    expect(new Set(e2eEcs)).toEqual(new Set(['ecs:DescribeServices', 'ecs:DescribeTasks', 'ecs:ListTasks',
+      'ecs:DescribeTaskDefinition', 'ecs:StopTask', 'ecs:RegisterTaskDefinition', 'ecs:TagResource',
+      'ecs:RunTask', 'ecs:DeregisterTaskDefinition']));
+  });
+});
+
 describe('Agent Runtime stack (Issue #415)', () => {
   function synthesizeAgent(): Record<string, any> {
     const app = new cdk.App();
