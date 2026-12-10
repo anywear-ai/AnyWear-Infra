@@ -42,7 +42,10 @@ const ZONES = ['ap-east-1a', 'ap-east-1b'];
  * `AGENT_MODEL_DECLARATION` — the provider, the model id, the base URL and the
  * partial ARN of the `/anywear/beta/agent_model_api_key` secret — spread into the
  * container's environment, with one read grant on the task role. None of them is a
- * parameter, so the deploy's parameter surface stays exactly the four.
+ * parameter, so the deploy's parameter surface stays exactly the four. Since #439
+ * the environment also carries the two Cognito identifiers the image verifies a
+ * bearer against, read from `/anywear/beta/cognito_user_pool_id` and
+ * `/anywear/beta/cognito_client_id` like every other stage-base input.
  */
 export class AgentRuntimeStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: AgentRuntimeStackProps) {
@@ -144,6 +147,16 @@ export class AgentRuntimeStack extends cdk.Stack {
       region: cdk.Stack.of(this).region,
     });
 
+    // Issue #439: the identity the image's `createVerifier` reads is the stage's
+    // published Cognito pair — the same two `/anywear/beta/*` parameters the API
+    // task already carries — so one access token is valid for the Service and the
+    // agent. Both are identifiers, not credentials: they are resolved at synthesis
+    // and enter only the container's `environment`, never `secrets`.
+    const agentCognito = Object.freeze({
+      COGNITO_USER_POOL_ID: read('cognito_user_pool_id'),
+      COGNITO_CLIENT_ID: read('cognito_client_id'),
+    });
+
     const logGroup = new logs.LogGroup(this, 'AgentLogGroup', {
       logGroupName: `/anywear/${stage}/agent`,
       retention: logs.RetentionDays.TWO_WEEKS,
@@ -172,6 +185,7 @@ export class AgentRuntimeStack extends cdk.Stack {
         AGENT_DB_SECRET_ARN: agentDatabaseSecretArn.valueAsString,
         PORT: '3000',
         ...agentModel,
+        ...agentCognito,
       },
       logging: ecs.LogDrivers.awsLogs({ logGroup, streamPrefix: 'agent' }),
       portMappings: [{ containerPort: 3000, name: 'http', appProtocol: ecs.AppProtocol.http }],

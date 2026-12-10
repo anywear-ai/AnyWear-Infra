@@ -4,6 +4,8 @@ import { readFile } from 'node:fs/promises';
 import {
   deployAgent, agentCdkDeployArguments, AGENT_DEPLOY_PARAMETER_KEYS, judgeAgentChangeSet, readChatHealth,
   assertAgentModelTaskDefinition, assertAgentModelPolicy,
+  readAgentCognitoParameters, assertAgentCognitoTaskDefinition, assertAgentCognitoTemplate,
+  AGENT_COGNITO_PARAMETERS, AGENT_COGNITO_ENVIRONMENT_NAMES,
 } from '../../scripts/lib/agent-deploy.mjs';
 import { AGENT_MODEL_DECLARATION, agentModelEnvironment } from '../../lib/contracts.mjs';
 
@@ -52,14 +54,47 @@ const MODEL_SECRET_ARN = 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/
 const expectedModel = () => agentModelEnvironment(AGENT_MODEL_DECLARATION,
   { account: '650880818323', region: 'ap-east-1' });
 
+// Issue #439: the two published Cognito identifiers and the stage-parameter paths
+// CloudFormation resolves them from.
+const COGNITO_VALUES = Object.freeze({
+  COGNITO_USER_POOL_ID: 'ap-east-1_XqXt4Kw1L',
+  COGNITO_CLIENT_ID: '4jp37atfitq59hmjo404342int',
+});
+const stageParameters = () => ({
+  '/anywear/beta/api_base_url': API_BASE_URL,
+  '/anywear/beta/cognito_user_pool_id': COGNITO_VALUES.COGNITO_USER_POOL_ID,
+  '/anywear/beta/cognito_client_id': COGNITO_VALUES.COGNITO_CLIENT_ID,
+});
+const withoutParameter = (parameter) => {
+  const map = stageParameters();
+  delete map[parameter];
+  return map;
+};
+
 // The deployed agent stack's task definition and task role, in the shape
 // `cloudformation get-template` returns: the four model values as environment
-// entries and one name-derived `-??????` secret statement on the task role.
+// entries, the two Cognito identifiers as refs to defaulted SSM imports, and one
+// name-derived `-??????` secret statement on the task role.
 const deployedTemplate = () => ({
+  Parameters: {
+    CognitoUserPoolIdParameter: { Type: 'AWS::SSM::Parameter::Value<String>',
+      Default: '/anywear/beta/cognito_user_pool_id' },
+    CognitoClientIdParameter: { Type: 'AWS::SSM::Parameter::Value<String>',
+      Default: '/anywear/beta/cognito_client_id' },
+  },
   Resources: {
     AgentTaskDefinition51789D54: {
       Type: 'AWS::ECS::TaskDefinition',
-      Properties: { TaskRoleArn: { 'Fn::GetAtt': ['AgentTaskRoleAB8558E5', 'Arn'] } },
+      Properties: {
+        TaskRoleArn: { 'Fn::GetAtt': ['AgentTaskRoleAB8558E5', 'Arn'] },
+        ContainerDefinitions: [{
+          Name: 'AgentContainer',
+          Environment: [
+            { Name: 'COGNITO_USER_POOL_ID', Value: { Ref: 'CognitoUserPoolIdParameter' } },
+            { Name: 'COGNITO_CLIENT_ID', Value: { Ref: 'CognitoClientIdParameter' } },
+          ],
+        }],
+      },
     },
     AgentTaskRoleAB8558E5: {
       Type: 'AWS::IAM::Role',
@@ -85,19 +120,22 @@ const deployedTemplate = () => ({
   },
 });
 
-// The seven entries the stack had before #436, plus the four model values.
+// The seven entries the stack had before #436, the four model values and #439's two
+// Cognito identifiers.
 const taskEnvironment = () => [
   ['STAGE', 'beta'], ['NODE_ENV', 'production'], ['AWS_REGION', 'ap-east-1'],
   ['AGENT_COMMIT_SHA', AGENT_COMMIT], ['IMAGE_DIGEST', IMAGE_DIGEST],
   ['AGENT_DB_SECRET_ARN', SECRET_ARN], ['PORT', '3000'],
 ].map(([name, value]) => ({ name, value })).concat(
-  Object.entries(expectedModel()).map(([name, value]) => ({ name, value })));
+  Object.entries(expectedModel()).map(([name, value]) => ({ name, value })),
+  Object.entries(COGNITO_VALUES).map(([name, value]) => ({ name, value })));
 
 const deployedTaskDefinition = (overrides = {}) => ({
   containerDefinitions: [{ name: 'AgentContainer', environment: taskEnvironment(), ...overrides }],
 });
 
-function fakeIo({ changeSet, definition = deployedTaskDefinition(), template = deployedTemplate() } = {}) {
+function fakeIo({ changeSet, definition = deployedTaskDefinition(), template = deployedTemplate(),
+  ssm = stageParameters() } = {}) {
   const calls = [];
   const io = {
     now: () => Date.parse('2026-12-08T00:00:00.000Z'),
@@ -108,7 +146,12 @@ function fakeIo({ changeSet, definition = deployedTaskDefinition(), template = d
     async aws(args) {
       calls.push(['runtime-session', ...args.slice(0, 2)]);
       if (args[0] === 'sts') return { Account: '650880818323' };
-      if (args[0] === 'ssm') return { Parameter: { Value: API_BASE_URL } };
+      if (args[0] === 'ssm') {
+        const name = args[args.indexOf('--name') + 1];
+        calls.push(['ssm-read', name]);
+        // Keyed by parameter name, so an absent or altered stage value is testable.
+        return name in ssm ? { Parameter: { Value: ssm[name] } } : {};
+      }
       if (args[0] === 'ecr') return { imageDetails: [{ imageDigest: IMAGE_DIGEST, imageTags: [TAG] }] };
       // Issue #436: the post-settle read-back reads the settled service's own task
       // definition under this existing runtime session.
@@ -534,4 +577,194 @@ test('assertAgentModelPolicy accepts only the one model read and no KMS or VLM s
   /must not name the stage VLM credential/);
   // A template that does not name the task role cannot prove the grant.
   assert.throws(() => assertAgentModelPolicy({ Resources: {} }, expected), /exactly one task definition/);
+});
+
+// --------------------------------------------------------------------------
+// Issue #439: the Cognito configuration. The two stage identifiers are read before
+// the first mutation, so a stage that cannot publish them is refused while Beta is
+// unchanged, and the settled task definition plus the deployed template prove both
+// entries after the settle. Identifiers are not credentials: no Secrets Manager
+// call and no container `secrets`.
+
+test('the Cognito read refuses an absent, empty, whitespace-padded or malformed parameter before any mutation', async () => {
+  const cases = [
+    ['absent pool id', withoutParameter('/anywear/beta/cognito_user_pool_id'),
+      /cognito_user_pool_id; it is absent or empty/],
+    ['empty pool id', { ...stageParameters(), '/anywear/beta/cognito_user_pool_id': '' },
+      /cognito_user_pool_id; it is absent or empty/],
+    ['whitespace-padded pool id', { ...stageParameters(),
+      '/anywear/beta/cognito_user_pool_id': ` ${COGNITO_VALUES.COGNITO_USER_POOL_ID}` },
+    /cognito_user_pool_id without surrounding whitespace/],
+    ['trailing-whitespace pool id', { ...stageParameters(),
+      '/anywear/beta/cognito_user_pool_id': `${COGNITO_VALUES.COGNITO_USER_POOL_ID}\n` },
+    /cognito_user_pool_id without surrounding whitespace/],
+    ['malformed pool id', { ...stageParameters(), '/anywear/beta/cognito_user_pool_id': 'not-a-pool' },
+      /Cognito user pool id of the form <region>_<id> at \/anywear\/beta\/cognito_user_pool_id/],
+    ['absent client id', withoutParameter('/anywear/beta/cognito_client_id'),
+      /cognito_client_id; it is absent or empty/],
+    ['empty client id', { ...stageParameters(), '/anywear/beta/cognito_client_id': '' },
+      /cognito_client_id; it is absent or empty/],
+    ['whitespace-padded client id', { ...stageParameters(),
+      '/anywear/beta/cognito_client_id': ` ${COGNITO_VALUES.COGNITO_CLIENT_ID} ` },
+    /cognito_client_id without surrounding whitespace/],
+  ];
+  for (const [label, ssm, pattern] of cases) {
+    const { io, calls } = fakeIo({ ssm });
+    let schemaGateCalls = 0;
+    await assert.rejects(deployAgent({ ...common, io, env: env(), inputs: inputs(),
+      github: async () => ({ type: 'submodule', sha: API_COMMIT }),
+      schemaGate: async () => { schemaGateCalls += 1; return {}; } }), pattern, label);
+    // The refusal precedes every mutation: no one-shot task of any family
+    // (bootstrap, schema-journal probe, migrate), no change set and no read-back.
+    assert.equal(calls.some((call) => call[0] === 'oneShot'), false, `${label}: no one-shot task`);
+    assert.equal(schemaGateCalls, 0, `${label}: no schema-journal probe`);
+    assert.equal(calls.some((call) => call[0] === 'change-set'), false, `${label}: no create-change-set`);
+    assert.equal(calls.some((call) => call[0] === 'deleted-change-set'
+      || call[0] === 'executed-change-set'), false, label);
+    assert.equal(calls.some((call) => call[0] === 'describe-task-definition'), false, label);
+    assert.equal(calls.some((call) => call[0] === 'secretsmanager'), false, label);
+  }
+});
+
+test('a passing deploy reads both identifiers before the mutations and prints the Cognito proof first', async () => {
+  const { io, calls } = fakeIo();
+  const floorSpy = async () => { calls.push(['serviceFloor']); return 13; };
+  const { lines } = await captureStdout(() => deployAgent({ ...common, io, env: env(), inputs: inputs(),
+    github: async () => ({ type: 'submodule', sha: API_COMMIT }),
+    serviceFloor: floorSpy,
+    settle: async () => { calls.push(['settle']); return settledService(); },
+    chatHealth: async () => chatHealthBody(), bake: async () => passingBake() }));
+
+  const index = (predicate) => calls.findIndex(predicate);
+  const poolRead = index((call) => call[0] === 'ssm-read' && call[1] === '/anywear/beta/cognito_user_pool_id');
+  const clientRead = index((call) => call[0] === 'ssm-read' && call[1] === '/anywear/beta/cognito_client_id');
+  const floor = index((call) => call[0] === 'serviceFloor');
+  const firstMutation = index((call) => call[0] === 'oneShot');
+  const changeSet = index((call) => call[0] === 'change-set');
+  const settle = index((call) => call[0] === 'settle');
+  const readBack = index((call) => call[0] === 'describe-task-definition');
+  assert.ok(poolRead >= 0 && clientRead >= 0, 'both published identifiers are read');
+  // Immediately after the api_base_url read: before the live floor, the pair rules,
+  // agent-bootstrap, the schema probe, agent-migrate and the change set.
+  assert.ok(poolRead < floor && clientRead < floor, 'both reads precede the /health floor');
+  assert.ok(clientRead < firstMutation && clientRead < changeSet, 'both reads precede the first mutation');
+  assert.ok(readBack > settle, 'the read-back runs after the settle');
+  assert.equal(calls.some((call) => call[0] === 'secretsmanager'), false, 'no Secrets Manager call');
+
+  const cognitoLine = lines.find((entry) => entry.includes('"gate":"beta-anywear-agent-cognito-configuration"'));
+  const modelLine = lines.find((entry) => entry.includes('"gate":"beta-anywear-agent-model-configuration"'));
+  assert.ok(cognitoLine, 'the Cognito proof line is printed');
+  assert.deepEqual(JSON.parse(cognitoLine), {
+    gate: 'beta-anywear-agent-cognito-configuration',
+    result: 'proven',
+    task_definition: settledService().service.task_definition,
+    environment: [...AGENT_COGNITO_ENVIRONMENT_NAMES],
+    user_pool_id: COGNITO_VALUES.COGNITO_USER_POOL_ID,
+    client_id: COGNITO_VALUES.COGNITO_CLIENT_ID,
+    parameters: Object.fromEntries(AGENT_COGNITO_PARAMETERS.map((row) => [row.name, row.parameter])),
+    container_secrets: 0,
+  });
+  assert.ok(modelLine, 'the model proof line still prints');
+  assert.ok(lines.indexOf(cognitoLine) < lines.indexOf(modelLine),
+    'the Cognito line precedes the model line');
+});
+
+test('assertAgentCognitoTaskDefinition accepts only the two published identifiers and no secrets', () => {
+  assert.deepEqual(assertAgentCognitoTaskDefinition(deployedTaskDefinition(), COGNITO_VALUES),
+    COGNITO_VALUES);
+  const refuse = (definition, pattern) =>
+    assert.throws(() => assertAgentCognitoTaskDefinition(definition, COGNITO_VALUES), pattern);
+
+  // A missing name is the configuration the running task refuses chat over.
+  refuse(deployedTaskDefinition({ environment: taskEnvironment()
+    .filter((entry) => entry.name !== 'COGNITO_USER_POOL_ID') }),
+  /does not carry COGNITO_USER_POOL_ID; the Cognito configuration is incomplete/);
+  refuse(deployedTaskDefinition({ environment: taskEnvironment()
+    .filter((entry) => entry.name !== 'COGNITO_CLIENT_ID') }),
+  /does not carry COGNITO_CLIENT_ID; the Cognito configuration is incomplete/);
+  // A wrong value is refused naming both sides.
+  refuse(deployedTaskDefinition({ environment: taskEnvironment().map((entry) =>
+    (entry.name === 'COGNITO_CLIENT_ID' ? { ...entry, value: 'another-client-id' } : entry)) }),
+  /carries COGNITO_CLIENT_ID another-client-id, not the published 4jp37atfitq59hmjo404342int/);
+  // A duplicate name could shadow the published entry at registration.
+  refuse(deployedTaskDefinition({ environment: taskEnvironment()
+    .concat([{ name: 'COGNITO_CLIENT_ID', value: COGNITO_VALUES.COGNITO_CLIENT_ID }]) }),
+  /declares a duplicate name/);
+  // Identifiers are not credentials, so a `secrets:` injection is refused.
+  refuse(deployedTaskDefinition({ secrets: [{ name: 'COGNITO_CLIENT_ID', valueFrom: SECRET_ARN }] }),
+    /must not inject container secrets/);
+  // Shape refusals.
+  refuse(undefined, /task definition is unavailable/);
+  refuse({ containerDefinitions: [{ name: 'One' }, { name: 'Two' }] }, /exactly one container/);
+  refuse({ containerDefinitions: [{ name: 'AgentContainer' }] }, /environment is unavailable/);
+});
+
+test('assertAgentCognitoTemplate accepts only the two defaulted SSM references and no secrets', () => {
+  const expectedPaths = {
+    COGNITO_USER_POOL_ID: '/anywear/beta/cognito_user_pool_id',
+    COGNITO_CLIENT_ID: '/anywear/beta/cognito_client_id',
+  };
+  assert.deepEqual(assertAgentCognitoTemplate(deployedTemplate()), expectedPaths);
+
+  const containerOf = (template) => template.Resources.AgentTaskDefinition51789D54
+    .Properties.ContainerDefinitions[0];
+  const withEnvironment = (overrides) => {
+    const template = deployedTemplate();
+    for (const [name, value] of Object.entries(overrides)) {
+      containerOf(template).Environment.find((entry) => entry.Name === name).Value = value;
+    }
+    return template;
+  };
+
+  // A literal value would paste a stage identifier into the template.
+  assert.throws(() => assertAgentCognitoTemplate(withEnvironment(
+    { COGNITO_USER_POOL_ID: COGNITO_VALUES.COGNITO_USER_POOL_ID })),
+  /carries a literal value for COGNITO_USER_POOL_ID; it must resolve from \/anywear\/beta\/cognito_user_pool_id/);
+  // A wrong `Default` resolves a different parameter path.
+  {
+    const template = deployedTemplate();
+    template.Parameters.CognitoUserPoolIdParameter.Default = '/anywear/beta/other_user_pool_id';
+    assert.throws(() => assertAgentCognitoTemplate(template),
+      /resolves from \/anywear\/beta\/other_user_pool_id, not \/anywear\/beta\/cognito_user_pool_id/);
+  }
+  // A plain `String` parameter would take the default as the value.
+  {
+    const template = deployedTemplate();
+    template.Parameters.CognitoClientIdParameter.Type = 'String';
+    assert.throws(() => assertAgentCognitoTemplate(template),
+      /has type String, not AWS::SSM::Parameter::Value<String>/);
+  }
+  // A missing name and a Ref to an undeclared parameter.
+  {
+    const template = deployedTemplate();
+    containerOf(template).Environment = containerOf(template).Environment
+      .filter((entry) => entry.Name !== 'COGNITO_CLIENT_ID');
+    assert.throws(() => assertAgentCognitoTemplate(template),
+      /must carry COGNITO_CLIENT_ID exactly once in the container environment \(observed 0\)/);
+  }
+  assert.throws(() => assertAgentCognitoTemplate(withEnvironment(
+    { COGNITO_CLIENT_ID: { Ref: 'UndeclaredParameter' } })),
+  /Ref to the undeclared parameter UndeclaredParameter/);
+  // An identifier injected through `Secrets` is a credential, not configuration.
+  {
+    const template = deployedTemplate();
+    containerOf(template).Secrets = [{ Name: 'COGNITO_CLIENT_ID', ValueFrom: SECRET_ARN }];
+    assert.throws(() => assertAgentCognitoTemplate(template),
+      /must not declare container secrets/);
+  }
+  // Shape refusals.
+  assert.throws(() => assertAgentCognitoTemplate({}), /has no Resources to prove/);
+  assert.throws(() => assertAgentCognitoTemplate({ Resources: {} }),
+    /exactly one task definition/);
+});
+
+test('readAgentCognitoParameters reads both published parameters in order and returns the pair', async () => {
+  const reads = [];
+  const io = { async aws(args) {
+    reads.push(args[args.indexOf('--name') + 1]);
+    return { Parameter: { Value: args[args.indexOf('--name') + 1] === '/anywear/beta/cognito_user_pool_id'
+      ? COGNITO_VALUES.COGNITO_USER_POOL_ID : COGNITO_VALUES.COGNITO_CLIENT_ID } };
+  } };
+  assert.deepEqual(await readAgentCognitoParameters(io), COGNITO_VALUES);
+  assert.deepEqual(reads, ['/anywear/beta/cognito_user_pool_id', '/anywear/beta/cognito_client_id']);
 });

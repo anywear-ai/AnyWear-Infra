@@ -231,6 +231,161 @@ export function assertAgentModelPolicy(template, expected) {
   return Object.freeze({ statements: secrets.length, resource: modelResource });
 }
 
+// --------------------------------------------------------------------------
+// Agent Cognito configuration (Issue #439)
+//
+// The two identifiers are stage-base values the Platform stack publishes, not
+// release identity and not credentials: the same pair the API task already carries
+// under the same two spellings. The deploy reads them under the existing runtime
+// session before the first mutation, so a stage that cannot publish the identity is
+// refused while Beta is still unchanged, and compares them with the settled task
+// definition after the settle. No Secrets Manager call is made: these are
+// identifiers, so the container's `secrets` block stays empty.
+
+export const AGENT_COGNITO_PARAMETERS = Object.freeze([
+  Object.freeze({ name: 'COGNITO_USER_POOL_ID', parameter: '/anywear/beta/cognito_user_pool_id' }),
+  Object.freeze({ name: 'COGNITO_CLIENT_ID', parameter: '/anywear/beta/cognito_client_id' }),
+]);
+export const AGENT_COGNITO_ENVIRONMENT_NAMES = Object.freeze(
+  AGENT_COGNITO_PARAMETERS.map((row) => row.name));
+
+// The verifier derives its JWKS host from the pool id's `<region>_` prefix, so a
+// malformed id fails every verification silently instead of loudly: the published
+// value must look like a Cognito user pool id, not merely be non-empty.
+const COGNITO_USER_POOL_ID = /^[a-z]{2}(?:-[a-z]+)+-\d+_[A-Za-z0-9]+$/;
+
+/**
+ * Read the two published Cognito identifiers before the first mutation.
+ *
+ * Absent, empty, whitespace-padded and malformed values are refused by name:
+ * CloudFormation would otherwise fail the stack update at SSM resolution, after
+ * `agent-bootstrap` and `agent-migrate` had already changed Beta. The same pair is
+ * what the post-settle read-back compares the registered task definition against.
+ */
+export async function readAgentCognitoParameters(io) {
+  const wanted = {};
+  for (const { name, parameter } of AGENT_COGNITO_PARAMETERS) {
+    const observed = (await io.aws(['ssm', 'get-parameter', '--name', parameter]))?.Parameter?.Value;
+    if (typeof observed !== 'string' || observed === '') {
+      throw new Error(`deploy-agent requires the stage parameter ${parameter}; it is absent or empty`);
+    }
+    if (observed !== observed.trim()) {
+      throw new Error(`deploy-agent requires the stage parameter ${parameter} without surrounding whitespace; observed ${JSON.stringify(observed)}`);
+    }
+    if (name === 'COGNITO_USER_POOL_ID' && !COGNITO_USER_POOL_ID.test(observed)) {
+      throw new Error(`deploy-agent requires a Cognito user pool id of the form <region>_<id> at ${parameter}; observed ${JSON.stringify(observed)}`);
+    }
+    wanted[name] = observed;
+  }
+  return Object.freeze(wanted);
+}
+
+/**
+ * Prove the registered agent task definition carries the two Cognito identifiers
+ * with the published values and no secret injection (Issue #439).
+ *
+ * Both names must appear exactly once, with the value read before the mutation, and
+ * the container must declare no `secrets`: the identifiers are configuration, never
+ * credentials.
+ */
+export function assertAgentCognitoTaskDefinition(definition, expected) {
+  if (!definition || typeof definition !== 'object') {
+    throw new Error('The deployed agent task definition is unavailable');
+  }
+  const containers = definition.containerDefinitions;
+  if (!Array.isArray(containers) || containers.length !== 1) {
+    throw new Error('The deployed agent task definition must carry exactly one container');
+  }
+  const container = containers[0];
+  const environment = container?.environment;
+  if (!Array.isArray(environment)) {
+    throw new Error('The deployed agent task definition environment is unavailable');
+  }
+  if (environment.some((entry) => typeof entry?.name !== 'string')) {
+    throw new Error('The deployed agent task definition environment declares an unnamed entry');
+  }
+  const names = environment.map((entry) => entry.name);
+  if (new Set(names).size !== names.length) {
+    throw new Error('The deployed agent task definition environment declares a duplicate name');
+  }
+  const observed = new Map();
+  for (const entry of environment) {
+    if (!AGENT_COGNITO_ENVIRONMENT_NAMES.includes(entry.name)) continue;
+    observed.set(entry.name, entry.value);
+  }
+  const wanted = {};
+  for (const name of AGENT_COGNITO_ENVIRONMENT_NAMES) {
+    if (!observed.has(name)) {
+      throw new Error(`The deployed agent task definition does not carry ${name}; the Cognito configuration is incomplete (observed ${[...observed.keys()].join(', ') || 'no COGNITO_* entry'})`);
+    }
+    if (observed.get(name) !== expected?.[name]) {
+      throw new Error(`The deployed agent task definition carries ${name} ${observed.get(name)}, not the published ${expected?.[name]}`);
+    }
+    wanted[name] = observed.get(name);
+  }
+  if (container.secrets !== undefined && (!Array.isArray(container.secrets) || container.secrets.length)) {
+    throw new Error('The deployed agent task definition must not inject container secrets; the Cognito identifiers are not credentials');
+  }
+  return Object.freeze(wanted);
+}
+
+/**
+ * Prove the deployed template carries the two identifiers as parameter references
+ * (Issue #439).
+ *
+ * Each container environment value must be a `Ref` to a template parameter whose
+ * `Type` is `AWS::SSM::Parameter::Value<String>` and whose `Default` is the exact
+ * `/anywear/beta/cognito_*` path the Platform stack publishes. A literal value, a
+ * different path, a different type or a non-empty `Secrets` block is refused.
+ */
+export function assertAgentCognitoTemplate(template) {
+  const resources = template?.Resources;
+  if (!resources || typeof resources !== 'object' || Array.isArray(resources)) {
+    throw new Error('The deployed agent template has no Resources to prove');
+  }
+  const definitions = Object.values(resources)
+    .filter((resource) => resource?.Type === 'AWS::ECS::TaskDefinition');
+  if (definitions.length !== 1) {
+    throw new Error(`The deployed agent template must declare exactly one task definition (observed ${definitions.length})`);
+  }
+  const containers = definitions[0]?.Properties?.ContainerDefinitions;
+  if (!Array.isArray(containers) || containers.length !== 1) {
+    throw new Error('The deployed agent template must declare exactly one container');
+  }
+  const container = containers[0];
+  const environment = container?.Environment;
+  if (!Array.isArray(environment)) {
+    throw new Error('The deployed agent template container environment is unavailable');
+  }
+  const parameters = template.Parameters ?? {};
+  const proven = {};
+  for (const { name, parameter } of AGENT_COGNITO_PARAMETERS) {
+    const entries = environment.filter((entry) => entry?.Name === name);
+    if (entries.length !== 1) {
+      throw new Error(`The deployed agent template must carry ${name} exactly once in the container environment (observed ${entries.length})`);
+    }
+    const logicalId = entries[0]?.Value?.Ref;
+    if (typeof logicalId !== 'string') {
+      throw new Error(`The deployed agent template carries a literal value for ${name}; it must resolve from ${parameter}`);
+    }
+    const declared = parameters[logicalId];
+    if (!declared || typeof declared !== 'object') {
+      throw new Error(`The deployed agent template carries ${name} as a Ref to the undeclared parameter ${logicalId}`);
+    }
+    if (declared.Type !== 'AWS::SSM::Parameter::Value<String>') {
+      throw new Error(`The deployed agent template parameter ${logicalId} for ${name} has type ${declared.Type}, not AWS::SSM::Parameter::Value<String>`);
+    }
+    if (declared.Default !== parameter) {
+      throw new Error(`The deployed agent template parameter ${logicalId} for ${name} resolves from ${declared.Default}, not ${parameter}`);
+    }
+    proven[name] = parameter;
+  }
+  if (container.Secrets !== undefined && (!Array.isArray(container.Secrets) || container.Secrets.length)) {
+    throw new Error('The deployed agent template must not declare container secrets; the Cognito identifiers are not credentials');
+  }
+  return Object.freeze(proven);
+}
+
 /** Resolve the agent image digest for one immutable tag; a missing or ambiguous tag fails closed. */
 export async function resolveAgentImageDigest(io, tag, expectedDigest) {
   const { imageDetails } = await io.aws(['ecr', 'describe-images', '--repository-name', AGENT_IMAGE_REPOSITORY,
@@ -567,6 +722,13 @@ export async function deployAgent({ io, env, inputs,
   if (typeof apiBaseUrl !== 'string' || !/^https:\/\//.test(apiBaseUrl)) {
     throw new Error('The stage contract api_base_url is unavailable');
   }
+  // Issue #439: the identity the image verifies a bearer against is read here, before
+  // `readServiceFloor`, the pair rules, `agent-bootstrap`, the schema probe, the
+  // migration and the change set. A stage that cannot publish both identifiers
+  // refuses the run while Beta is unchanged, instead of failing the stack update at
+  // SSM resolution after the two one-shot mutations had already run. The same pair
+  // is the read-back's expected value.
+  const expectedCognito = await readAgentCognitoParameters(io);
   const liveFloor = await serviceFloor(apiBaseUrl, { sleep: io.sleep });
   const pair = assertAgentPair({ image, liveApiCommit, liveServiceCommit, liveFloor });
 
@@ -633,6 +795,19 @@ export async function deployAgent({ io, env, inputs,
     '--task-definition', settled.service.task_definition])).taskDefinition;
   assertAgentModelTaskDefinition(registered, expectedModel);
   const modelPolicy = assertAgentModelPolicy(template, expectedModel);
+  // Issue #439: the same settled definition and the deployed template the operation
+  // already fetched prove the two Cognito identifiers against the pair read before
+  // the mutation, and prove they are parameter references rather than pasted values
+  // or injected credentials.
+  const cognito = assertAgentCognitoTaskDefinition(registered, expectedCognito);
+  const cognitoParameters = assertAgentCognitoTemplate(template);
+  process.stdout.write(`${JSON.stringify({ gate: 'beta-anywear-agent-cognito-configuration', result: 'proven',
+    task_definition: settled.service.task_definition,
+    environment: AGENT_COGNITO_ENVIRONMENT_NAMES,
+    user_pool_id: cognito.COGNITO_USER_POOL_ID,
+    client_id: cognito.COGNITO_CLIENT_ID,
+    parameters: cognitoParameters,
+    container_secrets: 0 })}\n`);
   process.stdout.write(`${JSON.stringify({ gate: 'beta-anywear-agent-model-configuration', result: 'proven',
     task_definition: settled.service.task_definition,
     environment: AGENT_MODEL_ENVIRONMENT_NAMES,

@@ -360,7 +360,7 @@ reviewed effective-IAM write and read-back
 | `deploy-platform` | Deploy the persistent Platform stack from one reviewed Service artifact identity (`service_artifact_tag` + `service_commit`): the verify job reads the release and its tag ref over REST with a read-only token, requires the two Lambda bundles and the runtime policy to be present, uploaded and digest-valid (extras such as the retired legacy manifest are ignored) and downloads only those three; the deploy job proves the travelled bytes against those published digests before any credential and resolves the release tag, Service commit and ECR image digest. A Platform deploy requires the Runtime slice to be terminal when present (one writer) and reads its `ApiLoadBalancerDnsName` as the distribution origin. `deploy-runtime` sets this same origin parameter as a start's edge repair when the recorded value differs from its new load balancer, so `deploy-platform` is not a start step. The Environment deployment, the stack's events and the step log are the deployment's record |
 | `deploy-egress` / `delete-egress` | Create or delete only `AnyWearEgressStack-beta`, the disposable NAT/EIP/default-route/S3-endpoint edge. It imports the Platform VPC, NAT-placement subnet and private route-table ids from the Platform CloudFormation exports and creates only the 0.0.0.0/0 routes in those tables (no route table, no association). `delete-egress` refuses unless the Runtime stack is absent and refuses while `AnyWearAgentRuntimeStack-beta` exists, so the stop order is the agent stack, then Runtime, then Egress. Include these inputs only for their own operation |
 | `deploy-runtime` / `stop-runtime` | Deploy or delete only `AnyWearRuntimeStack-beta`, the disposable release slice. `deploy-runtime` takes the sealed Service artifact identity, downloads and strictly validates `service-schema.json`, resolves the ECR image digest, synthesises the Runtime stack from this repository on the one synthesis path before mutation, and — **before synthesis and any stack mutation** — runs the [schema-boundary gate](#schema-boundary-gate-and-applied-evidence): one bounded read-only `schema-journal` task from the existing `verify` family under the existing verification-task role compares the sealed artifact's declaration with the live applied Drizzle journal. A refusal (`asset-invalid`, `reader-unavailable`, `reader-failed`, `reader-connect-timeout`, `reader-configuration-invalid`, `reader-secret-unavailable`, `reader-image-journal-invalid`, `reader-connection-failed`, `reader-credential-refused`, `reader-privilege-insufficient`, `reader-applied-journal-invalid`, `reader-evidence-unavailable`, `live-version-unproven`, `below-minimum-version`, `journal-entry-differs`, `applied-beyond-release`, `below-minimum-migration-count`) stops the run with the stack's `LastUpdatedTime`, template and parameters unchanged and no change set. On the Service deploy chain's `delivery_trigger=deploy` the two owed reasons are the one exception: a refusal whose violations are all `below-minimum-version` and/or `below-minimum-migration-count`, with the sealed asset validated, is carried forward in the same run ([the schema carry-forward](#schema-boundary-gate-and-applied-evidence)), and only a manual dispatch or a refusal of any other kind stops the run. A compatible boundary is logged, then the operation classifies the change set: a converged set is deleted and nothing executes, and any other delta executes after the change set is **printed in full** — every row's `action`, `logical_id` and `replacement` — in the mutating job's step log. **`Replacement: false` on every row is the acceptance requirement**, read from that printed set: #377 removed the admission branch that once deleted a change set containing a `Remove` or a replacement, so `deploy-runtime` no longer refuses one and the printed set is the evidence an operator judges. (`deploy-agent` is deliberately stricter: it deletes and refuses such a set.) An absent stack stays Add-only, and a different artifact identity executes as before. Once the Runtime stack is terminal it proves both ECS service identities inside the recorded 600-second settle window and prints the `beta-anywear-ecs-identity` line with its `settle` facts — or writes the one `beta-anywear-ecs-steady-state-unmet` line and fails ([steady state, the settle window and the worker's contract](#steady-state-the-settle-window-and-the-workers-contract)) — then repairs the Beta edge: it compares the Platform stack `AnyWearPlatformStack-beta`'s `ApiOriginDomainName` parameter with the same run's `ApiLoadBalancerDnsName`, sets that one parameter when they differ (before `/health` and the bake, and with no write when they are equal) and prints `api_origin_repointed <old> -> <new>`. It then reads `/health` and bakes the unchanged 300-second six-signal gate under the read-only runtime session, compares the deployed template hash and the five parameters with the requested deployment, and prints the bake result and the `/health` floor. `stop-runtime` reads the agent stack, deletes it first when it exists and refuses a non-terminal one without deleting anything, then deletes that stack; an absent Runtime stack is the accepted no-op. Neither takes an identity phase: the synthesis has one fixed shape |
-| `deploy-agent` | Deploy the second sealed-artifact identity's compute (`AnyWearAgentRuntimeStack-beta`) from one reviewed AnyWear-Agent release (#415). It takes `agent_artifact_tag` (`agent-artifacts-<40 hex>`), `agent_commit` and `service_commit`; `service_artifact_tag` must be empty, `delivery_trigger` is only the `manual` default and `dispatched_by` must be empty, so this operation never holds and never dispatches. The judgment order is **bytes → identity → pair → bootstrap → schema → migrate → change set → settle → health → bake**, and every refusal before the first mutation leaves Beta unchanged. The `verify` job (no environment, no OIDC, no AWS call) proves the immutable release and its **exactly three** assets (`agent-image-build.json`, `agent-image.json`, `agent-schema.json`), downloads only the two it acts on, strictly loads both, and replays the sealed `service_contract` — the `api` gitlink and the anchored `MINIMUM_CLIENT_VERSION` line — on the declared Service revision with one read-only two-repository App token. The `deploy` job re-hashes the travelled bytes before any credential, assumes the deploy session for the agent stack's reads and change set, resolves the immutable `agent-artifacts-<sha>` ECR tag to exactly one digest and cross-checks it with `agent-image.json`, then reads the live Service commit from the Runtime stack and the `api` gitlink it pins through its own read-only `AnyWear-Service` token. The two pair rules run **before `agent-bootstrap` and before any change set**: rule 1 (`api_commit` equal) and rule 2 (`client_version` at or above the live `/health` floor) each print both sides and two fixes; a mismatch leaves no database, no secret value and no change set (`create-change-set` is never called). It then runs the three Platform-owned one-shot families — `agent-bootstrap` (the only agent family holding the Aurora master credential; it writes the `/anywear/beta/agent_database` secret's value and is idempotent), the read-only `agent-schema-journal` probe and `agent-migrate` — each registering its task definition and retiring it in the same run, with only an ARN in the task definition and no DSN string. The schema admission is the agent's own predicate: a missing database or applied-journal table is **zero applied and admitted**, an existing journal must be a **prefix** of the release journal (equal `created_at`/`sha256` at each shared index), `journal-entry-differs` and `applied-beyond-release` refuse, and Service's `checked_entries >= minimum_migration_count` rule is deliberately not copied because the migration runs after the gate. The change set must contain only `Add`/`Modify`: any `Replacement: True` and any `Remove` is printed row by row, deleted and refused. After the execute the stack is read back terminal with the four parameters — `AgentImageDigest`, `AgentCommitSha`, `AgentTargetGroupArn`, `AgentDatabaseSecretArn` — matching the request; `beta-anywear-agent` settles inside the recorded 600-second window; after the settle it reads the settled service's own registered task definition (`ecs describe-task-definition`, an existing runtime-session grant) and proves the deployed template's task role, so the four reviewed `AGENT_MODEL_*` values and the one model-secret read print as one `beta-anywear-agent-model-configuration` line — the operation takes no model input ([agent model configuration](#agent-model-configuration-436)); `GET /chat/health` must return the dispatched `agent_commit`, the resolved `agent_image_digest` and the pair's `service_contract.api_commit` with integer `minimum_client_version`/`service_contract.client_version`; and the 300-second three-signal bake (`agent_target_5xx_rate`, `agent_target_p95_latency`, `agent_ecs_running_not_desired`) fails the run on any breach or on missing evidence, with its probes generated by the bake itself so the request floor can be met before any caller exists — those probes are unauthenticated `GET /chat/readyz` requests, an answered status other than `200` fails `agent_target_5xx_rate` and the failure line names the route and the status, and a probe that never answers is missing evidence rather than a breach. The three signals are exactly the three deployed alarms `beta-anywear-agent-5xx`, `beta-anywear-agent-p95-latency` and `beta-anywear-agent-running-not-desired`. A publication that pushed the image and stopped before its sealed release is recovered per [recovering a failed agent publication](#recovering-a-failed-agent-publication-424); this operation consumes only the completed immutable release |
+| `deploy-agent` | Deploy the second sealed-artifact identity's compute (`AnyWearAgentRuntimeStack-beta`) from one reviewed AnyWear-Agent release (#415). It takes `agent_artifact_tag` (`agent-artifacts-<40 hex>`), `agent_commit` and `service_commit`; `service_artifact_tag` must be empty, `delivery_trigger` is only the `manual` default and `dispatched_by` must be empty, so this operation never holds and never dispatches. The judgment order is **bytes → identity → pair → bootstrap → schema → migrate → change set → settle → health → bake**, and every refusal before the first mutation leaves Beta unchanged. The `verify` job (no environment, no OIDC, no AWS call) proves the immutable release and its **exactly three** assets (`agent-image-build.json`, `agent-image.json`, `agent-schema.json`), downloads only the two it acts on, strictly loads both, and replays the sealed `service_contract` — the `api` gitlink and the anchored `MINIMUM_CLIENT_VERSION` line — on the declared Service revision with one read-only two-repository App token. The `deploy` job re-hashes the travelled bytes before any credential, assumes the deploy session for the agent stack's reads and change set, resolves the immutable `agent-artifacts-<sha>` ECR tag to exactly one digest and cross-checks it with `agent-image.json`, then reads the live Service commit from the Runtime stack and the `api` gitlink it pins through its own read-only `AnyWear-Service` token. The two pair rules run **before `agent-bootstrap` and before any change set**: rule 1 (`api_commit` equal) and rule 2 (`client_version` at or above the live `/health` floor) each print both sides and two fixes; a mismatch leaves no database, no secret value and no change set (`create-change-set` is never called). Under the same runtime session it reads the two published Cognito identifiers from `/anywear/beta/cognito_user_pool_id` and `/anywear/beta/cognito_client_id` immediately after `api_base_url` and before any mutation; an absent, empty, whitespace-padded or malformed pool id refuses the run with no one-shot task and no change set ([agent Cognito configuration](#agent-cognito-configuration-439)). It then runs the three Platform-owned one-shot families — `agent-bootstrap` (the only agent family holding the Aurora master credential; it writes the `/anywear/beta/agent_database` secret's value and is idempotent), the read-only `agent-schema-journal` probe and `agent-migrate` — each registering its task definition and retiring it in the same run, with only an ARN in the task definition and no DSN string. The schema admission is the agent's own predicate: a missing database or applied-journal table is **zero applied and admitted**, an existing journal must be a **prefix** of the release journal (equal `created_at`/`sha256` at each shared index), `journal-entry-differs` and `applied-beyond-release` refuse, and Service's `checked_entries >= minimum_migration_count` rule is deliberately not copied because the migration runs after the gate. The change set must contain only `Add`/`Modify`: any `Replacement: True` and any `Remove` is printed row by row, deleted and refused. After the execute the stack is read back terminal with the four parameters — `AgentImageDigest`, `AgentCommitSha`, `AgentTargetGroupArn`, `AgentDatabaseSecretArn` — matching the request; `beta-anywear-agent` settles inside the recorded 600-second window; after the settle it reads the settled service's own registered task definition (`ecs describe-task-definition`, an existing runtime-session grant) and proves the deployed template's Cognito parameters and container, so the two stage-base Cognito identifiers print as one `beta-anywear-agent-cognito-configuration` line against the pair read before the mutation; the same registered definition and the deployed template's task role prove the four reviewed `AGENT_MODEL_*` values and the one model-secret read, printing one `beta-anywear-agent-model-configuration` line — the operation takes no model input ([agent model configuration](#agent-model-configuration-436)); `GET /chat/health` must return the dispatched `agent_commit`, the resolved `agent_image_digest` and the pair's `service_contract.api_commit` with integer `minimum_client_version`/`service_contract.client_version`; and the 300-second three-signal bake (`agent_target_5xx_rate`, `agent_target_p95_latency`, `agent_ecs_running_not_desired`) fails the run on any breach or on missing evidence, with its probes generated by the bake itself so the request floor can be met before any caller exists — those probes are unauthenticated `GET /chat/readyz` requests, an answered status other than `200` fails `agent_target_5xx_rate` and the failure line names the route and the status, and a probe that never answers is missing evidence rather than a breach. The three signals are exactly the three deployed alarms `beta-anywear-agent-5xx`, `beta-anywear-agent-p95-latency` and `beta-anywear-agent-running-not-desired`. A publication that pushed the image and stopped before its sealed release is recovered per [recovering a failed agent publication](#recovering-a-failed-agent-publication-424); this operation consumes only the completed immutable release |
 | `restore-release` | Reconcile only `AnyWearPlatformStack-beta`; require protected retention and an existing terminal Runtime ("start first") before and after; treat a non-terminal `AnyWearAgentRuntimeStack-beta` as a refusal and an absent one as normal, before and after the deploy; never deploy, verify or recover the Runtime or agent slice, and read no admission state |
 | ~~`deploy-workload`~~ | Historical: removed in #158 step C, renamed to Runtime in #166; since #195 the slice is deployed by this repository's `deploy-runtime` operation, not by AnyWear-Service |
 | `migrate` | Run the sealed Service artifact's forward migration on Beta as one one-shot task, with no application deployment. It takes the reviewed Service artifact identity (`service_artifact_tag` + `service_commit`), consumes exactly `service-schema.json` and deploys nothing: the verify job downloads that one asset, the deploy job proves and strictly loads it before any credential, and the operation resolves the immutable ECR tag to exactly one image and launches one `beta-anywear-migrate` task with the command `["node","dist/migrate.js"]` at `<ServiceRepositoryUri>@<digest>`. It reads Beta's stacks to refuse a stopped or racing environment by name, before the task is registered — `migrate requires the explicit Service release tag`, `migrate requires a terminal AnyWearPlatformStack-beta`, `migrate requires AnyWearEgressStack-beta; Beta is stopped, run its start sequence`, `migrate requires a terminal AnyWearEgressStack-beta`, `migrate requires a terminal AnyWearRuntimeStack-beta` and `migrate requires a terminal AnyWearAgentRuntimeStack-beta` (the agent stack's lifecycle is nested inside Runtime's; an absent agent stack is normal) — and needs no Runtime stack: an absent one proceeds. Beta's Egress and Runtime stacks are on by default, and this operation creates, starts or deletes neither. The order is publication (a precondition outside the launcher), then the schema is carried forward — by the delivery chain's own `schema-carry-forward` inside `deploy-runtime` when the chain dispatches it, or by this operation on a hand dispatch — then the deployment; this operation remains the explicit convergence for a schema-only step and is the operation a refused `deploy-runtime` names. The wait is the ECS `TasksStopped` waiter's shipped 100 attempts of 6 seconds (about 600 seconds); a run that reaches that ceiling fails, leaves the task running and names the task it left. The run is complete when its log stream `beta-anywear-migrate/OneShot/<task-id>` under `/anywear/beta/one-shot` carries `Reset the legacy domain and work rows before applying migration 0027` with its per-table `rowsRemoved` counts and then `Database migrations completed` with `schemaVersion: 24`, and the stopped task reports exit code 0 with a container image digest equal to the resolved digest |
@@ -495,11 +495,128 @@ the task definition, no `Secrets`, the one model read on the task role and no KM
 statement (`test/infra.test.ts`, `test/scripts/agent-deploy.test.mjs`,
 `test/contracts/surface.test.mjs`). The end-to-end half — a signed-in `POST /chat`
 returning the event stream — is deferred to the single coordinated `deploy-agent`
-after #436, #439, #440 and #437 have merged, because the agent's auth gate (#439) and
-its Service URL (#440) run before the model gate. That run's
+after #436, #440 and #437 have merged. The agent's auth gate is [#439](#agent-cognito-configuration-439),
+merged beside this section: its two identifiers sit in the same task definition, so
+the gate answers `401` for an unverifiable bearer instead of the
+`503 auth_not_configured` that a task without them produces, and the agent's Service
+URL (#440) is the next missing input after the model gate. That run's
 `beta-anywear-agent-model-configuration` line, the settled task definition,
 `/chat/health` and the 300-second bake are its configuration evidence, and one
 signed-in `POST /chat` is the end-to-end check.
+
+### Agent Cognito configuration (#439)
+
+The agent verifies a signed-in user's bearer against its own copy of the Service's
+verifier: [`AnyWear-Agent/src/runtime/bootstrap.ts`](https://github.com/anywear-ai/AnyWear-Agent/blob/main/src/runtime/bootstrap.ts)
+builds a `CognitoJwtVerifier` with `tokenUse: 'access'` from `COGNITO_USER_POOL_ID`
+and `COGNITO_CLIENT_ID`, and [`src/config.ts`](https://github.com/anywear-ai/AnyWear-Agent/blob/main/src/config.ts)
+reads those two names from the task environment and nowhere else. Until #439 the
+container carried neither, so `createVerifier` returned `undefined` and
+`authenticate` answered every `POST /chat` carrying any bearer with
+`503 {"error":"auth_not_configured"}` before the token or the model gate was
+examined. That refusal was invisible to `GET /chat/health` and `GET /chat/readyz`,
+which are public and report identity fields rather than the task environment, which
+is why this deployment carries its own read-back.
+
+`deploy-agent` takes no input for either value. The agent stack resolves them at
+synthesis from the two stage-base parameters the Platform stack publishes — the same
+pair the API task already carries under the same two spellings — so one Cognito
+access token is valid for both processes:
+
+| Environment entry | Stage parameter |
+| --- | --- |
+| `COGNITO_USER_POOL_ID` | `/anywear/beta/cognito_user_pool_id` |
+| `COGNITO_CLIENT_ID` | `/anywear/beta/cognito_client_id` |
+
+Both reach the template as defaulted `AWS::SSM::Parameter::Value<String>` imports,
+so they resolve at deploy time and add no required parameter: the four
+release-identity parameters stay the whole deploy parameter surface and the same
+sealed agent release redeploys. They are **identifiers, not credentials**: no Secrets
+Manager read, no container `secrets:` injection and no new grant on the agent task
+role. Verifying a token fetches Cognito's public JWKS over the network, which is
+ordinary egress through the NAT route the stack already needs.
+
+#### The read the deploy refuses on, and the read-back it proves
+
+Before the first mutation — immediately after the `api_base_url` read and before
+`readServiceFloor`, the two pair rules, `agent-bootstrap`, the schema-journal probe,
+`agent-migrate` and the change set — `deploy-agent` reads both parameters under the
+runtime session. A value that is absent, empty or whitespace-padded, or a user pool
+id that is not `<region>_<id>`, refuses the run naming the parameter: nothing is
+deployed, no secret value is written, no migration runs, no change set exists and the
+running revision keeps answering the 503. Without that read CloudFormation would
+fail the stack update later, at SSM parameter resolution, after the two one-shot
+mutations had already run. The malformed pool id matters twice over, because the
+verifier derives its JWKS host from that `<region>` prefix.
+
+After the settle, the existing read of the settled service's own registered task
+definition (`ecs describe-task-definition`, an existing runtime-session grant) and
+the deployed template the operation already fetched prove both entries against the
+pair read before the mutation, and the run prints one line before the model line:
+
+```json
+{"gate":"beta-anywear-agent-cognito-configuration","result":"proven","task_definition":"arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent:<n>","environment":["COGNITO_USER_POOL_ID","COGNITO_CLIENT_ID"],"user_pool_id":"<published pool id>","client_id":"<published client id>","parameters":{"COGNITO_USER_POOL_ID":"/anywear/beta/cognito_user_pool_id","COGNITO_CLIENT_ID":"/anywear/beta/cognito_client_id"},"container_secrets":0}
+```
+
+It refuses the run, naming the entry and both values, when the registered task
+definition
+
+- is not exactly one container, or has no environment;
+- declares a duplicate environment name;
+- is missing `COGNITO_USER_POOL_ID` or `COGNITO_CLIENT_ID`, or carries a value that is
+  not the published one;
+- declares a container `secrets` block — the identifiers are not credentials,
+
+or when the deployed template
+
+- does not carry each name exactly once in the container environment;
+- carries a literal value, or a `Ref` to a parameter that is not declared;
+- resolves the parameter from a `Default` other than the exact `/anywear/beta/cognito_*`
+  path, or with a `Type` other than `AWS::SSM::Parameter::Value<String>`;
+- declares a non-empty container `Secrets`.
+
+The expected values are the ones read before the mutation; the observed values are
+the ones CloudFormation resolved independently during this deploy. Equality therefore
+proves this deploy carried the published pair. It deliberately does not compare the
+agent's pair with the live `beta-anywear-api` task definition: that is one comparison
+of two live task definitions and belongs to the coordinated re-deploy's evidence.
+
+The identifiers are read only, never written: no `ssm put-parameter` is added and
+changing the pair is a `deploy-platform` concern, not this operation's.
+
+#### While a task definition carries neither key
+
+An already-deployed revision that carries neither key keeps today's behavior:
+`createVerifier` returns `undefined` and `authenticate` writes
+`503 {"error":"auth_not_configured"}` before it reads the token and before
+`postChat` reads the model and Service gates, so no chat run starts. That is the
+requirement's "no default" branch, not a mode the new template can produce. The
+`401 {"error":"unauthorized"}` for a request with no `Authorization` header is
+unchanged by this change.
+
+Once the task carries the pair, a bearer the verifier cannot verify — a wrong
+signature, another pool, another app client of the same pool — is answered
+`401 {"error":"unauthorized"}` like the Service answers `401 {"error":"Invalid token"}`,
+and a valid Beta access token passes the gate to the next refusal: the client-version
+floor, `503 {"error":"model_not_configured"}` or `service_not_configured`, or the chat
+stream once #436, #440 and #437's coordinated re-deploy supplies the rest.
+
+#### What this source proves, and what the coordinated deployment proves
+
+The merged source and its template prove the configuration half: both environment
+entries, each a `Ref` to a defaulted `AWS::SSM::Parameter::Value<String>` whose
+`Default` is the exact `/anywear/beta/cognito_*` path, with no literal identifier and
+no `Secrets` (`test/infra.test.ts`); the pre-mutation refusal and the post-settle
+read-back, including the refusal of a missing name, a wrong value, a duplicate name, a
+literal template value, a wrong `Default`, a wrong parameter `Type` and a `secrets`
+injection (`test/scripts/agent-deploy.test.mjs`); and the unchanged four-parameter
+surface.
+
+The deployed half belongs to the coordinated `deploy-agent` after the re-deploy:
+its cognito-configuration line, the settled task definition, the equality of the
+agent's and API's two live `COGNITO_*` values, `POST /chat` answering `401` both for a
+missing and for an unverifiable bearer instead of `503 auth_not_configured`, and one
+live Beta access token passing the gate.
 
 ### E2E gate outcomes and recovery (#338, #358)
 
