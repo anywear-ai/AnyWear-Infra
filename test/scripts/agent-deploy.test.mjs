@@ -73,9 +73,34 @@ const withoutParameter = (parameter) => {
 
 // The deployed agent stack's task definition and task role, in the shape
 // `cloudformation get-template` returns: the four model values as environment
-// entries, the two Cognito identifiers as refs to defaulted SSM imports, and one
-// name-derived `-??????` secret statement on the task role.
-const deployedTemplate = () => ({
+// entries, the two Cognito identifiers as refs to defaulted SSM imports, and the
+// two secretsmanager grants on the task role.
+//
+// Issue #436 rewind: `cdk.json` sets `@aws-cdk/aws-iam:minimizePolicies`, so the
+// deployed template packs both grants into ONE statement holding both resources (and
+// `@aws-cdk/core:enablePartitionLiterals` writes the model ARN as a literal). That
+// `packed` shape is the default here because it is what the deployment submits; the
+// `split` shape is the same two grants in two statements, which a synthesis without
+// the flags produces.
+const modelResource = () => `${MODEL_SECRET_ARN}-??????`;
+
+const packedStatement = (overrides = {}) => ({
+  Action: ['secretsmanager:DescribeSecret', 'secretsmanager:GetSecretValue'],
+  Effect: 'Allow',
+  Resource: [modelResource(), { Ref: 'AgentDatabaseSecretArn' }],
+  ...overrides,
+});
+
+const splitStatements = () => [
+  { Action: ['secretsmanager:DescribeSecret', 'secretsmanager:GetSecretValue'],
+    Effect: 'Allow', Resource: { Ref: 'AgentDatabaseSecretArn' } },
+  { Action: ['secretsmanager:DescribeSecret', 'secretsmanager:GetSecretValue'],
+    Effect: 'Allow',
+    Resource: { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' },
+      ':secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key-??????']] } },
+];
+
+const deployedTemplate = ({ packing = 'packed' } = {}) => ({
   Parameters: {
     CognitoUserPoolIdParameter: { Type: 'AWS::SSM::Parameter::Value<String>',
       Default: '/anywear/beta/cognito_user_pool_id' },
@@ -106,14 +131,7 @@ const deployedTemplate = () => ({
         Roles: [{ Ref: 'AgentTaskRoleAB8558E5' }],
         PolicyDocument: {
           Version: '2012-10-17',
-          Statement: [
-            { Action: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
-              Effect: 'Allow', Resource: { Ref: 'AgentDatabaseSecretArn' } },
-            { Action: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
-              Effect: 'Allow',
-              Resource: { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' },
-                ':secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key-??????']] } },
-          ],
+          Statement: packing === 'packed' ? [packedStatement()] : splitStatements(),
         },
       },
     },
@@ -482,7 +500,10 @@ test('the model-configuration read-back runs after settle on the settled task de
     model_id: 'deepseek-v4-pro',
     base_url: 'https://api.deepseek.com',
     secret_arn: MODEL_SECRET_ARN,
-    task_role_secret_statements: 2,
+    // The acceptance number and the observed packing, both on the line: two grants
+    // in one statement is the deployed `minimizePolicies` shape, not a shortfall.
+    task_role_secret_grants: 2,
+    task_role_secret_statements: 1,
   });
   // The post-settle identity proof and the bake still follow it.
   const identity = lines.find((entry) => entry.includes('"gate":"beta-anywear-agent-ecs-identity"'));
@@ -533,47 +554,67 @@ test('assertAgentModelTaskDefinition accepts only the four reviewed entries and 
   refuse({ containerDefinitions: [{ name: 'AgentContainer' }] }, /environment is unavailable/);
 });
 
-test('assertAgentModelPolicy accepts only the one model read and no KMS or VLM statement', () => {
+test('assertAgentModelPolicy proves two grants in either packing and no KMS or VLM statement', () => {
   const expected = expectedModel();
-  const modelStatement = (overrides = {}) => ({
-    Action: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
-    Effect: 'Allow',
-    Resource: { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' },
-      ':secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key-??????']] },
-    ...overrides,
+  // The deployed packing: both grants in one statement holding both resources.
+  assert.deepEqual(assertAgentModelPolicy(deployedTemplate(), expected), {
+    grants: 2, statements: 1, resource: modelResource(),
   });
-  const dsnStatement = () => ({
-    Action: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
-    Effect: 'Allow', Resource: { Ref: 'AgentDatabaseSecretArn' },
+  // The same two grants in two statements, the shape a synthesis without
+  // `minimizePolicies` produces. The proof judges grants, so both pass.
+  assert.deepEqual(assertAgentModelPolicy(deployedTemplate({ packing: 'split' }), expected), {
+    grants: 2, statements: 2, resource: modelResource(),
   });
+  // A resolved template may carry the DSN parameter's value instead of its `Ref`.
+  const resolvedDsn = deployedTemplate();
+  resolvedDsn.Resources.AgentTaskRoleDefaultPolicyD9D35507.Properties.PolicyDocument.Statement = [
+    packedStatement({ Resource: [modelResource(),
+      'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_database-AB12CD'] }),
+  ];
+  assert.deepEqual(assertAgentModelPolicy(resolvedDsn, expected), {
+    grants: 2, statements: 1, resource: modelResource(),
+  });
+
   const withStatements = (statements) => {
     const template = deployedTemplate();
     template.Resources.AgentTaskRoleDefaultPolicyD9D35507.Properties.PolicyDocument.Statement = statements;
     return template;
   };
-  assert.deepEqual(assertAgentModelPolicy(deployedTemplate(), expected), {
-    statements: 2, resource: `${MODEL_SECRET_ARN}-??????`,
+  const dsnStatement = () => ({
+    Action: ['secretsmanager:DescribeSecret', 'secretsmanager:GetSecretValue'],
+    Effect: 'Allow', Resource: { Ref: 'AgentDatabaseSecretArn' },
   });
-
-  // The pre-#436 surface: the DSN read alone.
+  // The pre-#436 surface: the DSN grant alone.
   assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement()]), expected),
-    /exactly two secretsmanager statements/);
+    /exactly one secretsmanager grant on .*agent_model_api_key-\?\?\?\?\?\?/);
   // A different secret name is not the reviewed reference.
-  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(), modelStatement({
-    Resource: { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' },
-      ':secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/other_model_key-??????']] },
-  })]), expected), /exactly one read on/);
-  // The model statement's actions are exactly the two reviewed ones.
+  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(), packedStatement({
+    Resource: ['arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/other_model_key-??????',
+      { Ref: 'AgentDatabaseSecretArn' }],
+  })]), expected), /exactly one secretsmanager grant on/);
+  // The model grant's actions are exactly the two reviewed ones.
   assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(),
-    modelStatement({ Action: ['secretsmanager:GetSecretValue'] })]), expected),
+    packedStatement({ Action: ['secretsmanager:GetSecretValue'], Resource: [modelResource()] })]), expected),
   /must carry exactly secretsmanager:DescribeSecret and secretsmanager:GetSecretValue/);
+  // A third secretsmanager resource is refused in either packing.
+  assert.throws(() => assertAgentModelPolicy(withStatements([packedStatement({
+    Resource: [modelResource(), { Ref: 'AgentDatabaseSecretArn' },
+      'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/unreviewed-??????'],
+  })]), expected), /must carry no third secretsmanager resource/);
+  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(), packedStatement({
+    Resource: [modelResource()] }),
+  { Action: ['secretsmanager:GetSecretValue'], Effect: 'Allow',
+    Resource: 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/unreviewed-??????' }]), expected),
+  /must carry no third secretsmanager resource/);
   // A KMS statement would mean a customer-managed key the name-only import cannot use.
-  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(), modelStatement(),
-    { Action: ['kms:Decrypt'], Effect: 'Allow', Resource: '*' }]), expected), /must carry no KMS action/);
+  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(), packedStatement({
+    Resource: [modelResource()] }),
+  { Action: ['kms:Decrypt'], Effect: 'Allow', Resource: '*' }]), expected), /must carry no KMS action/);
   // The stage VLM credential is a different model credential.
-  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(), modelStatement(),
-    { Action: ['ssm:GetParameter'], Effect: 'Allow',
-      Resource: 'arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/vlm_config_arn' }]), expected),
+  assert.throws(() => assertAgentModelPolicy(withStatements([dsnStatement(), packedStatement({
+    Resource: [modelResource()] }),
+  { Action: ['ssm:GetParameter'], Effect: 'Allow',
+    Resource: 'arn:aws:ssm:ap-east-1:650880818323:parameter/anywear/beta/vlm_config_arn' }]), expected),
   /must not name the stage VLM credential/);
   // A template that does not name the task role cannot prove the grant.
   assert.throws(() => assertAgentModelPolicy({ Resources: {} }, expected), /exactly one task definition/);
