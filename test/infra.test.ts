@@ -1916,16 +1916,20 @@ describe('Agent Runtime stack (Issue #415)', () => {
   // Issue #436 acceptance 1: the four values the deployed image's
   // `readRuntimeConfig` reads are stage configuration, not release identity, so the
   // template carries them as environment entries — the fourth as the secret's
-  // partial ARN — and no container `Secrets` injection.
+  // partial ARN — and no container `Secrets` injection. Issue #439 widens the
+  // exact list to thirteen: the two stage-base Cognito identifiers join the eleven
+  // entries as the same kind of reviewed diff.
   it('carries exactly the four reviewed agent model environment entries and no secrets', () => {
     const resources = Object.values(synthesizeAgent().Resources) as any[];
     const definition = resources.find((resource) => resource.Type === 'AWS::ECS::TaskDefinition');
     const [container] = definition.Properties.ContainerDefinitions;
     const environment = container.Environment as Array<{ Name: string; Value: any }>;
-    // The seven entries the stack already had plus the four model values.
+    // The seven entries the stack already had, the four model values and #439's two
+    // Cognito identifiers.
     expect(environment.map((entry) => entry.Name).sort()).toEqual([
       'AGENT_COMMIT_SHA', 'AGENT_DB_SECRET_ARN', 'AGENT_MODEL_API_KEY_SECRET_ARN', 'AGENT_MODEL_BASE_URL',
-      'AGENT_MODEL_ID', 'AGENT_MODEL_PROVIDER', 'AWS_REGION', 'IMAGE_DIGEST', 'NODE_ENV', 'PORT', 'STAGE',
+      'AGENT_MODEL_ID', 'AGENT_MODEL_PROVIDER', 'AWS_REGION', 'COGNITO_CLIENT_ID', 'COGNITO_USER_POOL_ID',
+      'IMAGE_DIGEST', 'NODE_ENV', 'PORT', 'STAGE',
     ]);
     const value = (name: string) => environment.find((entry) => entry.Name === name)?.Value;
     // The reviewed declaration, pinned here so a value change is a reviewed diff.
@@ -1995,5 +1999,37 @@ describe('Agent Runtime stack (Issue #415)', () => {
     expect(JSON.stringify(statements)).not.toMatch(/kms:/i);
     // Nothing on the task role names the stage VLM credential.
     expect(JSON.stringify({ role, statements })).not.toMatch(/vlm/i);
+  });
+
+  // Issue #439 acceptance 1: the two Cognito identifiers the deployed image's
+  // `createVerifier` reads are stage-base values, so each reaches the container as
+  // a `Ref` to a defaulted `AWS::SSM::Parameter::Value<String>` whose `Default` is
+  // the exact `/anywear/beta/cognito_*` path — never as a pasted literal, and never
+  // through `Secrets`.
+  it('imports the two agent Cognito identifiers from the published stage parameters', () => {
+    const template = synthesizeAgent();
+    const parameters = (template.Parameters ?? {}) as Record<string, any>;
+    const container = (Object.values(template.Resources) as any[])
+      .find((resource) => resource.Type === 'AWS::ECS::TaskDefinition').Properties.ContainerDefinitions[0];
+    const environment = container.Environment as Array<{ Name: string; Value: any }>;
+
+    for (const [name, path] of [
+      ['COGNITO_USER_POOL_ID', '/anywear/beta/cognito_user_pool_id'],
+      ['COGNITO_CLIENT_ID', '/anywear/beta/cognito_client_id'],
+    ]) {
+      // Exactly once: a second entry could shadow the first at task registration.
+      const entries = environment.filter((entry) => entry.Name === name);
+      expect(entries.length).toBe(1);
+      // A `Ref` to a defaulted SSM import, so the value resolves at deploy time.
+      const logicalId = entries[0].Value?.Ref;
+      expect(typeof logicalId).toBe('string');
+      expect(parameters[logicalId].Type).toBe('AWS::SSM::Parameter::Value<String>');
+      expect(parameters[logicalId].Default).toBe(path);
+    }
+
+    // A pasted pool id or client id would appear here as a literal value.
+    expect(JSON.stringify(environment)).not.toMatch(/ap-east-1_/);
+    // The identifiers are not credentials: no `Secrets` block injects either.
+    expect(container.Secrets).toBeUndefined();
   });
 });
