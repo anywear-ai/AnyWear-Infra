@@ -1919,7 +1919,7 @@ describe('Agent Runtime stack (Issue #415)', () => {
   // partial ARN — and no container `Secrets` injection. Issue #439 widens the
   // exact list to thirteen: the two stage-base Cognito identifiers join the eleven
   // entries as the same kind of reviewed diff.
-  it('carries exactly the four reviewed agent model environment entries and no secrets', () => {
+  it('carries the exact reviewed environment name list, the four model values and no secrets', () => {
     const resources = Object.values(synthesizeAgent().Resources) as any[];
     const definition = resources.find((resource) => resource.Type === 'AWS::ECS::TaskDefinition');
     const [container] = definition.Properties.ContainerDefinitions;

@@ -758,7 +758,7 @@ test('assertAgentCognitoTemplate accepts only the two defaulted SSM references a
     /exactly one task definition/);
 });
 
-test('readAgentCognitoParameters returns the published pair and refuses a malformed pool id', async () => {
+test('readAgentCognitoParameters reads both published parameters in order and returns the pair', async () => {
   const reads = [];
   const io = { async aws(args) {
     reads.push(args[args.indexOf('--name') + 1]);
