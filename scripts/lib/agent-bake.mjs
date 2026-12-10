@@ -9,10 +9,13 @@
 // The six-signal `DEPLOYMENT_GATE_*` surface is untouched: `alb_p95_latency` still
 // reads only the Service API target group, and AC28's diff stays empty.
 //
-// The probes are the gate's own: `/chat/health` is public through listener rule 1,
+// The probes are the gate's own: `/chat/readyz` is public through listener rule 1,
 // and no caller exists before P5, so a bake that relied on live traffic would never
-// fill the request floor. The probe path is the agent's public identity endpoint,
-// which answers from the process without touching the database.
+// fill the request floor. The probe path is the agent's readiness route, which reads
+// the database — the ten `chat` tables and the `checkpoint_migrations v=5` seed —
+// so the gate's own answers decide whether the deployment it qualified can serve.
+// An answered status other than 200 makes `agent_target_5xx_rate` breaching; a probe
+// that never answers makes it insufficient.
 import {
   AGENT_BAKE_SIGNAL_NAMES,
   AGENT_BAKE_THRESHOLDS,
@@ -27,7 +30,7 @@ import {
 import { ecsServiceObservation, rolloutVerdict } from './ecs-rollout.mjs';
 import { METRIC_PERIOD_SECONDS, findLoadBalancerDimension } from './bake-gate.mjs';
 
-export const AGENT_PROBE_PATH = '/chat/health';
+export const AGENT_PROBE_PATH = '/chat/readyz';
 export const AGENT_PROBE_TIMEOUT_MS = 5_000;
 export const AGENT_METRIC_PERIOD_SECONDS = 60;
 export const AGENT_SERVICE_NAME = 'beta-anywear-agent';
@@ -36,6 +39,15 @@ const ALARM_STATE = /^(OK|ALARM|INSUFFICIENT_DATA)$/;
 
 const iso = (milliseconds) => new Date(milliseconds).toISOString();
 const fail = (message) => { throw new Error(message); };
+
+// The two probe reasons, both derived from `AGENT_PROBE_PATH` so the constant and
+// the operator string cannot desynchronise. An answered non-200 is evidence of an
+// unready deployment; a probe that never answered is missing evidence instead.
+const sortedStatusCodes = (statuses) => [...new Set((Array.isArray(statuses) ? statuses : [])
+  .filter((status) => Number.isInteger(status) && status !== 200))].sort((left, right) => left - right);
+const unreadyProbeReason = (unready, sent, statuses) => `readiness probe ${AGENT_PROBE_PATH} answered HTTP `
+  + `${sortedStatusCodes(statuses).join(', ')} on ${unready} of ${sent} probes`;
+const unansweredProbeReason = (unanswered, sent) => `readiness probe ${AGENT_PROBE_PATH} did not answer on ${unanswered} of ${sent} probes`;
 
 /** The `TargetGroup` metric dimension of a target-group ARN: `targetgroup/<name>/<id>`. */
 export function targetGroupDimension(targetGroupArn) {
@@ -134,6 +146,13 @@ function makeSignal(name, { state, value, reads, exceptions = [], alarms }) {
  * Every state other than `not-breaching` fails the gate; there is no averaging and
  * no majority vote. A failed gate keeps each signal's evidence so the step log can
  * show which signal failed and that the others were healthy.
+ *
+ * The probe answer is judged on `agent_target_5xx_rate` before its metric reads: an
+ * answered status other than `200` is `breaching` (the deployment answered and said
+ * it is not ready) and a probe that never answered is `insufficient` (the evidence
+ * is missing, not observed). `observations.probes` carries `unready`, `unanswered`
+ * and the distinct `statuses`; the request floor, the datapoint and alarm checks
+ * below are unchanged.
  */
 export function evaluateAgentBake({
   stage, startedAtMs, windowSeconds = DEPLOYMENT_GATE_DURATION_SECONDS, probesSent,
@@ -153,15 +172,32 @@ export function evaluateAgentBake({
   {
     const alb = observations.alb;
     const reads = albReads(loadBalancerDimension, tgDimension, alb?.datapoints ?? 0);
-    if (!alb || alb.error) {
+    const probes = observations.probes ?? {};
+    const unready = probes.unready ?? 0;
+    const unanswered = probes.unanswered ?? 0;
+    // The ALB value is `null` only when the ALB read itself failed; a probe verdict
+    // keeps whatever ALB evidence exists beside its own reason.
+    const albValue = !alb || alb.error ? null : {
+      target_5xx: alb.target5xx.reduce((sum, value) => sum + value, 0),
+      request_count: alb.requests.reduce((sum, value) => sum + value, 0),
+    };
+    if (unready > 0) {
+      // The deployment answered and said it is not ready: that is a breach, not
+      // missing evidence. The probe reason is the line's first exception.
+      signals.push(makeSignal('agent_target_5xx_rate', { state: 'breaching', value: albValue, reads,
+        exceptions: [unreadyProbeReason(unready, probesSent, probes.statuses)],
+        alarms: alarmEvidence(stage, 'agent_target_5xx_rate', alarms) }));
+    } else if (unanswered > 0) {
+      signals.push(failSignal('agent_target_5xx_rate',
+        unansweredProbeReason(unanswered, probesSent), albValue, reads));
+    } else if (!alb || alb.error) {
       signals.push(failSignal('agent_target_5xx_rate', alb?.error ?? 'agent ALB metrics were not read', null, reads));
     } else {
       const requestPeriods = alb.requests.length;
-      const target5xx = alb.target5xx.reduce((sum, value) => sum + value, 0);
-      const requestCount = alb.requests.reduce((sum, value) => sum + value, 0);
-      const value = { target_5xx: target5xx, request_count: requestCount };
+      const target5xx = albValue.target_5xx;
+      const requestCount = albValue.request_count;
+      const value = albValue;
       const exceptions = [];
-      if (observations.probes?.failed > 0) exceptions.push(`${observations.probes.failed} probe requests did not complete`);
       if (probesSent < DEPLOYMENT_GATE_REQUEST_FLOOR) {
         signals.push(failSignal('agent_target_5xx_rate',
           `only ${probesSent} probes were sent; the request floor is ${DEPLOYMENT_GATE_REQUEST_FLOOR}`, value, reads, exceptions));
@@ -304,14 +340,15 @@ export function agentBakeFailureLines(gate) {
       ? ` reason=${String(signal.exceptions[0]).replace(/\s+/g, ' ')}` : '';
     const value = signal.value && typeof signal.value === 'object' ? JSON.stringify(signal.value) : String(signal.value);
     return `agent-bake signal=${signal.name} state=${signal.state} value=${value} `
-      + `threshold=${JSON.stringify(signal.threshold)} target=${gate.target_group}${reason}`;
+      + `threshold=${JSON.stringify(signal.threshold)} target=${gate.target_group} probe=${gate.probe.path}${reason}`;
   });
 }
 
 /** The one-line summary the deploy step throws. */
 export function agentBakeFailureSummary(gate) {
   const names = (gate?.signals ?? []).filter((signal) => signal && signal.state !== 'not-breaching').map((signal) => signal.name);
-  return `The 300-second agent bake failed (${names.length} of ${AGENT_BAKE_SIGNAL_NAMES.length} signals): ${names.join(', ')}`;
+  return `The 300-second agent bake failed (${names.length} of ${AGENT_BAKE_SIGNAL_NAMES.length} signals) `
+    + `probing readiness at GET ${gate.probe.path}: ${names.join(', ')}`;
 }
 
 /**
@@ -340,7 +377,9 @@ export async function runAgentBakeGate(options) {
   const alarmNames = AGENT_BAKE_SIGNAL_NAMES.flatMap((name) => agentAlarmName(stage, name));
 
   let probesSent = 0;
-  let probesFailed = 0;
+  let unready = 0;
+  let unanswered = 0;
+  const statuses = new Set();
   const ecsSamples = [];
   let ecsError;
   const ticks = Math.floor((DEPLOYMENT_GATE_DURATION_SECONDS * 1000) / (DEPLOYMENT_GATE_PROBE_INTERVAL_SECONDS * 1000));
@@ -354,9 +393,12 @@ export async function runAgentBakeGate(options) {
         method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(AGENT_PROBE_TIMEOUT_MS),
       });
       await response.arrayBuffer();
-      if (!response.ok) probesFailed += 1;
+      if (response.status !== 200) {
+        unready += 1;
+        statuses.add(response.status);
+      }
     } catch {
-      probesFailed += 1;
+      unanswered += 1;
     }
     if (tick % 2 === 0) {
       const at = now();
@@ -395,7 +437,7 @@ export async function runAgentBakeGate(options) {
       alb, p95, alarms: alarmObservation,
       ecs: { samples: ecsSamples, baselineDeploymentIds,
         ...(ecsError === undefined ? {} : { error: ecsError }) },
-      probes: { sent: probesSent, failed: probesFailed },
+      probes: { unready, unanswered, statuses: [...statuses] },
     },
   });
 }

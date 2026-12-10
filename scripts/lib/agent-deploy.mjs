@@ -462,7 +462,8 @@ export async function deployAgent({ io, env, inputs,
     throw new Error(agentBakeFailureSummary(gate));
   }
   process.stdout.write(`${JSON.stringify({ gate: gate.name, result: gate.result,
-    duration_seconds: gate.duration_seconds, probes_sent: gate.probe.probes_sent,
+    duration_seconds: gate.duration_seconds, probe_path: gate.probe.path,
+    probes_sent: gate.probe.probes_sent,
     agent_commit: inputs.agentCommit, agent_image_digest: imageDigest,
     service_commit: inputs.serviceCommit, minimum_client_version: health.minimum_client_version,
     template_parameters: parameters })}\n`);
