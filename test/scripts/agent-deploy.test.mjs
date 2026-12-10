@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { deployAgent, agentCdkDeployArguments, AGENT_DEPLOY_PARAMETER_KEYS, judgeAgentChangeSet }
-  from '../../scripts/lib/agent-deploy.mjs';
+import {
+  deployAgent, agentCdkDeployArguments, AGENT_DEPLOY_PARAMETER_KEYS, judgeAgentChangeSet, readChatHealth,
+} from '../../scripts/lib/agent-deploy.mjs';
 
 // Issue #415: `deploy-agent`'s two load-bearing refusals.
 //
@@ -20,6 +21,15 @@ const TAG = `agent-artifacts-${AGENT_COMMIT}`;
 const AGENT_STACK = 'AnyWearAgentRuntimeStack-beta';
 const TARGET_GROUP_ARN = 'arn:aws:elasticloadbalancing:ap-east-1:650880818323:targetgroup/beta-anywear-agent/0123456789abcdef';
 const SECRET_ARN = 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_database';
+const API_BASE_URL = 'https://api.example.test';
+// The four parameters a `deploy-agent` passes; the read-back in `fakeIo` echoes
+// them, which is what the operation compares the deployed stack against.
+const deployedParameters = () => [
+  { ParameterKey: 'AgentImageDigest', ParameterValue: IMAGE_DIGEST },
+  { ParameterKey: 'AgentCommitSha', ParameterValue: AGENT_COMMIT },
+  { ParameterKey: 'AgentTargetGroupArn', ParameterValue: TARGET_GROUP_ARN },
+  { ParameterKey: 'AgentDatabaseSecretArn', ParameterValue: SECRET_ARN },
+];
 
 const image = () => ({
   schema_version: 1,
@@ -39,11 +49,13 @@ function fakeIo({ changeSet } = {}) {
   const io = {
     now: () => Date.parse('2026-12-08T00:00:00.000Z'),
     sleep: async () => {},
+    // The operation evaluates `runAws: await io.runtimeAwsRunner()` before the bake.
+    runtimeAwsRunner: async () => () => ({}),
     markChanged(stack) { calls.push(['changed', stack]); },
     async aws(args) {
       calls.push(['runtime-session', ...args.slice(0, 2)]);
       if (args[0] === 'sts') return { Account: '650880818323' };
-      if (args[0] === 'ssm') return { Parameter: { Value: 'https://api.example.test' } };
+      if (args[0] === 'ssm') return { Parameter: { Value: API_BASE_URL } };
       if (args[0] === 'ecr') return { imageDetails: [{ imageDigest: IMAGE_DIGEST, imageTags: [TAG] }] };
       if (args[0] === 'cloudformation' && args[1] === 'describe-stacks') {
         const name = args[args.indexOf('--stack-name') + 1];
@@ -66,7 +78,14 @@ function fakeIo({ changeSet } = {}) {
       if (args[0] === 'cloudformation' && args[1] === 'describe-stacks') {
         const name = args[args.indexOf('--stack-name') + 1];
         assert.equal(name, AGENT_STACK);
-        return { Stacks: [{ StackName: name, StackStatus: 'CREATE_COMPLETE' }] };
+        // The read-back: the agent stack is terminal and carries the four deployed
+        // parameters the operation compares with its request.
+        return { Stacks: [{ StackName: name, StackStatus: 'CREATE_COMPLETE',
+          Parameters: deployedParameters() }] };
+      }
+      if (args[0] === 'cloudformation' && args[1] === 'get-template') {
+        assert.equal(args[args.indexOf('--stack-name') + 1], AGENT_STACK);
+        return { TemplateBody: JSON.stringify({ Resources: {} }) };
       }
       if (args[1] === 'describe-change-set') return changeSet;
       if (args[1] === 'delete-change-set') { calls.push(['deleted-change-set']); return {}; }
@@ -209,5 +228,118 @@ test('the agent one-shot task definitions carry an ARN and no connection string'
   for (const forbidden of ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_SECRET_ARN', 'postgres://']) {
     assert.equal(agentBranch.includes(`{name:"${forbidden}`), false,
       `${forbidden} must not reach an agent task definition`);
+  }
+});
+
+// --------------------------------------------------------------------------
+// Issue #437: the success gate line names the probed path, and the settle-time
+// identity proof stays where it is.
+
+// The printed run line is the only record (#207), so capture stdout for one call
+// and assert what an operator reads — the pattern `restore-release.test.mjs` uses.
+async function captureStdout(run) {
+  const lines = [];
+  const original = process.stdout.write;
+  process.stdout.write = (chunk) => { lines.push(String(chunk)); return true; };
+  try { return { value: await run(), lines }; }
+  finally { process.stdout.write = original; }
+}
+
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// One passing `deployAgent`: the three settle/health/bake observables are injected,
+// so the test asserts the printed shapes and the order of the two proofs.
+const passingBake = () => ({
+  name: 'beta-anywear-agent-bake', result: 'passed',
+  started_at: '2026-12-08T00:00:00.000Z', ended_at: '2026-12-08T00:05:00.000Z',
+  duration_seconds: 300, agent_commit: AGENT_COMMIT, image_digest: IMAGE_DIGEST,
+  target_group: 'targetgroup/beta-anywear-agent/0123456789abcdef',
+  probe: { interval_seconds: 15, probes_sent: 20, request_floor: 15, path: '/chat/readyz' },
+  signals: [],
+});
+const settledService = () => ({
+  service: { service_name: 'beta-anywear-agent',
+    task_definition: 'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent:3',
+    primary_deployment_id: 'ecs-svc/1' },
+  settle: { window_seconds: 600, poll_seconds: 15, reads: 1,
+    first_read_at: '2026-12-08T00:00:00.000Z', settled_at: '2026-12-08T00:00:00.000Z', waited_seconds: 0 },
+  baselineDeploymentIds: ['ecs-svc/1'],
+});
+const chatHealthBody = () => ({ status: 'ok', agent_commit: AGENT_COMMIT, agent_image_digest: IMAGE_DIGEST,
+  service_contract: { api_commit: API_COMMIT, client_version: 13 }, minimum_client_version: 13 });
+
+test('a passing deploy prints probe_path on the bake gate line after the health line', async () => {
+  const { io } = fakeIo();
+  const order = [];
+  let settleCalls = 0;
+  const settleSpy = async () => { settleCalls += 1; return settledService(); };
+  const chatHealthSpy = async () => { order.push('chatHealth'); return chatHealthBody(); };
+  const bakeSpy = async (options) => {
+    order.push('bake');
+    // The operation hands the bake the deploy's own clock, endpoint and identity.
+    assert.equal(options.apiBaseUrl, API_BASE_URL);
+    assert.equal(options.stage, 'beta');
+    assert.deepEqual(options.baselineDeploymentIds, ['ecs-svc/1']);
+    assert.equal(typeof options.runAws, 'function');
+    return passingBake();
+  };
+  const { lines } = await captureStdout(() => deployAgent({ ...common, io, env: env(), inputs: inputs(),
+    github: async () => ({ type: 'submodule', sha: API_COMMIT }),
+    settle: settleSpy, chatHealth: chatHealthSpy, bake: bakeSpy }));
+  assert.equal(settleCalls, 1, 'the settle proof ran once');
+  assert.deepEqual(order, ['chatHealth', 'bake']);
+
+  const bakeLine = lines.find((line) => line.includes('"gate":"beta-anywear-agent-bake"'));
+  const healthLine = lines.find((line) => line.includes('"gate":"beta-anywear-agent-chat-health"'));
+  assert.ok(healthLine, 'the chat-health identity line is printed');
+  assert.ok(bakeLine, 'the bake gate line is printed');
+  assert.ok(bakeLine.includes('"probe_path":"/chat/readyz"'), bakeLine);
+  assert.ok(lines.indexOf(healthLine) < lines.indexOf(bakeLine),
+    'the identity proof precedes the bake gate line');
+
+  // Every pre-change field of the success line stays, pinned to the request.
+  assert.deepEqual(JSON.parse(bakeLine), {
+    gate: 'beta-anywear-agent-bake',
+    result: 'passed',
+    duration_seconds: 300,
+    probe_path: '/chat/readyz',
+    probes_sent: 20,
+    agent_commit: AGENT_COMMIT,
+    agent_image_digest: IMAGE_DIGEST,
+    service_commit: SERVICE_COMMIT,
+    minimum_client_version: 13,
+    template_parameters: {
+      AgentImageDigest: IMAGE_DIGEST,
+      AgentCommitSha: AGENT_COMMIT,
+      AgentTargetGroupArn: TARGET_GROUP_ARN,
+      AgentDatabaseSecretArn: SECRET_ARN,
+    },
+  });
+  assert.deepEqual(JSON.parse(healthLine).service_contract, { api_commit: API_COMMIT, client_version: 13 });
+});
+
+test('the settle-time identity proof reads /chat/health and names each mismatched field', async () => {
+  const expected = { agentCommit: AGENT_COMMIT, imageDigest: IMAGE_DIGEST, apiCommit: API_COMMIT };
+  const requested = [];
+  const healthy = await readChatHealth(API_BASE_URL, expected, { timeoutMs: 1,
+    fetchImpl: async (url, options) => {
+      requested.push([url, options]);
+      return { ok: true, status: 200, json: async () => chatHealthBody() };
+    } });
+  assert.equal(healthy.agent_commit, AGENT_COMMIT);
+  assert.equal(requested.length, 1);
+  assert.equal(requested[0][0], `${API_BASE_URL}/chat/health`, 'the identity proof reads the health route');
+
+  for (const [field, altered] of [
+    ['agent_commit', { ...chatHealthBody(), agent_commit: 'e'.repeat(40) }],
+    ['agent_image_digest', { ...chatHealthBody(), agent_image_digest: `sha256:${'f'.repeat(64)}` }],
+    ['service_contract.api_commit', { ...chatHealthBody(),
+      service_contract: { api_commit: 'e'.repeat(40), client_version: 13 } }],
+  ]) {
+    await assert.rejects(readChatHealth(API_BASE_URL, expected, { timeoutMs: 1,
+      fetchImpl: async (url) => {
+        assert.equal(url, `${API_BASE_URL}/chat/health`);
+        return { ok: true, status: 200, json: async () => altered };
+      } }), new RegExp(`/chat/health identity differs: ${escapeRegExp(field)} `), field);
   }
 });
