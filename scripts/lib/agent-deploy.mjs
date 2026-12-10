@@ -1,5 +1,8 @@
 import { parseJson, canonicalJson, matches, DIGEST, SHA } from './json-contract.mjs';
-import { agentRuntimeStackName, AGENT_REPOSITORY, SERVICE_REPOSITORY } from '../../lib/contracts.mjs';
+import {
+  agentRuntimeStackName, AGENT_REPOSITORY, SERVICE_REPOSITORY,
+  AGENT_MODEL_DECLARATION, AGENT_MODEL_ENVIRONMENT_NAMES, agentModelEnvironment,
+} from '../../lib/contracts.mjs';
 import { describeStack, terminalStackStatuses, runtimeStack } from './one-writer.mjs';
 import { classifyChangeSet, deployStackRead } from './runtime-deploy.mjs';
 import { loadAgentImage, AGENT_IMAGE_REPOSITORY } from './agent-release.mjs';
@@ -59,6 +62,174 @@ export function agentCdkDeployArguments({ parameters, changeSetName, retentionPr
 }
 
 const outputOf = (stack, key) => (stack?.Outputs ?? []).find((output) => output.OutputKey === key)?.OutputValue;
+
+// --------------------------------------------------------------------------
+// Agent model configuration (Issue #436)
+//
+// The four model values are stage configuration: the stack synthesizes them from
+// `AGENT_MODEL_DECLARATION`, so the deploy passes no model parameter. The
+// read-back proves the *registered* task definition carries them and that the
+// deployed template's task role carries the one model-secret read. No Secrets
+// Manager call is made from this session — the key's existence and value are the
+// operator's `describe-secret` record and the task's own startup read.
+
+const AGENT_MODEL_SECRET_ACTIONS = Object.freeze([
+  'secretsmanager:DescribeSecret', 'secretsmanager:GetSecretValue']);
+
+// Resolve one deployed-template value expression the way the deployed stack does:
+// the partition reference resolves to `aws`, and the region/account references are
+// concrete because the stack is synthesized for one account and region.
+function renderTemplateValue(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(renderTemplateValue).join('');
+  if (value?.['Fn::Join']) {
+    const [separator, parts] = value['Fn::Join'];
+    if (!Array.isArray(parts)) return JSON.stringify(value);
+    return parts.map((part) => {
+      if (part?.Ref === 'AWS::Partition') return 'aws';
+      if (typeof part === 'string') return part;
+      return renderTemplateValue(part);
+    }).join(separator);
+  }
+  if (value?.Ref) return `{Ref:${value.Ref}}`;
+  return JSON.stringify(value);
+}
+
+function expectedModelEnvironment(expected) {
+  const wanted = {};
+  for (const name of AGENT_MODEL_ENVIRONMENT_NAMES) {
+    const value = expected?.[name];
+    if (typeof value !== 'string' || !value) {
+      throw new Error(`The expected agent model environment is missing ${name}`);
+    }
+    wanted[name] = value;
+  }
+  return wanted;
+}
+
+/**
+ * Prove the registered agent task definition carries the four reviewed model
+ * values and no secret injection (Issue #436).
+ *
+ * The environment must name exactly the four `AGENT_MODEL_*` entries, each once and
+ * with the reviewed value, and the container must declare no `secrets`: the key
+ * reaches the task by reference, never as a value.
+ */
+export function assertAgentModelTaskDefinition(definition, expected) {
+  const wanted = expectedModelEnvironment(expected);
+  if (!definition || typeof definition !== 'object') {
+    throw new Error('The deployed agent task definition is unavailable');
+  }
+  const containers = definition.containerDefinitions;
+  if (!Array.isArray(containers) || containers.length !== 1) {
+    throw new Error('The deployed agent task definition must carry exactly one container');
+  }
+  const container = containers[0];
+  const environment = container?.environment;
+  if (!Array.isArray(environment)) {
+    throw new Error('The deployed agent task definition environment is unavailable');
+  }
+  if (environment.some((entry) => typeof entry?.name !== 'string')) {
+    throw new Error('The deployed agent task definition environment declares an unnamed entry');
+  }
+  const names = environment.map((entry) => entry.name);
+  if (new Set(names).size !== names.length) {
+    throw new Error('The deployed agent task definition environment declares a duplicate name');
+  }
+  const model = new Map();
+  for (const entry of environment) {
+    if (!entry.name.startsWith('AGENT_MODEL_')) continue;
+    if (!AGENT_MODEL_ENVIRONMENT_NAMES.includes(entry.name)) {
+      throw new Error(`The deployed agent task definition carries the unreviewed model environment name ${entry.name}`);
+    }
+    model.set(entry.name, entry.value);
+  }
+  for (const name of AGENT_MODEL_ENVIRONMENT_NAMES) {
+    if (!model.has(name)) {
+      throw new Error(`The deployed agent task definition does not carry ${name}; the model configuration is incomplete (observed ${[...model.keys()].join(', ') || 'no AGENT_MODEL_* entry'})`);
+    }
+    if (model.get(name) !== wanted[name]) {
+      throw new Error(`The deployed agent task definition carries ${name} ${model.get(name)}, not the reviewed ${wanted[name]}`);
+    }
+  }
+  if (container.secrets !== undefined && (!Array.isArray(container.secrets) || container.secrets.length)) {
+    throw new Error('The deployed agent task definition must not inject container secrets; the model key reaches the task by reference only');
+  }
+  return Object.freeze(Object.fromEntries(
+    AGENT_MODEL_ENVIRONMENT_NAMES.map((name) => [name, wanted[name]])));
+}
+
+/**
+ * Prove the deployed agent stack's task role carries exactly the two
+ * secretsmanager reads — the DSN container and the model reference — with the two
+ * reviewed actions on the model secret's `-??????` versions, no `kms:` action and
+ * nothing naming the stage VLM credential (Issue #436).
+ *
+ * The task role is the one the deployed task definition names, so the proof binds
+ * to the role the service actually runs under rather than to a role name.
+ */
+export function assertAgentModelPolicy(template, expected) {
+  const wanted = expectedModelEnvironment(expected);
+  const resources = template?.Resources;
+  if (!resources || typeof resources !== 'object' || Array.isArray(resources)) {
+    throw new Error('The deployed agent template has no Resources to prove');
+  }
+  const definitions = Object.values(resources)
+    .filter((resource) => resource?.Type === 'AWS::ECS::TaskDefinition');
+  if (definitions.length !== 1) {
+    throw new Error(`The deployed agent template must declare exactly one task definition (observed ${definitions.length})`);
+  }
+  const taskRoleArn = definitions[0]?.Properties?.TaskRoleArn;
+  const roleId = Array.isArray(taskRoleArn?.['Fn::GetAtt']) ? taskRoleArn['Fn::GetAtt'][0] : undefined;
+  const role = typeof roleId === 'string' ? resources[roleId] : undefined;
+  if (!role || role.Type !== 'AWS::IAM::Role') {
+    throw new Error('The deployed agent template does not name the task role its task definition runs under');
+  }
+  const statements = [];
+  for (const policy of role.Properties?.Policies ?? []) {
+    for (const statement of [policy?.PolicyDocument?.Statement].flat()) {
+      if (statement && typeof statement === 'object') statements.push(statement);
+    }
+  }
+  for (const resource of Object.values(resources)) {
+    if (resource?.Type !== 'AWS::IAM::Policy') continue;
+    const roles = resource.Properties?.Roles;
+    if (!Array.isArray(roles)) continue;
+    if (!roles.some((entry) => entry?.Ref === roleId || entry === role.Properties?.RoleName)) continue;
+    for (const statement of [resource.Properties?.PolicyDocument?.Statement].flat()) {
+      if (statement && typeof statement === 'object') statements.push(statement);
+    }
+  }
+  const secrets = statements.filter((statement) => [statement.Action].flat()
+    .some((action) => typeof action === 'string' && action.startsWith('secretsmanager:')));
+  if (secrets.length !== 2) {
+    throw new Error(`The deployed agent task role must carry exactly two secretsmanager statements (the DSN and the model reference), observed ${secrets.length}`);
+  }
+  const modelResource = `${wanted.AGENT_MODEL_API_KEY_SECRET_ARN}-??????`;
+  const model = secrets.filter((statement) => [statement.Resource].flat()
+    .map(renderTemplateValue).includes(modelResource));
+  if (model.length !== 1) {
+    throw new Error(`The deployed agent task role must carry exactly one read on ${modelResource}, observed ${model.length}`);
+  }
+  if (model[0].Effect !== 'Allow') {
+    throw new Error('The deployed agent task role model statement must be an Allow');
+  }
+  const actions = [model[0].Action].flat().sort();
+  if (canonicalJson(actions) !== canonicalJson([...AGENT_MODEL_SECRET_ACTIONS])) {
+    throw new Error(`The deployed agent task role model statement must carry exactly ${AGENT_MODEL_SECRET_ACTIONS.join(' and ')}, observed ${actions.join(', ')}`);
+  }
+  for (const statement of statements) {
+    for (const action of [statement.Action].flat()) {
+      if (typeof action === 'string' && action.startsWith('kms:')) {
+        throw new Error('The deployed agent task role must carry no KMS action; the reviewed secret uses the AWS-managed key');
+      }
+    }
+  }
+  if (/vlm/i.test(canonicalJson(statements))) {
+    throw new Error('The deployed agent task role must not name the stage VLM credential');
+  }
+  return Object.freeze({ statements: secrets.length, resource: modelResource });
+}
 
 /** Resolve the agent image digest for one immutable tag; a missing or ambiguous tag fails closed. */
 export async function resolveAgentImageDigest(io, tag, expectedDigest) {
@@ -343,6 +514,13 @@ export async function readChatHealth(apiBaseUrl, expected, { fetchImpl = fetch, 
 export async function deployAgent({ io, env, inputs,
   github, loadAsset = loadAgentImage, schemaGate = runAgentSchemaGate, bake = runAgentBakeGate,
   chatHealth = readChatHealth, serviceFloor = readServiceFloor, settle = settleAgentService }) {
+  // Issue #436: the model values are stage configuration, resolved once from the
+  // one reviewed declaration and this run's own account and region. The deploy
+  // passes no model parameter, and a malformed configuration fails before any
+  // credential-free read or mutation rather than after a deployment.
+  const expectedModel = agentModelEnvironment(AGENT_MODEL_DECLARATION, {
+    account: env.AWS_ACCOUNT_ID, region: env.AWS_REGION,
+  });
   const base = await describeStack(io, AGENT_PLATFORM_STACK);
   if (!terminalStackStatuses.has(base?.StackStatus)) {
     throw new Error(`deploy-agent requires a terminal ${AGENT_PLATFORM_STACK}; observed ${base?.StackStatus ?? 'unavailable'}`);
@@ -444,8 +622,25 @@ export async function deployAgent({ io, env, inputs,
     }
   }
 
-  // The settle, the identity proof and the 300-second three-signal bake.
+  // The settle, the model-configuration read-back, the identity proof and the
+  // 300-second three-signal bake.
   const settled = await settle(io);
+  // Issue #436: after the settle, the registered task definition is read back under
+  // the existing runtime session (`ecs:DescribeTaskDefinition`, an existing grant)
+  // and the deployed template the operation already fetched proves the one
+  // model-secret read. The secret itself is never read from this session.
+  const registered = (await io.aws(['ecs', 'describe-task-definition',
+    '--task-definition', settled.service.task_definition])).taskDefinition;
+  assertAgentModelTaskDefinition(registered, expectedModel);
+  const modelPolicy = assertAgentModelPolicy(template, expectedModel);
+  process.stdout.write(`${JSON.stringify({ gate: 'beta-anywear-agent-model-configuration', result: 'proven',
+    task_definition: settled.service.task_definition,
+    environment: AGENT_MODEL_ENVIRONMENT_NAMES,
+    provider: expectedModel.AGENT_MODEL_PROVIDER,
+    model_id: expectedModel.AGENT_MODEL_ID,
+    base_url: expectedModel.AGENT_MODEL_BASE_URL,
+    secret_arn: expectedModel.AGENT_MODEL_API_KEY_SECRET_ARN,
+    task_role_secret_statements: modelPolicy.statements })}\n`);
   process.stdout.write(`${JSON.stringify({ gate: 'beta-anywear-agent-ecs-identity', result: 'proven',
     service: settled.service, settle: settled.settle })}\n`);
   const health = await chatHealth(apiBaseUrl, { agentCommit: inputs.agentCommit,

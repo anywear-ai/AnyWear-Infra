@@ -9,7 +9,9 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import { Construct } from 'constructs';
-import { AGENT_BAKE_THRESHOLDS, agentAlarmNames, agentRuntimeStackName } from './contracts.mjs';
+import {
+  AGENT_BAKE_THRESHOLDS, AGENT_MODEL_DECLARATION, agentAlarmNames, agentModelEnvironment, agentRuntimeStackName,
+} from './contracts.mjs';
 import { standardSynthesizer } from './runtime-stack';
 
 export interface AgentRuntimeStackProps extends cdk.StackProps {
@@ -34,9 +36,13 @@ const ZONES = ['ap-east-1a', 'ap-east-1b'];
  *
  * The four required parameters are the whole release identity: the image digest,
  * the agent commit, the Runtime-owned target group ARN the service registers into,
- * and the Platform-owned DSN secret ARN. Every other input is a
- * `/anywear/beta/*` SSM parameter, so it is not part of the deploy's parameter
- * surface.
+ * and the Platform-owned DSN secret ARN. Every other stack input is a
+ * `/anywear/beta/*` SSM parameter. The one exception is the agent's four model
+ * values (issue #436): they are reviewed stage configuration from
+ * `AGENT_MODEL_DECLARATION` — the provider, the model id, the base URL and the
+ * partial ARN of the `/anywear/beta/agent_model_api_key` secret — spread into the
+ * container's environment, with one read grant on the task role. None of them is a
+ * parameter, so the deploy's parameter surface stays exactly the four.
  */
 export class AgentRuntimeStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: AgentRuntimeStackProps) {
@@ -106,8 +112,9 @@ export class AgentRuntimeStack extends cdk.Stack {
     );
 
     // The service's own two roles. The execution role pulls only `anywear-agent`;
-    // the task role reads only the one agent secret. Neither is granted the Aurora
-    // master credential, and neither can pull the Service image.
+    // the task role reads only the agent's two secrets — the DSN container and,
+    // since #436, the model API key. Neither is granted the Aurora master
+    // credential, and neither can pull the Service image.
     const agentTaskRole = new iam.Role(this, 'AgentTaskRole', {
       roleName: `${stage}-anywear-agent-task`,
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
@@ -122,6 +129,20 @@ export class AgentRuntimeStack extends cdk.Stack {
     agentRepository.grantPull(agentServiceExecutionRole);
     secretsmanager.Secret.fromSecretCompleteArn(this, 'AgentDatabaseSecret',
       agentDatabaseSecretArn.valueAsString).grantRead(agentTaskRole);
+    // Issue #436: the model credential is a name reference, never a value. The
+    // name-only import leaves `encryptionKey` undefined, so this grant is the two
+    // secretsmanager reads on exactly this one secret's `-??????` versions and
+    // carries no KMS statement; the task role reads the key at startup.
+    secretsmanager.Secret.fromSecretNameV2(this, 'AgentModelApiKeySecret',
+      AGENT_MODEL_DECLARATION.apiKeySecretName).grantRead(agentTaskRole);
+
+    // Issue #436: the four values the image's `readRuntimeConfig` reads are stage
+    // configuration, not release identity, so they are resolved here from the
+    // reviewed declaration instead of a fifth parameter or an SSM read.
+    const agentModel = agentModelEnvironment(AGENT_MODEL_DECLARATION, {
+      account: cdk.Stack.of(this).account,
+      region: cdk.Stack.of(this).region,
+    });
 
     const logGroup = new logs.LogGroup(this, 'AgentLogGroup', {
       logGroupName: `/anywear/${stage}/agent`,
@@ -150,6 +171,7 @@ export class AgentRuntimeStack extends cdk.Stack {
         IMAGE_DIGEST: agentImageDigest.valueAsString,
         AGENT_DB_SECRET_ARN: agentDatabaseSecretArn.valueAsString,
         PORT: '3000',
+        ...agentModel,
       },
       logging: ecs.LogDrivers.awsLogs({ logGroup, streamPrefix: 'agent' }),
       portMappings: [{ containerPort: 3000, name: 'http', appProtocol: ecs.AppProtocol.http }],
