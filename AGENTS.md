@@ -141,7 +141,7 @@ and must not be relabeled as an Infra-produced deployment.
   event requires the dispatching run's HTTPS URL and `manual` requires no URL.
   No value names the release chain: a version tag asserts the sealed artifact and
   changes nothing in Beta, so the chain has no dispatch value and a tag-shaped
-  dispatch is rejected at the dispatch layer. The other twelve operations refuse a
+  dispatch is rejected at the dispatch layer. The other thirteen operations refuse a
   trigger that names an entry event.
   `publish-client` additionally takes `client_run_id`, `client_run_attempt` and
   `client_bundle_digest`, and no other operation accepts them; it changes no

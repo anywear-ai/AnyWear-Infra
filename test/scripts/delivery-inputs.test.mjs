@@ -4,19 +4,24 @@ import { DELIVERY_TRIGGERS, DELIVERY_TRIGGER_OPERATIONS, dispatchingRunUrl, vali
   validateDeliveryInput } from '../../scripts/lib/delivery-inputs.mjs';
 import { validateOperationInputs } from '../../scripts/runtime-operation.mjs';
 import { RELEASE_IDENTITY_OPERATIONS } from '../../scripts/lib/release-inputs.mjs';
+import { workflowOperations } from '../../scripts/lib/operation-boundaries.mjs';
 
 // #226/#344: the deploy chain's and the Client publication chain's context is
 // accepted only by the two operations that carry it. These cases drive the
 // credential-free validators, so every refusal is proven to happen before any job
 // holds a token, an environment or an OIDC identity.
 const serviceCommit = 'b'.repeat(40);
+const agentCommit = 'c'.repeat(40);
 const clientRunId = '40123456789';
 const clientBundleDigest = 'd'.repeat(64);
 const dispatchedBy = 'https://github.com/git-malu/AnyWear-Service/actions/runs/40123456789';
 const clientDispatchedBy = 'https://github.com/git-malu/AnyWear-Client/actions/runs/40123456790';
-const mutateOperations = Object.freeze(['deploy-foundation', 'deploy-billing', 'deploy-platform',
-  'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'restore-release', 'migrate',
-  'admission-status', 'add-testers', 'set-testers', 'rearm-object-deletion', 'publish-client']);
+// #385 removed this duplicate-fixture pattern from entry-surface.test.mjs: the local
+// `mutateOperations` array was a second statement of `workflowOperations`, so the two
+// could drift while both looked authoritative. #454 removes it here too, so the set
+// this file drives is the menu itself.
+const mutateOperations = workflowOperations['.github/workflows/mutate.yml'];
+assert.ok(Array.isArray(mutateOperations), 'operation-boundaries.mjs must name the mutate.yml operations');
 const env = (overrides = {}) => ({
   GITHUB_REPOSITORY: 'git-malu/AnyWear-Infra', GITHUB_REPOSITORY_ID: '1409047265', GITHUB_REF: 'refs/heads/main',
   GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '77', GITHUB_RUN_ATTEMPT: '1',
@@ -34,6 +39,13 @@ const operationEnv = (operation, overrides = {}) => {
     INFRA_OPERATION: operation,
     SERVICE_ARTIFACT_TAG: release ? `service-artifacts-${serviceCommit}` : '',
     SERVICE_COMMIT: release ? serviceCommit : '',
+    // The agent deployment requires the agent identity and the Service commit it
+    // was sealed against; without them the full preflight refuses before this
+    // file's subject. It belongs to no other assertion here.
+    ...(operation === 'deploy-agent' ? {
+      AGENT_ARTIFACT_TAG: `agent-artifacts-${agentCommit}`,
+      AGENT_COMMIT: agentCommit,
+      SERVICE_COMMIT: serviceCommit } : {}),
     // The re-arm operation requires its own composed input pair; without it the
     // full preflight refuses before this file's subject. It belongs to no other
     // assertion here.
@@ -139,9 +151,13 @@ test('the Client publication identity is required by publish-client and refused 
   }
 });
 
-test('the other twelve operations refuse a delivery trigger and a dispatching run', () => {
+test('the other thirteen operations refuse a delivery trigger and a dispatching run', () => {
   const others = mutateOperations.filter(operation => !DELIVERY_TRIGGER_OPERATIONS.includes(operation));
-  assert.equal(others.length, 12);
+  assert.equal(others.length, 13);
+  // #454: `deploy-agent` is the operation the old count lost. Keep it named so it
+  // cannot leave this loop silently again.
+  assert.ok(others.includes('deploy-agent'),
+    'deploy-agent must be in the refused set: thirteen is the menu minus the two delivery-trigger operations');
   for (const operation of others) {
     // A manual dispatch of that operation sends the workflow defaults, which are
     // inert here: the operation takes no entry event and no dispatching run.
