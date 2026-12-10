@@ -159,11 +159,30 @@ export function assertAgentModelTaskDefinition(definition, expected) {
     AGENT_MODEL_ENVIRONMENT_NAMES.map((name) => [name, wanted[name]])));
 }
 
+// The DSN grant names the Platform-owned container either as the stack's
+// `AgentDatabaseSecretArn` parameter (the Original template keeps the reference) or,
+// in a resolved template, as the same secret's ARN. Both name one secret.
+const AGENT_DATABASE_SECRET_REF = '{Ref:AgentDatabaseSecretArn}';
+const AGENT_DATABASE_SECRET_ARN =
+  /^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:\/anywear\/beta\/agent_database(?:-[A-Za-z0-9?]{6})?$/;
+
+function isAgentDatabaseSecret(resource) {
+  return resource === AGENT_DATABASE_SECRET_REF || AGENT_DATABASE_SECRET_ARN.test(resource);
+}
+
 /**
- * Prove the deployed agent stack's task role carries exactly the two
- * secretsmanager reads — the DSN container and the model reference — with the two
- * reviewed actions on the model secret's `-??????` versions, no `kms:` action and
- * nothing naming the stage VLM credential (Issue #436).
+ * Prove the deployed agent stack's task role carries exactly the two secretsmanager
+ * grants — the DSN container and the model reference — with the two reviewed
+ * actions on the model secret's `-??????` versions, no third secretsmanager
+ * resource, no `kms:` action and nothing naming the stage VLM credential
+ * (Issue #436).
+ *
+ * The criterion is the grants, not CDK's statement packing. `cdk.json` sets
+ * `@aws-cdk/aws-iam:minimizePolicies`, so the deployed template merges the two
+ * grants into ONE statement holding both resources; a synthesis without the flag
+ * keeps them in two statements. Both shapes prove the same two grants, so the proof
+ * expands every secretsmanager statement into one grant per resource it covers and
+ * judges those.
  *
  * The task role is the one the deployed task definition names, so the proof binds
  * to the role the service actually runs under rather than to a role name.
@@ -200,23 +219,54 @@ export function assertAgentModelPolicy(template, expected) {
       if (statement && typeof statement === 'object') statements.push(statement);
     }
   }
-  const secrets = statements.filter((statement) => [statement.Action].flat()
-    .some((action) => typeof action === 'string' && action.startsWith('secretsmanager:')));
-  if (secrets.length !== 2) {
-    throw new Error(`The deployed agent task role must carry exactly two secretsmanager statements (the DSN and the model reference), observed ${secrets.length}`);
+  // One statement may carry several resources, so expand each secretsmanager
+  // statement into one grant per resource: the (actions, resource) pair an operator
+  // reads as "this principal may read that secret".
+  const grants = [];
+  let secretStatements = 0;
+  for (const statement of statements) {
+    const actions = [statement.Action].flat();
+    const secretsmanagerActions = actions
+      .filter((action) => typeof action === 'string' && action.startsWith('secretsmanager:'));
+    if (!secretsmanagerActions.length) continue;
+    secretStatements += 1;
+    const statementResources = [statement.Resource].flat()
+      .filter((resource) => resource !== undefined && resource !== null);
+    if (!statementResources.length) {
+      throw new Error('The deployed agent task role carries a secretsmanager statement without a resource');
+    }
+    for (const resource of statementResources) {
+      grants.push({
+        statement, actions, secretsmanagerActions, resource: renderTemplateValue(resource),
+      });
+    }
   }
   const modelResource = `${wanted.AGENT_MODEL_API_KEY_SECRET_ARN}-??????`;
-  const model = secrets.filter((statement) => [statement.Resource].flat()
-    .map(renderTemplateValue).includes(modelResource));
+  const model = grants.filter((grant) => grant.resource === modelResource);
   if (model.length !== 1) {
-    throw new Error(`The deployed agent task role must carry exactly one read on ${modelResource}, observed ${model.length}`);
+    throw new Error(`The deployed agent task role must carry exactly one secretsmanager grant on ${modelResource}, observed ${model.length}`);
   }
-  if (model[0].Effect !== 'Allow') {
-    throw new Error('The deployed agent task role model statement must be an Allow');
+  if (model[0].statement.Effect !== 'Allow') {
+    throw new Error('The deployed agent task role model grant must be an Allow');
   }
-  const actions = [model[0].Action].flat().sort();
-  if (canonicalJson(actions) !== canonicalJson([...AGENT_MODEL_SECRET_ACTIONS])) {
-    throw new Error(`The deployed agent task role model statement must carry exactly ${AGENT_MODEL_SECRET_ACTIONS.join(' and ')}, observed ${actions.join(', ')}`);
+  // The model grant's actions are exactly the two reviewed ones. Under
+  // minimizePolicies the same statement also carries the DSN resource, so this pins
+  // the shared statement to those two actions.
+  if (canonicalJson([...model[0].actions].sort()) !== canonicalJson([...AGENT_MODEL_SECRET_ACTIONS])) {
+    throw new Error(`The deployed agent task role model grant must carry exactly ${AGENT_MODEL_SECRET_ACTIONS.join(' and ')}, observed ${model[0].actions.join(', ')}`);
+  }
+  const dsn = grants.filter((grant) => grant !== model[0] && isAgentDatabaseSecret(grant.resource));
+  if (dsn.length !== 1) {
+    throw new Error(`The deployed agent task role must carry exactly one secretsmanager grant on the /anywear/beta/agent_database secret, observed ${dsn.length}`);
+  }
+  for (const action of AGENT_MODEL_SECRET_ACTIONS) {
+    if (!dsn[0].secretsmanagerActions.includes(action)) {
+      throw new Error(`The deployed agent task role DSN grant must carry ${action}`);
+    }
+  }
+  const others = grants.filter((grant) => grant !== model[0] && grant !== dsn[0]);
+  if (others.length) {
+    throw new Error(`The deployed agent task role must carry no third secretsmanager resource, observed ${others.map((grant) => grant.resource).join(', ')}`);
   }
   for (const statement of statements) {
     for (const action of [statement.Action].flat()) {
@@ -228,7 +278,7 @@ export function assertAgentModelPolicy(template, expected) {
   if (/vlm/i.test(canonicalJson(statements))) {
     throw new Error('The deployed agent task role must not name the stage VLM credential');
   }
-  return Object.freeze({ statements: secrets.length, resource: modelResource });
+  return Object.freeze({ grants: grants.length, statements: secretStatements, resource: modelResource });
 }
 
 // --------------------------------------------------------------------------
@@ -815,6 +865,10 @@ export async function deployAgent({ io, env, inputs,
     model_id: expectedModel.AGENT_MODEL_ID,
     base_url: expectedModel.AGENT_MODEL_BASE_URL,
     secret_arn: expectedModel.AGENT_MODEL_API_KEY_SECRET_ARN,
+    // The acceptance number first, then the observed packing: the run log alone
+    // states what the proof counted and how CDK packed it, so `2` grants in `1`
+    // statement reads as the app's minimizePolicies shape rather than a shortfall.
+    task_role_secret_grants: modelPolicy.grants,
     task_role_secret_statements: modelPolicy.statements })}\n`);
   process.stdout.write(`${JSON.stringify({ gate: 'beta-anywear-agent-ecs-identity', result: 'proven',
     service: settled.service, settle: settled.settle })}\n`);
