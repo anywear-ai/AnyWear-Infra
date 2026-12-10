@@ -1933,9 +1933,9 @@ describe('Agent Runtime stack (Issue #415)', () => {
     ]);
     const value = (name: string) => environment.find((entry) => entry.Name === name)?.Value;
     // The reviewed declaration, pinned here so a value change is a reviewed diff.
-    expect(value('AGENT_MODEL_PROVIDER')).toBe('ark');
-    expect(value('AGENT_MODEL_ID')).toBe('doubao-seed-2-0-lite-260428');
-    expect(value('AGENT_MODEL_BASE_URL')).toBe('https://ark.cn-beijing.volces.com/api/v3');
+    expect(value('AGENT_MODEL_PROVIDER')).toBe('deepseek');
+    expect(value('AGENT_MODEL_ID')).toBe('deepseek-v4-pro');
+    expect(value('AGENT_MODEL_BASE_URL')).toBe('https://api.deepseek.com');
     expect(value('AGENT_MODEL_API_KEY_SECRET_ARN')).toBe(
       'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key');
     // Only the reference reaches the task: no `Secrets` block injects a value, and

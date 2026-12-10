@@ -478,9 +478,9 @@ test('the model-configuration read-back runs after settle on the settled task de
     result: 'proven',
     task_definition: settled.service.task_definition,
     environment: ['AGENT_MODEL_PROVIDER', 'AGENT_MODEL_ID', 'AGENT_MODEL_BASE_URL', 'AGENT_MODEL_API_KEY_SECRET_ARN'],
-    provider: 'ark',
-    model_id: 'doubao-seed-2-0-lite-260428',
-    base_url: 'https://ark.cn-beijing.volces.com/api/v3',
+    provider: 'deepseek',
+    model_id: 'deepseek-v4-pro',
+    base_url: 'https://api.deepseek.com',
     secret_arn: MODEL_SECRET_ARN,
     task_role_secret_statements: 2,
   });
@@ -516,8 +516,8 @@ test('assertAgentModelTaskDefinition accepts only the four reviewed entries and 
     .filter((entry) => entry.name !== 'AGENT_MODEL_BASE_URL') }), /does not carry AGENT_MODEL_BASE_URL/);
   // A wrong value is refused naming both sides.
   refuse(deployedTaskDefinition({ environment: taskEnvironment().map((entry) =>
-    entry.name === 'AGENT_MODEL_ID' ? { ...entry, value: 'doubao-seed-2-0-pro-260215' } : entry) }),
-  /carries AGENT_MODEL_ID doubao-seed-2-0-pro-260215, not the reviewed doubao-seed-2-0-lite-260428/);
+    entry.name === 'AGENT_MODEL_ID' ? { ...entry, value: 'doubao-seed-2-0-lite-260428' } : entry) }),
+  /carries AGENT_MODEL_ID doubao-seed-2-0-lite-260428, not the reviewed deepseek-v4-pro/);
   // Duplicated and unreviewed model names.
   refuse(deployedTaskDefinition({ environment: taskEnvironment()
     .concat([{ name: 'AGENT_MODEL_ID', value: expected.AGENT_MODEL_ID }]) }), /duplicate name/);
