@@ -792,11 +792,14 @@ in-flight mutation instead of racing it.
 | --- | --- | --- | --- |
 | `reconcile` | `scheduled` | none | Expire the left-behind identities and resources the run names, and report each retained identity with its own deadline |
 | `smoke` | `deploy-smoke` | none | The diagnostic suite against the live tuple |
-| `full` | `release-gate` | `expected_service_commit` (40-hex, required); `expected_client_commit` optional | The regression suite; the run's own conclusion is the gate verdict, and it produces no record |
+| `full` | `release-gate` | `expected_service_commit` (40-hex, required); `expected_client_commit` optional; `expected_agent_commit`, `expected_agent_image_digest` and `agent_url` optional, given together | The regression suite; the run's own conclusion is the gate verdict, and it produces no record |
 
 `preflight` proves reviewed main, `ENABLE_BETA_MUTATION=true` and the
 operation/input scope — `full` requires a 40-hex Service commit, only `full` accepts
-either expected commit — with no token. `hold` mints exactly one App installation
+either expected commit or the agent triple `expected_agent_commit`,
+`expected_agent_image_digest` and `agent_url`, given together or not at all — with
+no token. A `full` dispatched without that triple renders `agent=-` in the run
+name's third segment and asserts no pair. `hold` mints exactly one App installation
 token narrowed to `AnyWear-E2E` with `actions: write` only, dispatches
 `beta-e2e.yml`, and records exactly one `passed`, `failed` or `unobserved` line in
 the step summary and the `outcome` job output, using the same 55-minute ceiling and
@@ -1530,7 +1533,8 @@ Service commit still owes a `full`. The failed run's summary states that in one
 line, with both remedies:
 
 - **Re-run all jobs of the failed run.** This keeps `delivery_trigger=deploy`, so
-  the hold dispatches `full · deploy-gate · <commit>`. Re-run **all** jobs, not
+  the hold dispatches `full · deploy-gate · service=<commit> agent=<agent commit>`.
+  Re-run **all** jobs, not
   only the failed jobs: `e2e-hold` is `skipped` in the failed attempt, so a
   failed-jobs-only re-run never runs it and records no gate verdict. The retry needs no
   change-set rename: the CDK deploy step deletes a previous attempt's same-named

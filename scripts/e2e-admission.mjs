@@ -70,7 +70,8 @@ export const ACCEPTED_WORKFLOW_PATHS = Object.freeze([E2E_WORKFLOW_PATH]);
 // workflow's `run-name` is the only field the runs API exposes. This constant is the
 // `full` half of `AnyWear-E2E`'s
 // `run-name: "Beta E2E gate: ${{ inputs.operation }} · ${{ inputs.trigger }} ·
-// ${{ inputs.expected_service_commit || '-' }} · by ${{ inputs.dispatched_by ||
+// service=${{ inputs.expected_service_commit || '-' }}
+// agent=${{ inputs.expected_agent_commit || '-' }} · by ${{ inputs.dispatched_by ||
 // format('@{0}', github.actor) }}"`, and the workflow's `operation` input is a
 // choice of `full|smoke|reconcile`; only `full` runs the regression suite the hold
 // exists to protect. The other side of this check — that `AnyWear-E2E`'s own
