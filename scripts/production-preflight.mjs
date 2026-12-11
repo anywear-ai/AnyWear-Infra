@@ -17,7 +17,10 @@ export const PRODUCTION_WORKFLOW = '.github/workflows/production.yml';
 // the workflow file the gate writes its runs under, and the run-name prefix of the
 // `full` operation. The run's own `display_title` must additionally name the
 // promoted Service commit, because the run name is where a `full` gate states what
-// it measured.
+// it measured. That name is four ` · ` segments whose third is the qualification
+// pair `service=<Service commit> agent=<agent commit or ->` (#416); this preflight
+// asserts only that name's Service member, with
+// `display_title.includes(release.source_sha)`, and never its agent member.
 export const E2E_GATE_WORKFLOW = '.github/workflows/beta-e2e.yml';
 export const E2E_GATE_RUN_NAME_PREFIX = 'Beta E2E gate: full';
 
@@ -59,8 +62,12 @@ export function readReviewedRelease(env = process.env) {
 
 // The gate run this promotion dispatched and holds: the injected id and attempt,
 // this repository, this workflow file, the reviewed branch, a completed success of
-// the `full` operation and a run name naming the promoted Service commit. A run that
-// differs in any of those is a different gate, so the promotion refuses it.
+// the `full` operation, and a run name that, as the gate renders it, is four ` · `
+// segments whose third is the qualification pair
+// `service=<Service commit> agent=<agent commit or ->`. Of that name the preflight
+// asserts the Service member with `display_title.includes(release.source_sha)` and
+// does not assert the agent member. A run that differs in any asserted field is a
+// different gate, so the promotion refuses it.
 export function assertGateRun(run, release, env = process.env) {
   if (run === null || typeof run !== 'object'
     || run.id !== Number(env.E2E_GATE_RUN_ID) || run.run_attempt !== Number(env.E2E_GATE_RUN_ATTEMPT)
@@ -71,7 +78,7 @@ export function assertGateRun(run, release, env = process.env) {
   }
   if (typeof run.display_title !== 'string' || !run.display_title.startsWith(E2E_GATE_RUN_NAME_PREFIX)
     || !run.display_title.includes(release.source_sha)) {
-    throw new Error('The gate run does not name the promoted Service commit');
+    throw new Error(`The gate run does not name the promoted Service commit ${release.source_sha}: a \`full\` run name states the pair \`service=<Service commit> agent=<agent commit or ->\` in its third segment, and this preflight asserts only that Service member`);
   }
   return run;
 }
