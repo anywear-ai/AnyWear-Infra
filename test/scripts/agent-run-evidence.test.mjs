@@ -327,8 +327,10 @@ function launcherSurface() {
   writeFileSync(stackOutputsFile, JSON.stringify(
     Object.entries(STACK_OUTPUTS).map(([OutputKey, OutputValue]) => ({ OutputKey, OutputValue }))));
   // The operation check is a stub: this test asserts the launcher's own vector,
-  // not the credential-free preflight that a separate test owns.
-  writeFileSync(join(directory, 'node'), '#!/bin/bash\nexit 0\n');
+  // not the credential-free preflight that a separate test owns. Both stubs must be
+  // executable by name: a Windows checkout ignores the mode bit, and a Linux runner
+  // skips a non-executable file on PATH.
+  writeFileSync(join(directory, 'node'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
   writeFileSync(join(directory, 'aws'), `#!/bin/bash
 set -euo pipefail
 case "$1 $2" in
@@ -359,7 +361,7 @@ case "$1 $2" in
     exit 1
     ;;
 esac
-`);
+`, { mode: 0o755 });
   return { directory, recordedInput, stackOutputsFile };
 }
 
