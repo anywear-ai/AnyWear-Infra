@@ -8,26 +8,35 @@ on:
     inputs:
       operation:
         type: choice
-        options: [deploy-foundation, deploy-billing, deploy-platform, deploy-egress, delete-egress, deploy-runtime, stop-runtime, deploy-agent, restore-release, migrate, admission-status, add-testers, set-testers, rearm-object-deletion, publish-client]
+        options: [deploy-foundation, deploy-billing, deploy-platform, deploy-egress, delete-egress, deploy-runtime, stop-runtime, deploy-agent, restore-release, migrate, admission-status, add-testers, set-testers, rearm-object-deletion, publish-client, read-agent-run]
         required: true
       service_artifact_tag:
         description: Sealed Service artifact tag; required by deploy-platform, deploy-runtime, restore-release and migrate only
         type: string
         default: ''
       service_commit:
-        description: Service source commit the sealed artifact was built from; required with the tag, and the agent artifact's build-target provenance for deploy-agent
+        description: Service source commit the sealed artifact was built from; required with the tag, and the agent artifact's build-target provenance for deploy-agent and read-agent-run
         type: string
         default: ''
       # Issue #415: the second sealed-artifact identity. Both values belong to
-      # `deploy-agent` alone; every other operation refuses them in the
-      # credential-free preflight. `service_artifact_tag` must stay empty for
-      # `deploy-agent`: its Service commit is provenance, not a Service release.
+      # `deploy-agent` and (since #463) `read-agent-run`; every other operation
+      # refuses them in the credential-free preflight. `service_artifact_tag` must
+      # stay empty for both: their Service commit is provenance, not a Service
+      # release.
       agent_artifact_tag:
-        description: Sealed AnyWear-Agent artifact tag (agent-artifacts-<40 hex>) for deploy-agent only; empty otherwise
+        description: Sealed AnyWear-Agent artifact tag (agent-artifacts-<40 hex>) for deploy-agent and read-agent-run only; empty otherwise
         type: string
         default: ''
       agent_commit:
-        description: AnyWear-Agent source commit the sealed agent artifact was built from; required with agent_artifact_tag for deploy-agent only
+        description: AnyWear-Agent source commit the sealed agent artifact was built from; required with agent_artifact_tag for deploy-agent and read-agent-run only
+        type: string
+        default: ''
+      # Issue #463: the one `chat.runs` row `read-agent-run` prints. The input is
+      # named `chat_run_id` because `client_run_id` in this workflow is already a
+      # GitHub Actions run id. It reaches the task as its one command argument,
+      # never as a one-shot environment value.
+      chat_run_id:
+        description: chat.runs row UUID for read-agent-run only; canonical lowercase, empty on every other operation
         type: string
         default: ''
       # The deploy chain's context (#226) and the Client publication chain's (#344).
@@ -124,6 +133,10 @@ env:
   # credential-free preflight, so a stray agent identity fails the dispatch loudly.
   AGENT_ARTIFACT_TAG: ${{ inputs.agent_artifact_tag }}
   AGENT_COMMIT: ${{ inputs.agent_commit }}
+  # Issue #463: the one chat run id travels on every operation too, and its
+  # per-operation scope is enforced by `validateOperationInputs` in the same
+  # credential-free preflight, so a stray value fails the dispatch loudly.
+  CHAT_RUN_ID: ${{ inputs.chat_run_id }}
   # Issue #344: the Client publication identity travels on every operation and its
   # per-operation scope is enforced by `validateClientInputs` in the same
   # credential-free preflight, so a stray value fails the dispatch loudly.
@@ -204,12 +217,14 @@ jobs:
           app_private_key: ${{ secrets.APP_PRIVATE_KEY }}
       # Issue #415: `deploy-agent` proves the immutable AnyWear-Agent release and,
       # with the same read-only token, replays the sealed `service_contract` on the
-      # Service revision the artifact declares. One token covers both repositories
-      # because this step only proves, downloads and replays: `contents: read` on
-      # `AnyWear-Agent` and `AnyWear-Service`, and no other repository or permission.
+      # Service revision the artifact declares. Issue #463: `read-agent-run`
+      # consumes the same sealed release and the same replay. One token covers both
+      # repositories because this step only proves, downloads and replays:
+      # `contents: read` on `AnyWear-Agent` and `AnyWear-Service`, and no other
+      # repository or permission.
       - name: Create the read-only agent publication and Service contract token
         id: agent
-        if: env.INFRA_OPERATION == 'deploy-agent'
+        if: env.INFRA_OPERATION == 'deploy-agent' || env.INFRA_OPERATION == 'read-agent-run'
         uses: actions/create-github-app-token@v3
         with:
           app-id: 3346940
@@ -219,7 +234,7 @@ jobs:
           permission-contents: read
       - name: Prove the agent release and replay the Service contract
         id: agent-assets
-        if: env.INFRA_OPERATION == 'deploy-agent'
+        if: env.INFRA_OPERATION == 'deploy-agent' || env.INFRA_OPERATION == 'read-agent-run'
         shell: bash
         env:
           GH_TOKEN: ${{ steps.agent.outputs.token }}
@@ -227,7 +242,7 @@ jobs:
       # Infra's transport artifact for the second identity: only the two documents
       # the deploy acts on, retained one day, one reader (the deploy job's re-hash).
       - name: Publish the agent release bytes that travel to deploy
-        if: env.INFRA_OPERATION == 'deploy-agent'
+        if: env.INFRA_OPERATION == 'deploy-agent' || env.INFRA_OPERATION == 'read-agent-run'
         uses: actions/upload-artifact@v4
         with:
           name: agent-release-bytes-${{ github.run_id }}-${{ github.run_attempt }}
@@ -371,9 +386,10 @@ jobs:
           retention-days: 90
           if-no-files-found: error
       # Issue #415: the agent release bytes that travelled from verify, downloaded
-      # into the same directory the proof reads.
+      # into the same directory the proof reads. Issue #463: `read-agent-run`
+      # consumes the same sealed release.
       - name: Download the agent release bytes that travelled from verify
-        if: env.INFRA_OPERATION == 'deploy-agent'
+        if: env.INFRA_OPERATION == 'deploy-agent' || env.INFRA_OPERATION == 'read-agent-run'
         uses: actions/download-artifact@v4
         with:
           name: agent-release-bytes-${{ github.run_id }}-${{ github.run_attempt }}

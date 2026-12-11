@@ -146,11 +146,11 @@ test('the deploy session policy still grants the change-set read the CDK path pe
 // would leave the Platform deploy — the operation that installs them — blocked.
 test('only deploy-runtime and deploy-agent simulate and are granted the bake reads', () => {
   const operations = Object.values(workflowOperations).flat();
-  // 16 operations: #207 retired `observe` with the record it produced, #213
+  // 17 operations: #207 retired `observe` with the record it produced, #213
   // retired the admission open/close operations, #321 added the abandoned-manifest
-  // re-arm, #344 added the Client publication and #415 added `deploy-agent`
-  // (`state` plus fifteen mutate operations).
-  assert.equal(operations.length, 16);
+  // re-arm, #344 added the Client publication, #415 added `deploy-agent` and #463
+  // added `read-agent-run` (`state` plus sixteen mutate operations).
+  assert.equal(operations.length, 17);
   const bakeReads = ['cloudwatch/get-metric-statistics', 'cloudwatch/describe-alarms', 'logs/filter-log-events'];
   assert.deepEqual(Object.keys(readOperations).sort(), [...bakeReads].sort());
   const agentReads = ['cloudwatch/get-metric-statistics', 'cloudwatch/describe-alarms'];

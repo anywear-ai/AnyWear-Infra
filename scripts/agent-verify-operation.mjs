@@ -9,7 +9,8 @@ import { loadAgentSchemaAsset } from './lib/schema-asset.mjs';
 import { parseJson } from './lib/json-contract.mjs';
 import { SERVICE_REPOSITORY } from './lib/deployment-contract.mjs';
 
-// The `verify` job's half of `deploy-agent` (Issue #415).
+// The `verify` job's half of `deploy-agent` and `read-agent-run` (Issue #415,
+// #463).
 //
 // This job holds no OIDC identity and no AWS credential. It proves the immutable
 // AnyWear-Agent release and downloads the two documents the operation acts on, and
@@ -35,7 +36,7 @@ const MAX_RELEASE_ASSETS_BYTES = 2048;
 const env = process.env;
 validateOperationInputs(env);
 const inputs = validateAgentInputs(env);
-if (!inputs) throw new Error('agent-verify-operation.mjs runs only for deploy-agent');
+if (!inputs) throw new Error('agent-verify-operation.mjs runs only for deploy-agent or read-agent-run');
 if (typeof env.GH_TOKEN !== 'string' || !env.GH_TOKEN) {
   throw new Error('The verify job requires a read-only AnyWear-Agent/AnyWear-Service token');
 }

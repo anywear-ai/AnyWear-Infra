@@ -179,6 +179,12 @@ test('every other operation still rejects a supplied release identity and takes 
     rejects(() => validateReleaseInput({ INFRA_OPERATION: operation, SERVICE_COMMIT: serviceCommit }));
     assert.equal(validateReleaseInput({ INFRA_OPERATION: operation }), null, operation);
   }
+  // Issue #463: `read-agent-run` takes the sealed agent release's Service
+  // provenance and no Service release tag, under `deploy-agent`'s rule.
+  assert.equal(validateReleaseInput({ INFRA_OPERATION: 'read-agent-run' }), null);
+  assert.equal(validateReleaseInput({ INFRA_OPERATION: 'read-agent-run', SERVICE_COMMIT: serviceCommit }), null);
+  assert.throws(() => validateReleaseInput({ INFRA_OPERATION: 'read-agent-run', SERVICE_ARTIFACT_TAG: releaseTag,
+    SERVICE_COMMIT: serviceCommit }), /read-agent-run accepts no service_artifact_tag/);
 });
 
 test('restore-release reads the release identity over REST and downloads exactly the three consumed assets', async () => {

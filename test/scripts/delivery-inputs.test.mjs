@@ -12,6 +12,7 @@ import { workflowOperations } from '../../scripts/lib/operation-boundaries.mjs';
 // holds a token, an environment or an OIDC identity.
 const serviceCommit = 'b'.repeat(40);
 const agentCommit = 'c'.repeat(40);
+const chatRunId = '146d1706-56d0-438b-8a6a-1225b9c37e1e';
 const clientRunId = '40123456789';
 const clientBundleDigest = 'd'.repeat(64);
 const dispatchedBy = 'https://github.com/git-malu/AnyWear-Service/actions/runs/40123456789';
@@ -46,6 +47,14 @@ const operationEnv = (operation, overrides = {}) => {
       AGENT_ARTIFACT_TAG: `agent-artifacts-${agentCommit}`,
       AGENT_COMMIT: agentCommit,
       SERVICE_COMMIT: serviceCommit } : {}),
+    // Issue #463: the one-run diagnostic requires the same sealed agent identity
+    // (with its Service provenance) plus its one chat run id; without them the
+    // full preflight refuses before this file's subject.
+    ...(operation === 'read-agent-run' ? {
+      AGENT_ARTIFACT_TAG: `agent-artifacts-${agentCommit}`,
+      AGENT_COMMIT: agentCommit,
+      SERVICE_COMMIT: serviceCommit,
+      CHAT_RUN_ID: chatRunId } : {}),
     // The re-arm operation requires its own composed input pair; without it the
     // full preflight refuses before this file's subject. It belongs to no other
     // assertion here.
@@ -151,13 +160,15 @@ test('the Client publication identity is required by publish-client and refused 
   }
 });
 
-test('the other thirteen operations refuse a delivery trigger and a dispatching run', () => {
+test('the other fourteen operations refuse a delivery trigger and a dispatching run', () => {
   const others = mutateOperations.filter(operation => !DELIVERY_TRIGGER_OPERATIONS.includes(operation));
-  assert.equal(others.length, 13);
+  assert.equal(others.length, 14);
   // #454: `deploy-agent` is the operation the old count lost. Keep it named so it
-  // cannot leave this loop silently again.
+  // cannot leave this loop silently again. #463 added `read-agent-run` last.
   assert.ok(others.includes('deploy-agent'),
-    'deploy-agent must be in the refused set: thirteen is the menu minus the two delivery-trigger operations');
+    'deploy-agent must be in the refused set: fourteen is the menu minus the two delivery-trigger operations');
+  assert.ok(others.includes('read-agent-run'),
+    'read-agent-run must be in the refused set: fourteen is the menu minus the two delivery-trigger operations');
   for (const operation of others) {
     // A manual dispatch of that operation sends the workflow defaults, which are
     // inert here: the operation takes no entry event and no dispatching run.

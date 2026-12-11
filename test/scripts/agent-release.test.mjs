@@ -48,10 +48,12 @@ test('the agent release has exactly three asset names and consumes only two', ()
   assert.ok(Object.isFrozen(AGENT_RELEASE_ASSET_NAMES));
 });
 
-test('deploy-agent inputs are the tag, the agent commit and the Service provenance', () => {
+test('the agent identity inputs are the tag, the agent commit and the Service provenance', () => {
   const inputs = validateAgentInputs(env());
   assert.deepEqual(inputs, { agentArtifactTag: TAG, agentCommit: AGENT_COMMIT, serviceCommit: SERVICE_COMMIT });
   assert.ok(Object.isFrozen(inputs));
+  // Issue #463: the same sealed identity is admitted for the one-run diagnostic.
+  assert.deepEqual(validateAgentInputs(env({ INFRA_OPERATION: 'read-agent-run' })), inputs);
   // A tag that does not name the commit is refused before any credential.
   assert.throws(() => validateAgentInputs(env({ AGENT_ARTIFACT_TAG: agentArtifactTag('e'.repeat(40)) })),
     /does not name agent-artifacts-/);
@@ -60,8 +62,10 @@ test('deploy-agent inputs are the tag, the agent commit and the Service provenan
   assert.throws(() => validateAgentInputs(env({ SERVICE_COMMIT: '' })), /Invalid deploy-agent service_commit/);
   // Every other operation refuses an agent identity.
   assert.equal(validateAgentInputs(env({ INFRA_OPERATION: 'migrate', AGENT_ARTIFACT_TAG: '', AGENT_COMMIT: '' })), null);
-  assert.throws(() => validateAgentInputs(env({ INFRA_OPERATION: 'deploy-runtime' })),
-    /Only deploy-agent takes an agent artifact identity/);
+  for (const operation of ['deploy-runtime', 'publish-client', 'read-agent-run-missing']) {
+    assert.throws(() => validateAgentInputs(env({ INFRA_OPERATION: operation })),
+      /Only deploy-agent and read-agent-run take an agent artifact identity/, operation);
+  }
   // A `service_artifact_tag` is refused for deploy-agent, and the Service release
   // identity is still required for the four operations that take one.
   assert.throws(() => validateReleaseInput({ ...env(), SERVICE_ARTIFACT_TAG: `service-artifacts-${SERVICE_COMMIT}` }),
