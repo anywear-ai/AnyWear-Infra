@@ -522,7 +522,8 @@ test('[c1] a protected mutating run publishes only its transport bytes and the C
   assert.equal(downloads[1].with.path, '.client-artifacts/dist');
   assert.equal(downloads[1].if, "env.INFRA_OPERATION == 'publish-client'");
   assert.equal(downloads[2].with.path, '.agent-artifacts/selected');
-  assert.equal(downloads[2].if, "env.INFRA_OPERATION == 'deploy-agent'");
+  assert.equal(downloads[2].if,
+    "env.INFRA_OPERATION == 'deploy-agent' || env.INFRA_OPERATION == 'read-agent-run'");
   // The publication's own uploads: the transport is workflow-owned (not a
   // composite), retains one day, and the record artifact retains ninety.
   const clientUpload = mutate.jobs.verify.steps
@@ -535,7 +536,8 @@ test('[c1] a protected mutating run publishes only its transport bytes and the C
     .find(step => step.with?.name === 'agent-release-bytes-${{ github.run_id }}-${{ github.run_attempt }}');
   assert.equal(agentUpload.with.path, '.agent-artifacts/selected');
   assert.equal(agentUpload.with['retention-days'], 1);
-  assert.equal(agentUpload.if, "env.INFRA_OPERATION == 'deploy-agent'");
+  assert.equal(agentUpload.if,
+    "env.INFRA_OPERATION == 'deploy-agent' || env.INFRA_OPERATION == 'read-agent-run'");
   // #385: the same retention / empty-upload pair on the Client transport is removed with
   // the risk above; the record artifact's ninety-day retention below stays.
   assert.equal(clientUpload.if, "env.INFRA_OPERATION == 'publish-client'");

@@ -39,20 +39,23 @@ export function agentArtifactTag(agentCommit) {
 }
 
 /**
- * Validate `deploy-agent`'s three inputs.
+ * Validate the agent artifact identity's three inputs.
  *
- * `agent_artifact_tag` must name `agent-artifacts-<agent_commit>`; `service_commit`
- * is the build-target provenance the sealed artifact declares (never compared with
- * the live Service commit); a `service_artifact_tag` is refused by
- * `validateReleaseInput` before this runs. Every other operation refuses an agent
- * identity, so an agent release cannot ride a Service operation.
+ * Two operations take it: `deploy-agent` deploys the sealed agent image, and since
+ * #463 `read-agent-run` launches its read-only run-evidence probe from the same
+ * sealed release. `agent_artifact_tag` must name
+ * `agent-artifacts-<agent_commit>`; `service_commit` is the build-target
+ * provenance the sealed artifact declares (never compared with the live Service
+ * commit); a `service_artifact_tag` is refused by `validateReleaseInput` before
+ * this runs. Every other operation refuses an agent identity, so an agent release
+ * cannot ride a Service operation.
  */
 export function validateAgentInputs(env = process.env, operation = env.INFRA_OPERATION) {
   const tag = env.AGENT_ARTIFACT_TAG ?? '';
   const agentCommit = env.AGENT_COMMIT ?? '';
-  if (operation !== 'deploy-agent') {
+  if (operation !== 'deploy-agent' && operation !== 'read-agent-run') {
     if (tag || agentCommit) {
-      throw new Error(`Only deploy-agent takes an agent artifact identity; ${operation} accepts no agent_artifact_tag or agent_commit`);
+      throw new Error(`Only deploy-agent and read-agent-run take an agent artifact identity; ${operation} accepts no agent_artifact_tag or agent_commit`);
     }
     return null;
   }

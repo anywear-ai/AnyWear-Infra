@@ -172,3 +172,57 @@ test('migrate refuses a digest mismatch, a widened travelled set and a missing f
   assert.notEqual(missing.code, 0);
   assert.match(missing.stderr, /Travelled release asset service-schema\.json is missing from/);
 });
+
+// Issue #463: `read-agent-run` consumes the sealed AnyWear-Agent release's two
+// travelled documents and no Service release, so the deploy job's pre-credential
+// proof runs for it exactly as it does for `deploy-agent`.
+const agentCommit = 'c'.repeat(40);
+const agentServiceCommit = 'd'.repeat(40);
+const agentImageDigest = `sha256:${'e'.repeat(64)}`;
+
+test('read-agent-run proves the travelled agent release and no Service release', async () => {
+  const home = path.join(root, '.agent-artifacts', 'selected');
+  await rm(home, { recursive: true, force: true });
+  await mkdir(home, { recursive: true });
+  const image = {
+    schema_version: 1, record_type: 'anywear_agent_image', repository: 'anywear-agent',
+    repository_uri: '650880818323.dkr.ecr.ap-east-1.amazonaws.com/anywear-agent',
+    tag: `agent-artifacts-${agentCommit}`, digest: agentImageDigest,
+    service_contract: { api_commit: 'f'.repeat(40), client_version: 13 },
+    service_source: { service_commit: agentServiceCommit },
+  };
+  const schema = {
+    schema_version: 1, record_type: 'anywear_agent_schema', current_version: 1, minimum_version: 1,
+    minimum_migration_count: 1,
+    journal: { version: '7', dialect: 'postgresql',
+      entries: [{ idx: 0, version: '7', when: 1000, tag: '0000_agent_baseline', breakpoints: true }] },
+    migrations: [{ id: '0000_agent_baseline', idx: 0, created_at: 1000, sha256: 'a'.repeat(64) }],
+  };
+  const bytes = { 'agent-image.json': Buffer.from(JSON.stringify(image)),
+    'agent-schema.json': Buffer.from(JSON.stringify(schema)) };
+  const assets = {};
+  for (const [name, content] of Object.entries(bytes)) {
+    await writeFile(path.join(home, name), content);
+    assets[name] = `sha256:${sha256(content)}`;
+  }
+  const agentRun = {
+    INFRA_OPERATION: 'read-agent-run', SERVICE_ARTIFACT_TAG: '', SERVICE_COMMIT: agentServiceCommit,
+    AGENT_ARTIFACT_TAG: image.tag, AGENT_COMMIT: agentCommit,
+    CHAT_RUN_ID: '146d1706-56d0-438b-8a6a-1225b9c37e1e',
+    VERIFIED_RELEASE_ASSETS: '{}', VERIFIED_AGENT_ASSETS: JSON.stringify(assets),
+  };
+  const proven = await run(agentRun);
+  assert.equal(proven.code, 0, proven.stderr);
+  assert.match(proven.stdout, /consumes no Service release/);
+  for (const name of ['agent-image.json', 'agent-schema.json']) {
+    assert.match(proven.stdout, new RegExp(`${name.replace('.', '\\.')} ${assets[name]} matches the published digest`));
+  }
+  assert.match(proven.stdout, /read-agent-run consumes agent-artifacts-[a-f0-9]{40}@[a-f0-9]{40}/);
+  // A travelled agent byte that differs from the published digest fails closed
+  // before any credential, exactly like a Service release byte.
+  await writeFile(path.join(home, 'agent-schema.json'), Buffer.concat([bytes['agent-schema.json'], Buffer.from(' ')]));
+  const tampered = await run(agentRun);
+  assert.notEqual(tampered.code, 0);
+  assert.match(tampered.stderr, /Travelled agent release asset agent-schema\.json differs from its published digest/);
+  await rm(home, { recursive: true, force: true });
+});

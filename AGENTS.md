@@ -141,7 +141,7 @@ and must not be relabeled as an Infra-produced deployment.
   event requires the dispatching run's HTTPS URL and `manual` requires no URL.
   No value names the release chain: a version tag asserts the sealed artifact and
   changes nothing in Beta, so the chain has no dispatch value and a tag-shaped
-  dispatch is rejected at the dispatch layer. The other thirteen operations refuse a
+  dispatch is rejected at the dispatch layer. The other fourteen operations refuse a
   trigger that names an entry event.
   `publish-client` additionally takes `client_run_id`, `client_run_attempt` and
   `client_bundle_digest`, and no other operation accepts them; it changes no
@@ -149,6 +149,13 @@ and must not be relabeled as an Infra-produced deployment.
   resolution, then the publication session narrowed to the resolved bucket and
   distribution), and writes the one publication record. `CLIENT_PUBLISH_ROLE_ARN`
   is a workflow literal, not a repository variable.
+  `read-agent-run` is the sealed AnyWear-Agent image's one-run diagnostic read
+  (#463): one `beta-anywear-agent-verify` one-shot with the exact command
+  `["node","dist/agent-verify.js","run-evidence","<chat_run_id>"]` under the
+  existing agent verify task role, one `beta-evidence` operation that changes no
+  stack and adds no IAM statement, whose one canonical
+  `anywear_agent_run_evidence` record is read back from the stopped task's own
+  stream and printed once with one summary line.
   `deploy-egress`/`delete-egress`
   change only the operation-owned `AnyWearEgressStack-beta`; `delete-egress`
   refuses unless the Runtime stack is absent. `production.yml`

@@ -76,14 +76,23 @@ elif [[ "$role" == "verify" ]]; then
     || { echo "Verify requires an https:// VERIFY_API_URL or the schema-journal action" >&2; exit 2; }
 elif [[ "$role" == agent-* ]]; then
   # Issue #415: the three agent families. The bootstrap and the migration take no
-  # argument; the probe is the read-only schema-journal read and nothing else. None
-  # of them takes a payload, and every one refuses before a task is registered.
+  # argument and no payload. Issue #463: the probe takes either the read-only
+  # `schema-journal` action with no payload, or `run-evidence` with exactly one
+  # canonical lowercase run UUID as its sixth positional. Every other combination
+  # refuses before a task is registered.
   [[ "$stage" == "beta" ]] || { echo "Agent one-shots only support beta" >&2; exit 2; }
-  [[ -z "$lifecycle_payload" ]] || { echo "Agent one-shots take no payload" >&2; exit 2; }
   if [[ "$role" == "agent-verify" ]]; then
-    [[ "$verify_api_url" == "schema-journal" ]] \
-      || { echo "agent-verify requires the schema-journal action" >&2; exit 2; }
+    if [[ "$verify_api_url" == "schema-journal" ]]; then
+      [[ -z "$lifecycle_payload" ]] || { echo "agent-verify schema-journal takes no payload" >&2; exit 2; }
+    elif [[ "$verify_api_url" == "run-evidence" ]]; then
+      [[ "$lifecycle_payload" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
+        || { echo "agent-verify run-evidence requires one canonical lowercase run UUID" >&2; exit 2; }
+    else
+      echo "agent-verify requires the schema-journal action or run-evidence with one run UUID" >&2
+      exit 2
+    fi
   else
+    [[ -z "$lifecycle_payload" ]] || { echo "Agent one-shots take no payload" >&2; exit 2; }
     [[ -z "$verify_api_url" ]] || { echo "$role takes no action argument" >&2; exit 2; }
   fi
 elif [[ -n "$lifecycle_payload" ]]; then
@@ -278,7 +287,8 @@ task_definition="$(jq -n \
       essential:true,
       command:(["node",$command] + (if ($role == "lifecycle" and $action != "rearm-object-deletion") or $role == "lifecycle-fixture" then [$action] else [] end)
         + (if $role == "verify" and $action == "schema-journal" then ["schema-journal"] else [] end)
-        + (if $role == "agent-verify" then ["schema-journal"] else [] end)
+        + (if $role == "agent-verify" then [$action] else [] end)
+        + (if $role == "agent-verify" and $action == "run-evidence" then [$payload] else [] end)
         + (if ($role == "lifecycle" and $action == "set-testers") or ($role == "lifecycle" and $action == "rearm-object-deletion") or $role == "tester-cleanup" or $role == "lifecycle-fixture" or $role == "task-audit" then [$payload] else [] end)),
       environment:$environment,
       logConfiguration:{

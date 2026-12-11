@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createRuntimeIo, validateOperationInputs, deleteOperationStack,
   resolveServiceImageDigest, runOperation, serviceImageTag } from '../../scripts/runtime-operation.mjs';
 import { SCHEMA_READER_REFUSAL_ACTIONS } from '../../scripts/lib/schema-gate.mjs';
+import { AGENT_SELECTED_DIRECTORY } from '../../scripts/lib/agent-release.mjs';
 import { runtimeStack } from '../../scripts/lib/one-writer.mjs';
 
 const egressStack = 'AnyWearEgressStack-beta';
@@ -51,7 +52,7 @@ test('deploy-agent takes exactly the agent identity and the protected retention 
   assert.throws(() => validateOperationInputs({ ...env, INFRA_OPERATION: 'migrate', TESTER_EMAILS: '[]',
     SERVICE_ARTIFACT_TAG: `service-artifacts-${serviceCommit}`, SERVICE_COMMIT: serviceCommit,
     AGENT_ARTIFACT_TAG: `agent-artifacts-${agentCommit}`, AGENT_COMMIT: agentCommit }),
-  /Only deploy-agent takes an agent artifact identity/);
+  /Only deploy-agent and read-agent-run take an agent artifact identity/);
 });
 
 // Issue #382: the identity phase is one fact, not a switch. The dispatch input and
@@ -819,4 +820,154 @@ test('an operation other than deploy-runtime never appends the owed-full line', 
   const lines = (await readFile(summary, 'utf8')).trim().split('\n');
   assert.equal(lines.length, 1, 'only the changed-but-unqualified line');
   assert.equal(lines[0].includes('No qualification was dispatched'), false);
+});
+
+// Issue #463: `read-agent-run` is one read-only `run-evidence` probe from the
+// sealed agent image. Its input scope, its exit-to-reason mapping, the record it
+// prints once and the session it never assumes are pinned here.
+const evidenceAgentCommit = 'c'.repeat(40);
+const evidenceAgentTag = `agent-artifacts-${evidenceAgentCommit}`;
+const evidenceImageDigest = `sha256:${'e'.repeat(64)}`;
+const evidenceChatRunId = '146d1706-56d0-438b-8a6a-1225b9c37e1e';
+const evidenceEnv = (overrides = {}) => ({ ...env, INFRA_OPERATION: 'read-agent-run',
+  AGENT_ARTIFACT_TAG: evidenceAgentTag, AGENT_COMMIT: evidenceAgentCommit, SERVICE_COMMIT: serviceCommit,
+  SERVICE_ARTIFACT_TAG: '', CHAT_RUN_ID: evidenceChatRunId, TESTER_EMAILS: '[]',
+  DELIVERY_TRIGGER: 'manual', DISPATCHED_BY: '', ...overrides });
+const evidenceTaskArn = `arn:aws:ecs:ap-east-1:650880818323:task/beta-anywear/${'d'.repeat(32)}`;
+const evidenceDefinitionArn = 'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-verify:7';
+const runEvidenceEvent = (seq, kind) => ({ child_run_id: null, created_at: '2026-12-10T20:49:02.114Z',
+  kind, payload: { type: kind }, seq });
+const runEvidenceRecord = (overrides = {}) => ({
+  event_counts: { finish: 1, start: 1 },
+  event_total: 2,
+  events: [runEvidenceEvent(12, 'start'), runEvidenceEvent(15, 'finish')],
+  finish: { present: true, seqs: [15] },
+  last_seq: 15,
+  record_type: 'anywear_agent_run_evidence',
+  run: { attempt: 7, error_code: null, execution_token: 4, lease_expires_at: null, lease_owner: null,
+    status: 'succeeded', stop_reason: 'completed', terminal: true, updated_at: '2026-12-10T20:49:07.882Z' },
+  run_id: evidenceChatRunId,
+  schema_version: 1,
+  ...overrides,
+});
+const evidenceTask = () => ({ taskArn: evidenceTaskArn,
+  clusterArn: 'arn:aws:ecs:ap-east-1:650880818323:cluster/beta-anywear', lastStatus: 'STOPPED',
+  taskDefinitionArn: evidenceDefinitionArn });
+const evidenceDefinition = () => ({ taskDefinitionArn: evidenceDefinitionArn,
+  family: 'beta-anywear-agent-verify',
+  containerDefinitions: [{ name: 'OneShot',
+    command: ['node', 'dist/agent-verify.js', 'run-evidence', evidenceChatRunId],
+    logConfiguration: { logDriver: 'awslogs', options: { 'awslogs-group': '/anywear/beta/one-shot',
+      'awslogs-region': 'ap-east-1', 'awslogs-stream-prefix': 'beta-anywear-agent-verify' } } }] });
+
+function evidenceSurface({ exitCode = 0 } = {}) {
+  const calls = [];
+  const probes = [];
+  let deploySessionCalls = 0;
+  const record = JSON.stringify(runEvidenceRecord());
+  const io = {
+    now: () => 0,
+    async sleep() {},
+    deploySessionCalls: () => deploySessionCalls,
+    async aws(args) {
+      calls.push([...args]);
+      if (args[0] === 'sts') return { Account: '650880818323' };
+      if (args[0] === 'ecr') {
+        return { imageDetails: [{ imageTags: [evidenceAgentTag], imageDigest: evidenceImageDigest }] };
+      }
+      if (args[0] === 'cloudformation') {
+        const name = args[args.indexOf('--stack-name') + 1];
+        return { Stacks: [{ StackName: name, StackStatus: 'UPDATE_COMPLETE' }] };
+      }
+      if (args[0] === 'logs') {
+        const tokenAt = args.indexOf('--next-token');
+        if (tokenAt < 0) return { events: [{ message: record }], nextForwardToken: 'forward-1' };
+        return { events: [], nextForwardToken: args[tokenAt + 1] };
+      }
+      throw new Error(`Unexpected AWS call ${args.join(' ')}`);
+    },
+    async oneShotProbe(role, revision, argument, payload) {
+      probes.push([role, revision, argument, payload]);
+      return { exitCode, task: evidenceTask(), definition: evidenceDefinition() };
+    },
+    async awsAs() { deploySessionCalls += 1; throw new Error('read-agent-run must not use the deploy session'); },
+    async deploy() { deploySessionCalls += 1; throw new Error('read-agent-run must not deploy'); },
+    async destroy() { deploySessionCalls += 1; throw new Error('read-agent-run must not destroy'); },
+  };
+  return { calls, probes, io };
+}
+
+test.before(async () => {
+  // The operation resolves its identity from the travelled `agent-image.json`.
+  await mkdir(AGENT_SELECTED_DIRECTORY, { recursive: true });
+  await writeFile(path.join(AGENT_SELECTED_DIRECTORY, 'agent-image.json'), JSON.stringify({
+    schema_version: 1, record_type: 'anywear_agent_image', repository: 'anywear-agent',
+    repository_uri: '650880818323.dkr.ecr.ap-east-1.amazonaws.com/anywear-agent',
+    tag: evidenceAgentTag, digest: evidenceImageDigest,
+    service_contract: { api_commit: 'f'.repeat(40), client_version: 13 },
+    service_source: { service_commit: serviceCommit },
+  }));
+});
+test.after(async () => {
+  await rm(AGENT_SELECTED_DIRECTORY, { recursive: true, force: true });
+});
+
+test('read-agent-run requires CHAT_RUN_ID and refuses it on every other operation', () => {
+  const inputs = validateOperationInputs(evidenceEnv());
+  assert.equal(inputs.operation, 'read-agent-run');
+  assert.equal(inputs.chat_run_id, evidenceChatRunId);
+  assert.deepEqual(inputs.agent_release, { agentArtifactTag: evidenceAgentTag,
+    agentCommit: evidenceAgentCommit, serviceCommit });
+  // The id is required, and only its canonical lowercase form is admitted.
+  for (const value of [undefined, '', 'not-a-uuid', evidenceChatRunId.toUpperCase(), `${evidenceChatRunId} `]) {
+    assert.throws(() => validateOperationInputs(evidenceEnv({ CHAT_RUN_ID: value })),
+      /read-agent-run requires CHAT_RUN_ID/, String(value));
+  }
+  // A non-empty id is refused on every other operation, even one whose own inputs
+  // are otherwise complete.
+  for (const [operation, overrides] of [
+    ['deploy-agent', { AGENT_ARTIFACT_TAG: evidenceAgentTag, AGENT_COMMIT: evidenceAgentCommit,
+      SERVICE_COMMIT: serviceCommit }],
+    ['migrate', { SERVICE_ARTIFACT_TAG: `service-artifacts-${serviceCommit}`, SERVICE_COMMIT: serviceCommit }],
+    ['deploy-egress', {}],
+  ]) {
+    assert.throws(() => validateOperationInputs({ ...env, INFRA_OPERATION: operation, TESTER_EMAILS: '[]',
+      CHAT_RUN_ID: evidenceChatRunId, ...overrides }), /chat run id belongs only to read-agent-run/, operation);
+  }
+  // The sealed agent identity is still required for the operation.
+  assert.throws(() => validateOperationInputs(evidenceEnv({ AGENT_ARTIFACT_TAG: '', AGENT_COMMIT: '' })),
+    /Invalid agent_artifact_tag/);
+});
+
+test('read-agent-run prints the record once and one summary line', async () => {
+  const surface = evidenceSurface();
+  const captured = await captureStreams(() => runOperation(evidenceEnv(), { createIo: async () => surface.io }));
+  assert.deepEqual(surface.probes, [['agent-verify',
+    { digest: evidenceImageDigest, commit: evidenceAgentCommit }, 'run-evidence', evidenceChatRunId]]);
+  const recordLines = captured.stdout.split('\n').filter((line) => line.includes('"record_type"'));
+  assert.equal(recordLines.length, 1, 'exactly one record line is printed');
+  assert.deepEqual(JSON.parse(recordLines[0]), runEvidenceRecord());
+  assert.match(captured.stdout, new RegExp(`Run evidence ${evidenceChatRunId}: status=succeeded attempt=7 `
+    + 'event_total=2 last_seq=15 finish=present@15'));
+  assert.match(captured.stdout, new RegExp(`agent-artifacts ${evidenceAgentTag} -> ${evidenceImageDigest} `
+    + `\\(declared ${evidenceImageDigest}\\)`));
+  // No deploy session and no stack write: the operation changes nothing.
+  assert.equal(surface.io.deploySessionCalls(), 0, 'the operation assumes no deploy session');
+  assert.equal(surface.calls.some((args) => args[0] === 'cloudformation' && args[1] === 'update-stack'), false);
+  // Two CloudFormation reads only: the run's closing Base/Runtime proof.
+  assert.equal(surface.calls.filter((args) => args[0] === 'cloudformation').length, 2);
+});
+
+test('a non-zero task exit is its named refusal and prints no record', async () => {
+  for (const [exitCode, reason] of [[1, 'reader-failed'], [2, 'reader-arguments-refused'],
+    [3, 'run-not-found'], [4, 'page-over-bound'], [5, 'record-over-bound']]) {
+    const surface = evidenceSurface({ exitCode });
+    const captured = await captureStreams(() => assert.rejects(
+      runOperation(evidenceEnv(), { createIo: async () => surface.io }),
+      new RegExp(`${reason}: the beta-anywear-agent-verify task exited ${exitCode} for chat run `
+        + `${evidenceChatRunId}; nothing was changed`)));
+    assert.equal(captured.stdout.includes('"record_type"'), false, `${reason}: no record is printed`);
+    assert.equal(captured.stdout.includes('Run evidence'), false, `${reason}: no summary is printed`);
+    assert.equal(surface.calls.some((args) => args[0] === 'logs'), false, `${reason}: no stream is read`);
+  }
 });

@@ -332,7 +332,10 @@ test('the agent one-shot task definitions carry an ARN and no connection string'
     assert.match(script, new RegExp(taskRoleOutput), role);
   }
   assert.ok(script.includes('command="dist/${role}.js"'), 'the agent entry point is the role script');
-  assert.match(script, /if \$role == "agent-verify" then \["schema-journal"\] else \[\] end/);
+  // Issue #463: the probe registers its one action, and `run-evidence` adds its one
+  // run id; the `schema-journal` action's vector is unchanged.
+  assert.match(script, /if \$role == "agent-verify" then \[\$action\] else \[\] end/);
+  assert.match(script, /if \$role == "agent-verify" and \$action == "run-evidence" then \[\$payload\] else \[\] end/);
   assert.match(script, /aws ecs deregister-task-definition --task-definition "\$task_definition_arn"/);
   // The agent environment branch is exactly the documented values; the Service
   // branch keeps the DSN inputs. A host, port, database name or assembled URL in the

@@ -5,7 +5,7 @@ import { matches, HASH } from './json-contract.mjs';
 // `dispatched_by` names the run that dispatched it. Two operations carry chain
 // context: `deploy-runtime` deploys a Runtime tuple from the Service deploy chain,
 // and `publish-client` publishes the bundle the Client chain built. The other
-// thirteen operations refuse a trigger that carries context, so a chain-shaped
+// fourteen operations refuse a trigger that carries context, so a chain-shaped
 // dispatch to the wrong operation fails loudly instead of being ignored.
 //
 // `DELIVERY_TRIGGERS` is the accepted entry-event set: `deploy` from the Service

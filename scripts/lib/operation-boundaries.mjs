@@ -5,6 +5,7 @@ import { account, region } from './deployment-contract.mjs';
 import { apiOriginUpdateArguments } from './runtime-deploy.mjs';
 import { REARM_COMMAND, REARM_OBJECT_DELETION, rearmCommand, rearmRequestArgument } from './object-deletion-rearm.mjs';
 import { clientInvalidationArguments, clientSyncArguments } from './client-interface.mjs';
+import { agentVerifyCommand, chatRunId } from './agent-run-evidence.mjs';
 
 // One dispatch surface per deployable unit. `runtime.yml` hosts the read-only
 // `state` entry; every mutation shares `mutate.yml`, including since #195 the
@@ -12,12 +13,13 @@ import { clientInvalidationArguments, clientSyncArguments } from './client-inter
 // `observe` operation with the record it produced; #213 retired the admission
 // open/close operations, leaving the tester allowlist surface. Issue #321 adds
 // the one operator repair for an abandoned object-deletion manifest. Issue #344
-// adds `publish-client`, the single writer of the Client's served assets.
+// adds `publish-client`, the single writer of the Client's served assets. Issue
+// #463 adds `read-agent-run`, the sealed agent image's one-run diagnostic read.
 export const workflowOperations = Object.freeze({
   '.github/workflows/runtime.yml': ['state'],
   '.github/workflows/mutate.yml': ['deploy-foundation', 'deploy-billing', 'deploy-platform',
     'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'deploy-agent', 'restore-release', 'migrate',
-    'admission-status', 'add-testers', 'set-testers', REARM_OBJECT_DELETION, 'publish-client'],
+    'admission-status', 'add-testers', 'set-testers', REARM_OBJECT_DELETION, 'publish-client', 'read-agent-run'],
 });
 
 // The operation -> family mapping keeps the pre-#207 families stable for the
@@ -54,6 +56,11 @@ export const operationFamilies = Object.freeze({
   // deployment family's deploy-session or one-shot rules; the family name is what
   // makes "changes no stack" visible next to the eight operations that do.
   'publish-client': 'beta-publish',
+  // Issue #463: the sealed agent image's one-run diagnostic read is `migrate`'s
+  // shape — one operation, one admitted one-shot family, one task, no stack — but
+  // it joins no existing family: the schema family's two members both write, and
+  // `beta-observe`'s only member is the read-only `state`, which launches no task.
+  'read-agent-run': 'beta-evidence',
 });
 
 // Live entries that execute verification or deployment. Every other path is a
@@ -196,6 +203,9 @@ export const operationRoles = Object.freeze({
   // Issue #344: the Client publication launches no one-shot task and registers no
   // task definition; its only writes go through the client-publish session.
   'publish-client': Object.freeze([]),
+  // Issue #463: one read-only `run-evidence` task from the existing agent verify
+  // family, under its existing task role. No stack, no deploy session.
+  'read-agent-run': Object.freeze(['agent-verify']),
 });
 const oneShotRoles = operation => operationRoles[operation];
 // Issue #421: one entry-event scope per one-shot family. The `migrate` family is
@@ -237,12 +247,13 @@ const ONE_SHOT_EXECUTION_ROLES = Object.freeze({
 const oneShotExecutionRole = family => ONE_SHOT_EXECUTION_ROLES[family] ?? 'beta-anywear-one-shot-execution';
 // The only non-URL verify action: one read-only journal read.
 const VERIFY_SCHEMA_JOURNAL_COMMAND = Object.freeze(['node', 'dist/verify.js', 'schema-journal']);
-// The agent families' one registered command each: the bootstrap writes the
-// secret's value, the probe is the read-only journal read, the migrate applies the
-// release's journal.
+// The agent families' fixed one registered command each: the bootstrap writes the
+// secret's value and the migration applies the release's journal. The verify probe
+// is not fixed: it has one vector per admitted operation, built by
+// `agentVerifyCommand(env)` (`schema-journal` for `deploy-agent`, `run-evidence`
+// plus the dispatched run id for `read-agent-run`).
 const AGENT_ONE_SHOT_COMMANDS = Object.freeze({
   'agent-bootstrap': Object.freeze(['node', 'dist/agent-bootstrap.js']),
-  'agent-verify': Object.freeze(['node', 'dist/agent-verify.js', 'schema-journal']),
   'agent-migrate': Object.freeze(['node', 'dist/agent-migrate.js']),
 });
 // The tester allowlist surface is the whole surviving admission operation set:
@@ -256,18 +267,25 @@ export const lifecycleActions = operation => ({ 'admission-status': ['status'], 
 // Issue #194: the `verify` family's only non-URL action is the read-only
 // `schema-journal` read. It takes no payload; any other action is refused.
 export const verifyActions = operation => ({ 'deploy-runtime': ['schema-journal'] }[operation] ?? []);
-// Issue #415: the agent verify family's only action is the same read-only journal
-// read, and it belongs to `deploy-agent` alone.
-export const agentVerifyActions = operation => ({ 'deploy-agent': ['schema-journal'] }[operation] ?? []);
+// Issue #415: the agent verify family's two actions. `deploy-agent` keeps the same
+// read-only journal read it always had; since #463 `read-agent-run` is the one
+// run-evidence read, and each action belongs to exactly one operation.
+export const agentVerifyActions = operation => ({
+  'deploy-agent': ['schema-journal'], 'read-agent-run': ['run-evidence'] }[operation] ?? []);
 const payloadActions = ['set-testers', REARM_OBJECT_DELETION];
 export function assertOneShotAllowed(env, role, action = '', payload) {
   operationBoundary(env);
+  // Issue #463: `schema-journal` takes no payload and `run-evidence` takes exactly
+  // the dispatched chat run id. The expected payload is computed only for an
+  // admitted action, so a refused action never reads `CHAT_RUN_ID`.
+  const expectedAgentVerifyPayload = () => (action === 'run-evidence' ? chatRunId(env) : undefined);
   if (!operationOneShotFamilies(env).includes(role)
     || role === 'lifecycle' && !lifecycleActions(env.INFRA_OPERATION).includes(action)
     || role === 'verify' && (!verifyActions(env.INFRA_OPERATION).includes(action) || payload !== undefined)
-    || role === 'agent-verify' && (!agentVerifyActions(env.INFRA_OPERATION).includes(action) || payload !== undefined)
+    || role === 'agent-verify' && (!agentVerifyActions(env.INFRA_OPERATION).includes(action)
+      || payload !== expectedAgentVerifyPayload())
     || (role === 'agent-bootstrap' || role === 'agent-migrate') && action !== ''
-    || role !== 'lifecycle' && payload !== undefined
+    || role !== 'lifecycle' && role !== 'agent-verify' && payload !== undefined
     || role === 'lifecycle' && !payloadActions.includes(action) && payload !== undefined) throw new Error('One-shot role/action is forbidden for this operation');
   if (role === 'lifecycle' && action === 'set-testers') {
     if (payload !== normalizeTesterEmails(payload)) throw new Error('Tester helper requires canonical normalized payload');
@@ -393,11 +411,22 @@ export function assertAwsAllowed(env, args, purpose = 'operation', session = 'ru
       && definition.executionRoleArn === `arn:aws:iam::650880818323:role/${oneShotExecutionRole(family)}`
       && command?.[0] === 'node') {
       // Issue #415: each agent family's only accepted registration is its exact
-      // fixed command. The bootstrap and the migration take no argument; the probe
-      // is the read-only schema-journal read.
+      // fixed command. The bootstrap and the migration take no argument.
       const agentCommand = AGENT_ONE_SHOT_COMMANDS[family];
       if (agentCommand && canonicalJson(command) === canonicalJson(agentCommand)) {
-        assertOneShotAllowed(env, family, family === 'agent-verify' ? 'schema-journal' : ''); return;
+        assertOneShotAllowed(env, family, ''); return;
+      }
+      // Issue #463: the agent verify probe's one registered vector is the builder
+      // `agentVerifyCommand(env)`: the unchanged read-only `schema-journal` read for
+      // `deploy-agent`, and `run-evidence` plus the dispatched run id for
+      // `read-agent-run`. A reordered, missing or extra argument, or the other
+      // operation's vector, is refused instead of passing a prefix check.
+      if (family === 'agent-verify') {
+        let expected;
+        try { expected = agentVerifyCommand(env); } catch { expected = undefined; }
+        if (expected && canonicalJson(command) === canonicalJson(expected)) {
+          assertOneShotAllowed(env, family, expected[2], expected[3]); return;
+        }
       }
       // The re-arm action is not a beta-lifecycle action: its one accepted
       // registration is the object-deletion entry point below, so this branch
