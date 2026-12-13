@@ -145,7 +145,8 @@ surface is per workflow, so `retention_protection`,
 `tester_emails`, `object_deletion_manifest_id`,
 `object_deletion_expected_generation`, `service_artifact_tag`, `service_commit`,
 `delivery_trigger`, `dispatched_by`, `client_run_id`, `client_run_attempt` and
-`client_bundle_digest` are workflow-level inputs;
+`client_bundle_digest`, `read_action` and `chat_run_cursor` are workflow-level
+inputs;
 `scripts/runtime-operation.mjs` enforces their per-operation scope in preflight,
 before any credential. Only a
 `deploy-*` operation or `restore-release` may vary retention
@@ -169,11 +170,14 @@ The other fourteen operations refuse a trigger that names an entry event. `publi
 alone requires `client_run_id`, `client_run_attempt` and `client_bundle_digest` —
 the Client publisher run it proves and the SHA-256 of that run's
 `dist/bundle-manifest.json` — and every other operation refuses them. `read-agent-run`
-alone requires `chat_run_id` — the canonical lowercase `chat.runs` row UUID it prints —
-and every other operation refuses it; it takes the same sealed agent identity
+alone takes `chat_run_id` — the canonical lowercase `chat.runs` row UUID it prints —
+and, since #481, one action of `read_action` and the optional `chat_run_cursor`:
+the empty action is the delivered `run-evidence` read, and `run-children` pages
+`chat.child_runs` with the `next_cursor` the previous page printed. Every other
+operation refuses all three; it takes the same sealed agent identity
 (`agent_artifact_tag`, `agent_commit` and the `service_commit` provenance) as
-`deploy-agent`, and the run id reaches the task as its one command argument, never as a
-one-shot environment value. There is no
+`deploy-agent`, and the run id, action and cursor reach the task as command
+arguments, never as one-shot environment values. There is no
 admission-mode or bound input: the only admission value is the exact
 tester allowlist. The
 standalone `verify` operation is retired: Infra's operation chain runs no

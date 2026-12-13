@@ -833,6 +833,9 @@ const evidenceEnv = (overrides = {}) => ({ ...env, INFRA_OPERATION: 'read-agent-
   AGENT_ARTIFACT_TAG: evidenceAgentTag, AGENT_COMMIT: evidenceAgentCommit, SERVICE_COMMIT: serviceCommit,
   SERVICE_ARTIFACT_TAG: '', CHAT_RUN_ID: evidenceChatRunId, TESTER_EMAILS: '[]',
   DELIVERY_TRIGGER: 'manual', DISPATCHED_BY: '', ...overrides });
+const evidenceChildId = '0f1e2d3c-4b5a-4968-8776-655443322110';
+const evidenceCursor = Buffer.from(JSON.stringify({ id: evidenceChildId, parent_step_no: 1, slot: 0 }))
+  .toString('base64url');
 const evidenceTaskArn = `arn:aws:ecs:ap-east-1:650880818323:task/beta-anywear/${'d'.repeat(32)}`;
 const evidenceDefinitionArn = 'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-verify:7';
 const runEvidenceEvent = (seq, kind) => ({ child_run_id: null, created_at: '2026-12-10T20:49:02.114Z',
@@ -859,12 +862,38 @@ const evidenceDefinition = () => ({ taskDefinitionArn: evidenceDefinitionArn,
     command: ['node', 'dist/agent-verify.js', 'run-evidence', evidenceChatRunId],
     logConfiguration: { logDriver: 'awslogs', options: { 'awslogs-group': '/anywear/beta/one-shot',
       'awslogs-region': 'ap-east-1', 'awslogs-stream-prefix': 'beta-anywear-agent-verify' } } }] });
+// Issue #481: one child-evidence page, in the exact six/eleven-member shape.
+const childEvidenceRecord = (overrides = {}) => ({
+  children: [{
+    adopted_at: null,
+    checkpoint_ns: `pending:${evidenceChildId}`,
+    error_code: null,
+    id: evidenceChildId,
+    parent_step_no: 1,
+    result: { items: ['linen shirt'] },
+    result_truncated: false,
+    slot: 0,
+    specialist: 'wardrobe_scout',
+    status: 'succeeded',
+    tool_call_id: 'call-1',
+  }],
+  next_cursor: null,
+  record_type: 'anywear_agent_child_evidence',
+  run_id: evidenceChatRunId,
+  schema_version: 1,
+  truncated: false,
+  ...overrides,
+});
 
-function evidenceSurface({ exitCode = 0 } = {}) {
+function evidenceSurface({ exitCode = 0, action = 'run-evidence', cursor, record = runEvidenceRecord() } = {}) {
   const calls = [];
   const probes = [];
   let deploySessionCalls = 0;
-  const record = JSON.stringify(runEvidenceRecord());
+  const line = JSON.stringify(record);
+  const definition = { ...evidenceDefinition(), containerDefinitions: [{ name: 'OneShot',
+    command: ['node', 'dist/agent-verify.js', action, evidenceChatRunId, ...(cursor === undefined ? [] : [cursor])],
+    logConfiguration: { logDriver: 'awslogs', options: { 'awslogs-group': '/anywear/beta/one-shot',
+      'awslogs-region': 'ap-east-1', 'awslogs-stream-prefix': 'beta-anywear-agent-verify' } } }] };
   const io = {
     now: () => 0,
     async sleep() {},
@@ -881,14 +910,14 @@ function evidenceSurface({ exitCode = 0 } = {}) {
       }
       if (args[0] === 'logs') {
         const tokenAt = args.indexOf('--next-token');
-        if (tokenAt < 0) return { events: [{ message: record }], nextForwardToken: 'forward-1' };
+        if (tokenAt < 0) return { events: [{ message: line }], nextForwardToken: 'forward-1' };
         return { events: [], nextForwardToken: args[tokenAt + 1] };
       }
       throw new Error(`Unexpected AWS call ${args.join(' ')}`);
     },
-    async oneShotProbe(role, revision, argument, payload) {
-      probes.push([role, revision, argument, payload]);
-      return { exitCode, task: evidenceTask(), definition: evidenceDefinition() };
+    async oneShotProbe(role, revision, argument, payload, cursorArgument) {
+      probes.push([role, revision, argument, payload, cursorArgument]);
+      return { exitCode, task: evidenceTask(), definition };
     },
     async awsAs() { deploySessionCalls += 1; throw new Error('read-agent-run must not use the deploy session'); },
     async deploy() { deploySessionCalls += 1; throw new Error('read-agent-run must not deploy'); },
@@ -916,6 +945,9 @@ test('read-agent-run requires CHAT_RUN_ID and refuses it on every other operatio
   const inputs = validateOperationInputs(evidenceEnv());
   assert.equal(inputs.operation, 'read-agent-run');
   assert.equal(inputs.chat_run_id, evidenceChatRunId);
+  // The empty action input is the delivered default, and no cursor is carried.
+  assert.equal(inputs.read_action, 'run-evidence');
+  assert.equal(inputs.chat_run_cursor, undefined);
   assert.deepEqual(inputs.agent_release, { agentArtifactTag: evidenceAgentTag,
     agentCommit: evidenceAgentCommit, serviceCommit });
   // The id is required, and only its canonical lowercase form is admitted.
@@ -934,6 +966,39 @@ test('read-agent-run requires CHAT_RUN_ID and refuses it on every other operatio
     assert.throws(() => validateOperationInputs({ ...env, INFRA_OPERATION: operation, TESTER_EMAILS: '[]',
       CHAT_RUN_ID: evidenceChatRunId, ...overrides }), /chat run id belongs only to read-agent-run/, operation);
   }
+  // Issue #481: the action and cursor are shape-checked here, before any
+  // credential; the child action carries both and the wire action only the id.
+  for (const [overrides, pattern] of [
+    [{ READ_ACTION: 'run' }, /Invalid read-agent-run action/],
+    [{ CHAT_RUN_CURSOR: evidenceCursor }, /Only the run-children action takes a read-agent-run cursor/],
+    [{ READ_ACTION: 'run-evidence', CHAT_RUN_CURSOR: evidenceCursor },
+      /Only the run-children action takes a read-agent-run cursor/],
+    [{ READ_ACTION: 'run-children', CHAT_RUN_CURSOR: 'has space' },
+      /read-agent-run requires CHAT_RUN_CURSOR as an opaque/],
+    [{ READ_ACTION: 'run-children', CHAT_RUN_CURSOR: 'x'.repeat(513) },
+      /read-agent-run requires CHAT_RUN_CURSOR as an opaque/],
+  ]) {
+    assert.throws(() => validateOperationInputs(evidenceEnv(overrides)), pattern, JSON.stringify(overrides));
+  }
+  const paged = validateOperationInputs(evidenceEnv({ READ_ACTION: 'run-children',
+    CHAT_RUN_CURSOR: evidenceCursor }));
+  assert.equal(paged.read_action, 'run-children');
+  assert.equal(paged.chat_run_cursor, evidenceCursor);
+  const firstPage = validateOperationInputs(evidenceEnv({ READ_ACTION: 'run-children' }));
+  assert.equal(firstPage.read_action, 'run-children');
+  assert.equal(firstPage.chat_run_cursor, undefined);
+  // Both inputs are refused on every other operation, like the run id.
+  for (const [operation, overrides] of [
+    ['deploy-agent', { AGENT_ARTIFACT_TAG: evidenceAgentTag, AGENT_COMMIT: evidenceAgentCommit,
+      SERVICE_COMMIT: serviceCommit }],
+    ['migrate', { SERVICE_ARTIFACT_TAG: `service-artifacts-${serviceCommit}`, SERVICE_COMMIT: serviceCommit }],
+    ['deploy-egress', {}],
+  ]) {
+    for (const stray of [{ READ_ACTION: 'run-evidence' }, { CHAT_RUN_CURSOR: evidenceCursor }]) {
+      assert.throws(() => validateOperationInputs({ ...env, INFRA_OPERATION: operation, TESTER_EMAILS: '[]',
+        ...stray, ...overrides }), /read action and cursor belong only to read-agent-run/, operation);
+    }
+  }
   // The sealed agent identity is still required for the operation.
   assert.throws(() => validateOperationInputs(evidenceEnv({ AGENT_ARTIFACT_TAG: '', AGENT_COMMIT: '' })),
     /Invalid agent_artifact_tag/);
@@ -943,7 +1008,7 @@ test('read-agent-run prints the record once and one summary line', async () => {
   const surface = evidenceSurface();
   const captured = await captureStreams(() => runOperation(evidenceEnv(), { createIo: async () => surface.io }));
   assert.deepEqual(surface.probes, [['agent-verify',
-    { digest: evidenceImageDigest, commit: evidenceAgentCommit }, 'run-evidence', evidenceChatRunId]]);
+    { digest: evidenceImageDigest, commit: evidenceAgentCommit }, 'run-evidence', evidenceChatRunId, undefined]]);
   const recordLines = captured.stdout.split('\n').filter((line) => line.includes('"record_type"'));
   assert.equal(recordLines.length, 1, 'exactly one record line is printed');
   assert.deepEqual(JSON.parse(recordLines[0]), runEvidenceRecord());
@@ -958,6 +1023,27 @@ test('read-agent-run prints the record once and one summary line', async () => {
   assert.equal(surface.calls.filter((args) => args[0] === 'cloudformation').length, 2);
 });
 
+test('read-agent-run run-children prints the child page once and one summary line', async () => {
+  const surface = evidenceSurface({ action: 'run-children', cursor: evidenceCursor,
+    record: childEvidenceRecord({ next_cursor: evidenceCursor }) });
+  const captured = await captureStreams(() => runOperation(evidenceEnv({ READ_ACTION: 'run-children',
+    CHAT_RUN_CURSOR: evidenceCursor }), { createIo: async () => surface.io }));
+  // The selected action and the dispatched cursor are the probe's own arguments.
+  assert.deepEqual(surface.probes, [['agent-verify',
+    { digest: evidenceImageDigest, commit: evidenceAgentCommit }, 'run-children', evidenceChatRunId,
+    evidenceCursor]]);
+  const recordLines = captured.stdout.split('\n').filter((line) => line.includes('"record_type"'));
+  assert.equal(recordLines.length, 1, 'exactly one child record line is printed');
+  assert.deepEqual(JSON.parse(recordLines[0]), childEvidenceRecord({ next_cursor: evidenceCursor }));
+  assert.match(captured.stdout, new RegExp(`Child evidence ${evidenceChatRunId}: children=1 `
+    + 'statuses=succeeded=1 truncated=false next_page=yes'));
+  // The wire action's summary and record are not printed by the child read.
+  assert.equal(captured.stdout.includes('Run evidence'), false);
+  // No deploy session and no stack write: the child read changes nothing either.
+  assert.equal(surface.io.deploySessionCalls(), 0, 'the operation assumes no deploy session');
+  assert.equal(surface.calls.filter((args) => args[0] === 'cloudformation').length, 2);
+});
+
 test('a non-zero task exit is its named refusal and prints no record', async () => {
   for (const [exitCode, reason] of [[1, 'reader-failed'], [2, 'reader-arguments-refused'],
     [3, 'run-not-found'], [4, 'page-over-bound'], [5, 'record-over-bound']]) {
@@ -969,5 +1055,18 @@ test('a non-zero task exit is its named refusal and prints no record', async () 
     assert.equal(captured.stdout.includes('"record_type"'), false, `${reason}: no record is printed`);
     assert.equal(captured.stdout.includes('Run evidence'), false, `${reason}: no summary is printed`);
     assert.equal(surface.calls.some((args) => args[0] === 'logs'), false, `${reason}: no stream is read`);
+  }
+  // Issue #481: the child action has no page-over-bound or record-over-bound row,
+  // so exits 4 and 5 there are the residual failed read rather than a claim about
+  // the run.
+  for (const [exitCode, reason] of [[1, 'reader-failed'], [2, 'reader-arguments-refused'],
+    [3, 'run-not-found'], [4, 'reader-failed'], [5, 'reader-failed']]) {
+    const surface = evidenceSurface({ exitCode, action: 'run-children', record: childEvidenceRecord() });
+    const captured = await captureStreams(() => assert.rejects(
+      runOperation(evidenceEnv({ READ_ACTION: 'run-children' }), { createIo: async () => surface.io }),
+      new RegExp(`${reason}: the beta-anywear-agent-verify task exited ${exitCode} for chat run `
+        + `${evidenceChatRunId}; nothing was changed`)));
+    assert.equal(captured.stdout.includes('"record_type"'), false, `${reason} ${exitCode}: no record is printed`);
+    assert.equal(surface.calls.some((args) => args[0] === 'logs'), false, `${reason} ${exitCode}: no stream is read`);
   }
 });

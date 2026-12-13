@@ -5,7 +5,7 @@ import { account, region } from './deployment-contract.mjs';
 import { apiOriginUpdateArguments } from './runtime-deploy.mjs';
 import { REARM_COMMAND, REARM_OBJECT_DELETION, rearmCommand, rearmRequestArgument } from './object-deletion-rearm.mjs';
 import { clientInvalidationArguments, clientSyncArguments } from './client-interface.mjs';
-import { agentVerifyCommand, chatRunId } from './agent-run-evidence.mjs';
+import { agentVerifyCommand, readAgentRunRequest } from './agent-run-evidence.mjs';
 
 // One dispatch surface per deployable unit. `runtime.yml` hosts the read-only
 // `state` entry; every mutation shares `mutate.yml`, including since #195 the
@@ -251,7 +251,8 @@ const VERIFY_SCHEMA_JOURNAL_COMMAND = Object.freeze(['node', 'dist/verify.js', '
 // secret's value and the migration applies the release's journal. The verify probe
 // is not fixed: it has one vector per admitted operation, built by
 // `agentVerifyCommand(env)` (`schema-journal` for `deploy-agent`, `run-evidence`
-// plus the dispatched run id for `read-agent-run`).
+// plus the dispatched run id for `read-agent-run`, and since #481 the same with
+// `run-children` and its optional opaque cursor).
 const AGENT_ONE_SHOT_COMMANDS = Object.freeze({
   'agent-bootstrap': Object.freeze(['node', 'dist/agent-bootstrap.js']),
   'agent-migrate': Object.freeze(['node', 'dist/agent-migrate.js']),
@@ -267,23 +268,42 @@ export const lifecycleActions = operation => ({ 'admission-status': ['status'], 
 // Issue #194: the `verify` family's only non-URL action is the read-only
 // `schema-journal` read. It takes no payload; any other action is refused.
 export const verifyActions = operation => ({ 'deploy-runtime': ['schema-journal'] }[operation] ?? []);
-// Issue #415: the agent verify family's two actions. `deploy-agent` keeps the same
+// Issue #415: the agent verify family's actions. `deploy-agent` keeps the same
 // read-only journal read it always had; since #463 `read-agent-run` is the one
-// run-evidence read, and each action belongs to exactly one operation.
+// run-evidence read, and since #481 the same operation's second action is the
+// run-children subtask read. Each action set belongs to exactly one operation.
 export const agentVerifyActions = operation => ({
-  'deploy-agent': ['schema-journal'], 'read-agent-run': ['run-evidence'] }[operation] ?? []);
+  'deploy-agent': ['schema-journal'], 'read-agent-run': ['run-evidence', 'run-children'] }[operation] ?? []);
+// Issue #481: the two read inputs travel on every dispatch and belong to
+// `read-agent-run` alone, so a stray action or cursor fails here as well as in the
+// credential-free preflight.
+const readInputsPresent = env => (env.READ_ACTION ?? '') !== '' || (env.CHAT_RUN_CURSOR ?? '') !== '';
+// The agent verify family's action/payload/cursor matrix. The deploy gate's
+// `schema-journal` probe takes no payload and no read input; each read action takes
+// exactly the dispatched run id and must be the action the dispatch selected, and
+// the cursor belongs only to `run-children`. A malformed action, run id or cursor is
+// the named input refusal rather than the generic family refusal, so the operator
+// reads which value failed.
+function agentVerifyReadAllowed(env, action, payload) {
+  if (!agentVerifyActions(env.INFRA_OPERATION).includes(action)) return false;
+  if (action === 'schema-journal') return payload === undefined && !readInputsPresent(env);
+  const dispatched = readAgentRunRequest(env);
+  return action === dispatched.action && payload === dispatched.runId;
+}
 const payloadActions = ['set-testers', REARM_OBJECT_DELETION];
 export function assertOneShotAllowed(env, role, action = '', payload) {
   operationBoundary(env);
+  if (env.INFRA_OPERATION !== 'read-agent-run' && readInputsPresent(env)) {
+    throw new Error('One-shot role/action is forbidden for this operation');
+  }
   // Issue #463: `schema-journal` takes no payload and `run-evidence` takes exactly
-  // the dispatched chat run id. The expected payload is computed only for an
-  // admitted action, so a refused action never reads `CHAT_RUN_ID`.
-  const expectedAgentVerifyPayload = () => (action === 'run-evidence' ? chatRunId(env) : undefined);
+  // the dispatched chat run id; since #481 `run-children` takes the same run id and
+  // the optional cursor. The expected payload is computed only for an admitted
+  // action, so a refused action never reads `CHAT_RUN_ID`.
   if (!operationOneShotFamilies(env).includes(role)
     || role === 'lifecycle' && !lifecycleActions(env.INFRA_OPERATION).includes(action)
     || role === 'verify' && (!verifyActions(env.INFRA_OPERATION).includes(action) || payload !== undefined)
-    || role === 'agent-verify' && (!agentVerifyActions(env.INFRA_OPERATION).includes(action)
-      || payload !== expectedAgentVerifyPayload())
+    || role === 'agent-verify' && !agentVerifyReadAllowed(env, action, payload)
     || (role === 'agent-bootstrap' || role === 'agent-migrate') && action !== ''
     || role !== 'lifecycle' && role !== 'agent-verify' && payload !== undefined
     || role === 'lifecycle' && !payloadActions.includes(action) && payload !== undefined) throw new Error('One-shot role/action is forbidden for this operation');

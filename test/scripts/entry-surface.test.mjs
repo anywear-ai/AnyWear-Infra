@@ -144,6 +144,22 @@ test('[c1] mutate.yml keeps one preflight → verify → deploy → e2e-hold cha
   }
   assert.equal(mutate.env.AGENT_ARTIFACT_TAG, '${{ inputs.agent_artifact_tag }}');
   assert.equal(mutate.env.AGENT_COMMIT, '${{ inputs.agent_commit }}');
+  // Issue #481: the read operation's action and cursor, optional strings whose
+  // per-operation scope is enforced in the credential-free preflight. The empty
+  // action is the delivered `run-evidence` default, so every other operation can
+  // leave both empty.
+  const readAction = mutate.on.workflow_dispatch.inputs.read_action;
+  assert.equal(readAction.type, 'string');
+  assert.equal(readAction.default, '');
+  assert.match(readAction.description, /read-agent-run action/);
+  assert.match(readAction.description, /run-evidence/);
+  assert.match(readAction.description, /run-children/);
+  const chatRunCursor = mutate.on.workflow_dispatch.inputs.chat_run_cursor;
+  assert.equal(chatRunCursor.type, 'string');
+  assert.equal(chatRunCursor.default, '');
+  assert.match(chatRunCursor.description, /run-children/);
+  assert.equal(mutate.env.READ_ACTION, '${{ inputs.read_action }}');
+  assert.equal(mutate.env.CHAT_RUN_CURSOR, '${{ inputs.chat_run_cursor }}');
   // Issue #344: the Client publication identity, three optional strings whose
   // per-operation scope is enforced in the credential-free preflight.
   for (const [name, description] of [

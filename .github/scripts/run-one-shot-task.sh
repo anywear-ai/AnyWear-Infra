@@ -9,9 +9,13 @@ image_digest="${3:?image digest is required}"
 service_commit="${4:?service commit is required}"
 verify_api_url="${5:-}"
 lifecycle_payload="${6:-}"
+run_cursor="${7:-}"
 
 [[ "$stage" =~ ^(beta|prod)$ ]] || { echo "Unsupported stage: $stage" >&2; exit 2; }
 [[ "$role" =~ ^(migrate|verify|lifecycle|tester-cleanup|lifecycle-fixture|task-audit|agent-bootstrap|agent-verify|agent-migrate)$ ]] || { echo "Unsupported role: $role" >&2; exit 2; }
+# Issue #481: the cursor is the agent verify probe's last command argument, so no
+# other role can carry one at all.
+[[ -z "$run_cursor" || "$role" == "agent-verify" ]] || { echo "Only agent-verify takes a cursor" >&2; exit 2; }
 if [[ "$role" == "lifecycle-fixture" ]]; then
   [[ "$stage" == "beta" && "$verify_api_url" =~ ^(prepare-abort|prepare-pause|verify|verify-sentinel|restoration-plan|cleanup)$
     && "$lifecycle_payload" =~ ^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}$ ]] \
@@ -78,19 +82,36 @@ elif [[ "$role" == agent-* ]]; then
   # Issue #415: the three agent families. The bootstrap and the migration take no
   # argument and no payload. Issue #463: the probe takes either the read-only
   # `schema-journal` action with no payload, or `run-evidence` with exactly one
-  # canonical lowercase run UUID as its sixth positional. Every other combination
-  # refuses before a task is registered.
+  # canonical lowercase run UUID as its sixth positional. Issue #481: its third
+  # action, `run-children`, takes the same run UUID and one optional opaque cursor
+  # as its seventh positional. Every other combination refuses before a task is
+  # registered.
   [[ "$stage" == "beta" ]] || { echo "Agent one-shots only support beta" >&2; exit 2; }
   if [[ "$role" == "agent-verify" ]]; then
-    if [[ "$verify_api_url" == "schema-journal" ]]; then
-      [[ -z "$lifecycle_payload" ]] || { echo "agent-verify schema-journal takes no payload" >&2; exit 2; }
-    elif [[ "$verify_api_url" == "run-evidence" ]]; then
-      [[ "$lifecycle_payload" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
-        || { echo "agent-verify run-evidence requires one canonical lowercase run UUID" >&2; exit 2; }
-    else
-      echo "agent-verify requires the schema-journal action or run-evidence with one run UUID" >&2
-      exit 2
-    fi
+    case "$verify_api_url" in
+      schema-journal)
+        [[ -z "$lifecycle_payload" ]] || { echo "agent-verify schema-journal takes no payload" >&2; exit 2; }
+        [[ -z "$run_cursor" ]] || { echo "agent-verify schema-journal takes no cursor" >&2; exit 2; }
+        ;;
+      run-evidence)
+        [[ "$lifecycle_payload" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
+          || { echo "agent-verify run-evidence requires one canonical lowercase run UUID" >&2; exit 2; }
+        [[ -z "$run_cursor" ]] || { echo "agent-verify run-evidence takes no cursor" >&2; exit 2; }
+        ;;
+      run-children)
+        [[ "$lifecycle_payload" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
+          || { echo "agent-verify run-children requires one canonical lowercase run UUID" >&2; exit 2; }
+        # The cursor is one opaque token: the alphabet and the 512-character bound
+        # are checked separately so the test does not depend on the host regex's
+        # interval limit.
+        [[ -z "$run_cursor" || ( ${#run_cursor} -le 512 && "$run_cursor" =~ ^[A-Za-z0-9_-]+$ ) ]] \
+          || { echo "agent-verify run-children requires one opaque [A-Za-z0-9_-] cursor of at most 512 characters" >&2; exit 2; }
+        ;;
+      *)
+        echo "agent-verify requires schema-journal, run-evidence or run-children with one run UUID" >&2
+        exit 2
+        ;;
+    esac
   else
     [[ -z "$lifecycle_payload" ]] || { echo "Agent one-shots take no payload" >&2; exit 2; }
     [[ -z "$verify_api_url" ]] || { echo "$role takes no action argument" >&2; exit 2; }
@@ -269,6 +290,7 @@ task_definition="$(jq -n \
   --arg command "$command" \
   --arg action "$verify_api_url" \
   --arg payload "$lifecycle_payload" \
+  --arg cursor "$run_cursor" \
   --arg role "$role" \
   --arg logGroup "$log_group" \
   --arg region "$AWS_REGION" \
@@ -288,7 +310,11 @@ task_definition="$(jq -n \
       command:(["node",$command] + (if ($role == "lifecycle" and $action != "rearm-object-deletion") or $role == "lifecycle-fixture" then [$action] else [] end)
         + (if $role == "verify" and $action == "schema-journal" then ["schema-journal"] else [] end)
         + (if $role == "agent-verify" then [$action] else [] end)
-        + (if $role == "agent-verify" and $action == "run-evidence" then [$payload] else [] end)
+        # Issue #481: both read actions carry the dispatched run UUID, and
+        # `run-children` adds the one opaque cursor as its last argument. Nothing
+        # else reaches the container argv.
+        + (if $role == "agent-verify" and ($action == "run-evidence" or $action == "run-children") then [$payload] else [] end)
+        + (if $role == "agent-verify" and $action == "run-children" and $cursor != "" then [$cursor] else [] end)
         + (if ($role == "lifecycle" and $action == "set-testers") or ($role == "lifecycle" and $action == "rearm-object-deletion") or $role == "tester-cleanup" or $role == "lifecycle-fixture" or $role == "task-audit" then [$payload] else [] end)),
       environment:$environment,
       logConfiguration:{
