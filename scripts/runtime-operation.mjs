@@ -20,7 +20,8 @@ import { account, region } from './lib/deployment-contract.mjs';
 import { deployRuntime, stopRuntime, deployStackRead, runReleaseMigration, AGENT_STACK } from './lib/runtime-deploy.mjs';
 import { validateAgentInputs, loadAgentImage } from './lib/agent-release.mjs';
 import { deployAgent, resolveAgentImageDigest } from './lib/agent-deploy.mjs';
-import { chatRunId, readRunEvidenceLog, runEvidenceRefusal, runEvidenceSummary } from './lib/agent-run-evidence.mjs';
+import { childEvidenceSummary, readAgentRunRequest, readChildEvidenceLog, readRefusal, readRunEvidenceLog,
+  runEvidenceSummary } from './lib/agent-run-evidence.mjs';
 
 const execute = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -68,12 +69,17 @@ export function validateOperationInputs(env = process.env) {
   // identity on another operation fails at the preflight instead of at a task
   // registration.
   const agent = validateAgentInputs(env, operation);
-  // Issue #463: `read-agent-run` takes exactly one chat run id, and it is refused
-  // as a non-empty value on every other operation. It reaches the task as a command
-  // argument, never as a one-shot environment value.
-  const chatRun = operation === 'read-agent-run' ? chatRunId(env) : null;
-  if (!chatRun && (env.CHAT_RUN_ID ?? '') !== '') {
+  // Issue #463: `read-agent-run` takes exactly one chat run id. Issue #481: the
+  // same operation takes the action that selects `run-evidence` or `run-children`
+  // and, for the child read, one opaque cursor. All three are refused as non-empty
+  // values on every other operation, and they reach the task as command arguments,
+  // never as one-shot environment values.
+  const read = operation === 'read-agent-run' ? readAgentRunRequest(env) : null;
+  if (!read && (env.CHAT_RUN_ID ?? '') !== '') {
     throw new Error('The chat run id belongs only to read-agent-run');
+  }
+  if (!read && ((env.READ_ACTION ?? '') !== '' || (env.CHAT_RUN_CURSOR ?? '') !== '')) {
+    throw new Error('The read action and cursor belong only to read-agent-run');
   }
   // The deploy chain's entry event and its dispatching run belong to the two
   // operations that carry chain context (#226, #344). `release` is refused here, in
@@ -124,7 +130,8 @@ export function validateOperationInputs(env = process.env) {
   }
   return { source_sha: env.GITHUB_SHA, operation, service_release: release,
     ...(agent ? { agent_release: agent } : {}),
-    ...(chatRun ? { chat_run_id: chatRun } : {}),
+    ...(read ? { chat_run_id: read.runId, read_action: read.action,
+      ...(read.cursor === undefined ? {} : { chat_run_cursor: read.cursor }) } : {}),
     ...(clientPublication ? { client_publication: clientPublication } : {}),
     ...(rearm ? { object_deletion_rearm: rearm } : {}) };
 }
@@ -453,7 +460,7 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
     // before the identity is judged, and a failed launch's refusal states which
     // launch state occurred and the launcher's own exit status, so a broken launcher
     // is readable from the run instead of only from the gate's source.
-    async oneShotProbe(role, revision, argument = '', payload) {
+    async oneShotProbe(role, revision, argument = '', payload, cursor) {
       if (purpose !== 'operation') throw new Error('Qualification cannot invoke operation helpers');
       assertOneShotAllowed(env, role, argument, payload);
       // Same pre-mutation preflight as `oneShot`: the runtime session's effective
@@ -465,8 +472,10 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
       try {
         // Issue #463: the probe's one payload (the `read-agent-run` chat run id) is
         // the launcher's sixth positional, exactly as `oneShot` passes its own.
+        // Issue #481: the optional cursor is the seventh, and only `run-children`
+        // ever supplies it.
         result = await run('bash', ['.github/scripts/run-one-shot-task.sh', 'beta', role, revision.digest, revision.commit,
-          argument, ...(payload === undefined ? [] : [payload])],
+          argument, ...(payload === undefined ? [] : [payload]), ...(cursor === undefined ? [] : [cursor])],
           { cwd: root, env: { ...awsEnv, BASH_ENV: path.join(root, '.github/scripts/operation-hook.sh'), INFRA_REPOSITORY_DIRECTORY: root }, timeout: 4_200_000, maxBuffer: 10 * 1024 * 1024 });
       } catch (error) {
         // The task script exits non-zero after it prints the stopped task identity,
@@ -677,19 +686,29 @@ export async function runOperation(env = process.env, {
     }
     let probe;
     try {
-      probe = await io.oneShotProbe('agent-verify', revision, 'run-evidence', inputs.chat_run_id);
+      probe = await io.oneShotProbe('agent-verify', revision, inputs.read_action, inputs.chat_run_id,
+        inputs.chat_run_cursor);
     } catch (error) {
       throw new Error(`reader-failed: the read-agent-run one-shot could not be launched: ${error?.message ?? error}`);
     }
     // A non-zero task exit is the reader's own named refusal; no stream is read on
-    // that path and no record is printed.
+    // that path and no record is printed. The two actions' exit tables differ:
+    // `run-children` has no page-over-bound or record-over-bound exit, so 4 and 5
+    // there are the residual failed read.
     if (probe.exitCode !== 0) {
-      throw new Error(`${runEvidenceRefusal(probe.exitCode)}: the beta-anywear-agent-verify task exited `
+      throw new Error(`${readRefusal(inputs.read_action, probe.exitCode)}: the beta-anywear-agent-verify task exited `
         + `${probe.exitCode} for chat run ${inputs.chat_run_id}; nothing was changed`);
     }
-    const record = await readRunEvidenceLog(io, probe.task, probe.definition, { chatRunId: inputs.chat_run_id });
-    process.stdout.write(`${canonicalJson(record)}\n`);
-    process.stdout.write(`${runEvidenceSummary(record)}\n`);
+    if (inputs.read_action === 'run-children') {
+      const record = await readChildEvidenceLog(io, probe.task, probe.definition,
+        { chatRunId: inputs.chat_run_id, cursor: inputs.chat_run_cursor });
+      process.stdout.write(`${canonicalJson(record)}\n`);
+      process.stdout.write(`${childEvidenceSummary(record)}\n`);
+    } else {
+      const record = await readRunEvidenceLog(io, probe.task, probe.definition, { chatRunId: inputs.chat_run_id });
+      process.stdout.write(`${canonicalJson(record)}\n`);
+      process.stdout.write(`${runEvidenceSummary(record)}\n`);
+    }
   } else if (operation === 'stop-runtime') {
     await stopRuntime({ io, env });
   } else if (operation === REARM_OBJECT_DELETION) {

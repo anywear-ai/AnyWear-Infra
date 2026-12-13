@@ -1183,6 +1183,49 @@ test('the Beta runbook records the schema carry-forward and the non-reader actio
   }
 });
 
+// Issue #481: the runbook row is the operator's contract for the second action of
+// `read-agent-run`. The row must name both actions, both new inputs, the child
+// record and its summary, and the refusal table must carry the child action's
+// exits — including the fact that 4 and 5 are the residual failed read there.
+test('the Beta runbook records the read-agent-run actions and the child evidence refusals', () => {
+  const markdown = readFileSync(new URL('../../docs/runbooks/beta-infrastructure.md', import.meta.url), 'utf8');
+  const row = markdown.split('\n').find((line) => line.startsWith('| `read-agent-run` |'));
+  assert.ok(row, 'the read-agent-run operation row');
+  for (const needle of ['`run-evidence`', '`run-children`', '`read_action`', 'chat_run_cursor',
+    '`anywear_agent_child_evidence`', 'Child evidence', '`result_truncated`', '`next_cursor`']) {
+    assert.ok(row.includes(needle), `the read-agent-run row names ${needle}`);
+  }
+  // Both registered vectors, with and without the cursor, are stated in the row.
+  assert.ok(row.includes('["node","dist/agent-verify.js","run-children","<chat_run_id>"]'));
+  assert.ok(row.includes('["node","dist/agent-verify.js","run-evidence","<chat_run_id>"]'));
+  assert.match(row, /appended when a cursor was dispatched/);
+  // The row links the renamed, action-keyed refusal table.
+  assert.ok(row.includes('#the-read-agent-run-refusal-table-463-481'));
+  assert.ok(markdown.includes('### The read-agent-run refusal table (#463, #481)'));
+  // The child action's exits are listed, with 4 and 5 recorded as the residual
+  // failed read rather than a named over-bound refusal.
+  for (const exit of ['1', '2', '3']) {
+    assert.ok(markdown.includes(`| \`run-children\` | ${exit} |`), `the run-children exit ${exit} row`);
+  }
+  const unexpected = markdown.split('\n').find((line) => line.includes('| `run-children` | 4 or 5 |'));
+  assert.ok(unexpected, 'the run-children unexpected-exit row');
+  assert.match(unexpected, /`reader-failed`/);
+  assert.match(unexpected, /bounds cut instead/);
+  // No operation row other than `read-agent-run` gained the new action.
+  const lines = markdown.split('\n');
+  const operationHeader = lines.findIndex((line) => line === '| Operation | Behavior |');
+  assert.ok(operationHeader >= 0, 'the operation table header');
+  const operationRows = [];
+  for (let index = operationHeader + 2; index < lines.length && lines[index].startsWith('|'); index += 1) {
+    operationRows.push(lines[index]);
+  }
+  assert.ok(operationRows.length > 10, 'the operation table was read');
+  for (const line of operationRows) {
+    if (line.startsWith('| `read-agent-run` |')) continue;
+    assert.equal(line.includes('`run-children`'), false, 'only read-agent-run names run-children');
+  }
+});
+
 // Issue #421 review B-1: three older statements presented the read-only refusal as
 // unconditional, which the delivered trigger-scoped carry-forward falsifies. This
 // test asserts each statement's own scoping — not the presence of the new bullet or
