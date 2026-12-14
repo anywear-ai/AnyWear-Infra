@@ -14,7 +14,7 @@ is the declaration a reviewer audits; the check is what keeps it true.
 
 ## Entry manifest
 
-One row per (entry, caller) pair, 28 rows over 21 entries. The file name is
+One row per (entry, caller) pair, 25 rows over 18 entries. The file name is
 relative to this directory.
 
 | Entry | Caller | Credential | Proof |
