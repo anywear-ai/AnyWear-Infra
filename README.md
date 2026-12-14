@@ -132,7 +132,7 @@ says when to use each, including the hand stop and start of Beta.
 | [check.yml](.github/workflows/check.yml) | PR / push `main` | CDK build and tests, contract/workflow tests, live-Foundation comparison and both source matrices; no dispatch surface |
 | [runtime.yml](.github/workflows/runtime.yml) | manual dispatch | `state`: fixed AWS read-only state/SSM status, usable with the stage switch closed, no tasks, no mutation and no artifact |
 | [mutate.yml](.github/workflows/mutate.yml) | manual `operation` (16 options) | `deploy-foundation`, `deploy-billing`, `deploy-platform`, `deploy-egress`, `delete-egress`, `deploy-runtime`, `stop-runtime`, `deploy-agent`, `restore-release`, `migrate`, `admission-status`, `add-testers`, `set-testers`, `rearm-object-deletion`, `publish-client`, `read-agent-run`. Every run is one `preflight` → `verify` → `deploy` chain, and a `deploy-runtime` or `publish-client` run adds `e2e-hold` after a successful `deploy`; the release bytes travel as `service-release-bytes-<run_id>-<run_attempt>` and the published digests as the `verify` output, while a Client publication travels as `client-publish-bytes-<run_id>-<run_attempt>` and its recomputed digest as `verify`'s `client_bundle_digest` output. `delivery_trigger` and `dispatched_by` are accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client` (`publish`/`manual`), and the hold dispatches the E2E gate run and, for `delivery_trigger=deploy` or `publish`, reads it to a terminal state under a 55-minute ceiling, recording exactly one `passed`, `failed` or `unobserved` outcome (`manual` dispatches a `smoke` and does not wait); `unobserved` means the dispatched run could not be read, so no verdict was formed and the step fails. The run's job and step conclusions are the verdict |
-| [schedule.yml](.github/workflows/schedule.yml) | daily `03:17 UTC` / manual `operation` (`reconcile`, `smoke`, `full`) | The scheduled entry: dispatches AnyWear-E2E `beta-e2e.yml` — `reconcile` as `trigger=scheduled`, `smoke` as `deploy-smoke`, `full` as `release-gate` with the expected commits — and holds the created run under the same 55-minute ceiling and three-outcome recorder, recording one `passed`, `failed` or `unobserved` outcome. It shares `anywear-infra-runtime`, declares no `environment`, no `id-token` and no AWS credential, and mints exactly one `AnyWear-E2E` `actions: write` App token |
+| [schedule.yml](.github/workflows/schedule.yml) | daily `03:17 UTC` / manual `operation` (`reconcile`, `smoke`, `full`) | The scheduled entry: dispatches AnyWear-E2E `beta-e2e.yml` — `reconcile` as `trigger=scheduled` and `smoke` as `deploy-smoke`, which accept no expected commit or agent inputs, and `full` as `release-gate`, which requires a 40-hex `expected_service_commit`, may carry an optional `expected_client_commit` and may carry the optional agent triple `expected_agent_commit`, `expected_agent_image_digest` and `agent_url` only when all three are given together — and holds the created run under the same 55-minute ceiling and three-outcome recorder, recording one `passed`, `failed` or `unobserved` outcome. It shares `anywear-infra-runtime`, declares no `environment`, no `id-token` and no AWS credential, and mints exactly one `AnyWear-E2E` `actions: write` App token |
 | [production.yml](.github/workflows/production.yml) | `workflow_call` only | Future Production scaffold with its tested pre-AWS blocker; not a dispatch entry until a separately reviewed onboarding PR completes its contract |
 | [bin/infra.ts](bin/infra.ts), `deployScope=foundation` | CLI | Separate Foundation-only initial role bootstrap; no Service artifact input is required |
 | [bin/infra.ts](bin/infra.ts), `deployScope=billing` | CLI | Separate account billing scope in `us-east-1`; application resources are not synthesized |
@@ -244,12 +244,12 @@ upload the publication record) → `e2e-hold` (**a `deploy-runtime` or
 `publish-client` run only, after `deploy` succeeded**: it declares no environment,
 holds no `id-token` and no AWS permission, keeps `contents: read` and mints exactly
 one App installation token
-narrowed to `AnyWear-E2E` with `actions: write` only; it lists the target's
-`queued` and `in_progress` runs and dispatches nothing when this run's URL already
-appears in one of their names, otherwise it calls the REST dispatch endpoint with
-`return_run_details: true`, prints the created run's URL and verifies the created
-run by the id the response names; only when that id is absent does it poll the
-active-run names for this run's URL a bounded number of attempts before failing.
+narrowed to `AnyWear-E2E` with `actions: write` only; it calls the REST dispatch
+endpoint with `return_run_details: true` on every invocation, with no pre-dispatch
+lookup of the target's active runs and no dispatch suppression; it prints the
+created run's URL and verifies the created run by the id the response names; only
+when the response names no run id does it poll the target's `queued` and
+`in_progress` runs for this run's URL a bounded number of attempts before failing.
 `delivery_trigger=deploy` sends E2E `full`
 with `trigger=deploy-gate`, `expected_service_commit=<service_commit>`, the
 agent triple `expected_agent_commit`, `expected_agent_image_digest` and
