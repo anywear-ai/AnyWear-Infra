@@ -251,7 +251,9 @@ appears in one of their names, otherwise it calls the REST dispatch endpoint wit
 run by the id the response names; only when that id is absent does it poll the
 active-run names for this run's URL a bounded number of attempts before failing.
 `delivery_trigger=deploy` sends E2E `full`
-with `trigger=deploy-gate`, `expected_service_commit=<service_commit>` and
+with `trigger=deploy-gate`, `expected_service_commit=<service_commit>`, the
+agent triple `expected_agent_commit`, `expected_agent_image_digest` and
+`agent_url` that the hold sends after reading the live agent identity, and
 `worker_slot_offset=0`; `delivery_trigger=publish` sends `smoke` with
 `trigger=deploy-smoke`, no expected commits and `worker_slot_offset=0`, inside the
 held run; both then read the dispatched run to a terminal state under a
