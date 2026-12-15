@@ -54,7 +54,7 @@ const KEPT_EXPORTS = Object.freeze([
   // Issue #415: the second sealed-artifact identity's stage-free bake surface.
   'AGENT_BAKE_NAME_SUFFIX', 'AGENT_BAKE_SIGNAL_NAMES', 'AGENT_BAKE_THRESHOLDS',
   'AGENT_BAKE_COMPARISONS', 'agentBakeName', 'agentStageFromStack', 'agentAlarmName', 'agentAlarmNames',
-  // Issue #436: the agent image's four reviewed model values.
+  // Issue #436: the agent image's reviewed model values (Issue #500 adds the vision model id).
   'AGENT_MODEL_ENVIRONMENT_NAMES', 'AGENT_MODEL_DECLARATION', 'agentModelEnvironment',
 ]);
 
@@ -108,19 +108,21 @@ test('the retirement leaves no in-repo package boundary behind', () => {
   assert.equal(exists('packages'), false, 'the retired in-repo package directory must not return');
 });
 
-// Issue #436: the four model values the agent image reads are pinned in one
-// reviewed declaration. The resolver returns the four environment entries — the
+// Issue #436: the model values the agent image reads are pinned in one reviewed
+// declaration. The resolver returns the five environment entries — the
 // fourth the name-derived partial ARN — or throws, so no incomplete configuration
 // can reach a template.
-test('the agent model declaration resolves to exactly the four task environment entries', () => {
+test('the agent model declaration resolves to exactly the five task environment entries', () => {
   const { AGENT_MODEL_ENVIRONMENT_NAMES, AGENT_MODEL_DECLARATION, agentModelEnvironment } = contracts;
   assert.deepEqual([...AGENT_MODEL_ENVIRONMENT_NAMES], [
     'AGENT_MODEL_PROVIDER', 'AGENT_MODEL_ID', 'AGENT_MODEL_BASE_URL', 'AGENT_MODEL_API_KEY_SECRET_ARN',
+    'AGENT_VISION_MODEL_ID',
   ]);
   assert.ok(Object.isFrozen(AGENT_MODEL_ENVIRONMENT_NAMES));
   assert.deepEqual({ ...AGENT_MODEL_DECLARATION }, {
     provider: 'deepseek',
-    modelId: 'deepseek-v4-pro',
+    modelId: 'deepseek-flash',
+    visionModelId: 'deepseek-flash',
     baseUrl: 'https://api.deepseek.com',
     apiKeySecretName: '/anywear/beta/agent_model_api_key',
   });
@@ -130,10 +132,11 @@ test('the agent model declaration resolves to exactly the four task environment 
   const resolved = agentModelEnvironment(undefined, { account: '650880818323', region: 'ap-east-1' });
   assert.deepEqual({ ...resolved }, {
     AGENT_MODEL_PROVIDER: 'deepseek',
-    AGENT_MODEL_ID: 'deepseek-v4-pro',
+    AGENT_MODEL_ID: 'deepseek-flash',
     AGENT_MODEL_BASE_URL: 'https://api.deepseek.com',
     AGENT_MODEL_API_KEY_SECRET_ARN:
       'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key',
+    AGENT_VISION_MODEL_ID: 'deepseek-flash',
   });
   assert.deepEqual(Object.keys(resolved).sort(), [...AGENT_MODEL_ENVIRONMENT_NAMES].sort());
   assert.ok(Object.isFrozen(resolved));
@@ -155,6 +158,9 @@ test('the agent model resolver refuses every incomplete or malformed declaration
   const partial = declaration();
   delete partial.baseUrl;
   refuse(partial, /Invalid agent model declaration fields/);
+  const noVision = declaration();
+  delete noVision.visionModelId;
+  refuse(noVision, /Invalid agent model declaration fields/);
   refuse({ ...declaration(), apiKeySecretArn: 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/x' },
     /Invalid agent model declaration fields/);
   // Empty, whitespace-padded and malformed values.
@@ -162,6 +168,8 @@ test('the agent model resolver refuses every incomplete or malformed declaration
   refuse({ ...declaration(), provider: ' deepseek' }, /Invalid agent model provider/);
   refuse({ ...declaration(), modelId: '' }, /Invalid agent model id/);
   refuse({ ...declaration(), modelId: 'deepseek v4' }, /Invalid agent model id/);
+  refuse({ ...declaration(), visionModelId: '' }, /Invalid agent vision model id/);
+  refuse({ ...declaration(), visionModelId: 'deepseek flash' }, /Invalid agent vision model id/);
   refuse({ ...declaration(), baseUrl: 'http://api.deepseek.com' }, /Invalid agent model base URL/);
   refuse({ ...declaration(), baseUrl: 'https://' }, /Invalid agent model base URL/);
   // Wrong secret names: a foreign shape, and one that looks like a complete ARN.
