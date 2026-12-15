@@ -113,7 +113,7 @@ test('the single stage switch stays repository-scoped so the job gate can see it
   assert.match(mutate.jobs.preflight.if, /vars\.ENABLE_BETA_MUTATION == 'true'/);
   assert.equal(mutate.jobs.deploy.if, undefined, 'the credential job keeps its needs-based scheduling');
   assert.match(schedule.jobs.preflight.if, /vars\.ENABLE_BETA_MUTATION == 'true'/);
-  assert.equal(schedule.jobs.hold.if, undefined, 'the scheduled hold keeps its needs-based scheduling');
+  assert.equal(schedule.jobs['e2e-gate'].if, undefined, 'the scheduled gate job keeps its needs-based scheduling');
   const runtime = await loadWorkflow('.github/workflows/runtime.yml');
   assert.equal(/ENABLE_BETA_MUTATION/.test(runtime.jobs.state.if), false, 'state must run with the switch closed');
   for (const workflow of [mutate, runtime]) {

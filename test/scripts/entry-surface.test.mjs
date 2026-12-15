@@ -71,21 +71,22 @@ test('[c2] the workflow directory is exactly the four Beta entries plus the call
   }
 });
 
-test('[c1] mutate.yml keeps one preflight → verify → deploy → e2e-hold chain and no workload deploy', async () => {
+test('[c1] mutate.yml keeps one preflight → verify → deploy → e2e-gate chain and no workload deploy', async () => {
   const mutate = await loadWorkflow('mutate.yml');
-  assert.deepEqual(Object.keys(mutate.jobs), ['preflight', 'verify', 'deploy', 'e2e-hold']);
+  assert.deepEqual(Object.keys(mutate.jobs), ['preflight', 'verify', 'deploy', 'e2e-gate']);
   // #385: `AnyWear-Client/scripts/client-handoff.mjs:51-53` resolves the created run's
   // `deploy` job through the jobs API, which reports a job's id only while the job
   // declares no `name:`. A display name here would make the Client's match fail while
   // every other assertion in this file stayed green.
   assert.equal(mutate.jobs.deploy.name, undefined, 'the deploy job must declare no `name:`, or the jobs API reports the display name the Client does not match');
   const { preflight, verify, deploy } = mutate.jobs;
-  const hold = mutate.jobs['e2e-hold'];
+  const gate = mutate.jobs['e2e-gate'];
+  assert.equal(gate.name, undefined, 'the e2e-gate job must declare no `name:`, or the jobs API reports the display name instead of the job key');
 
   assert.equal(preflight.needs, undefined);
   assert.equal(verify.needs, 'preflight');
   assert.equal(deploy.needs, 'verify', 'credentials are acquired only after verification');
-  assert.equal(hold.needs, 'deploy', 'the qualification follows a successful deployment');
+  assert.equal(gate.needs, 'deploy', 'the qualification follows a successful deployment');
 
   // One credential job, and it is the only one: `preflight` and `verify` have no
   // environment and no OIDC identity.
@@ -96,7 +97,7 @@ test('[c1] mutate.yml keeps one preflight → verify → deploy → e2e-hold cha
   assert.deepEqual(roleHolders('INFRA_RUNTIME_ROLE_ARN'), ['deploy']);
   assert.equal(deploy.environment, 'beta');
   assert.equal(holdsIdToken(deploy), true);
-  for (const job of [preflight, verify, hold]) {
+  for (const job of [preflight, verify, gate]) {
     assert.equal(declaresEnvironment(job), false);
     assert.equal(holdsIdToken(job), false);
   }
@@ -286,34 +287,34 @@ test('[c1] no AWS credential precedes the release identity and travelled-byte ch
     'nothing runs after the credential-requesting operation: no record step');
 });
 
-// #226/#338: the deploy chain's gate hold. Its whole credential surface is
+// #226/#338: the deploy chain's gate job. Its whole credential surface is
 // one App installation token narrowed to `AnyWear-E2E` with `actions: write`; it
 // holds no environment, no OIDC identity and no AWS role, and it observes last.
-test('[c1] the E2E gate hold is credential-free, single-token and observes last', async () => {
+test('[c1] the E2E gate job is credential-free, single-token and observes last', async () => {
   const mutate = await loadWorkflow('mutate.yml');
-  const hold = mutate.jobs['e2e-hold'];
-  assert.ok(hold, 'mutate.yml carries the deploy chain gate hold');
+  const gate = mutate.jobs['e2e-gate'];
+  assert.ok(gate, 'mutate.yml carries the deploy chain gate job');
   // The two operations that change Beta's served tuple, and only after `deploy`
-  // succeeded. A schema-boundary refusal fails `deploy`, so the hold never runs.
-  assert.equal(hold.if,
+  // succeeded. A schema-boundary refusal fails `deploy`, so the gate job never runs.
+  assert.equal(gate.if,
     "success() && (inputs.operation == 'deploy-runtime' || inputs.operation == 'publish-client')");
-  assert.equal(declaresEnvironment(hold), false, 'the hold declares no environment');
-  assert.equal(holdsIdToken(hold), false, 'the hold holds no OIDC identity');
-  assert.deepEqual(hold.permissions, { contents: 'read' }, 'the hold holds contents: read only');
+  assert.equal(declaresEnvironment(gate), false, 'the gate job declares no environment');
+  assert.equal(holdsIdToken(gate), false, 'the gate job holds no OIDC identity');
+  assert.deepEqual(gate.permissions, { contents: 'read' }, 'the gate job holds contents: read only');
   // #385: the `timeout-minutes: 65` pin is removed with its accepted risk recorded in the
   // delivery — lowering the job timeout below the 55-minute observation ceiling makes the
   // observation never record, and the operator finds it on a timed-out run, loudly: the
   // recorder writes `unobserved` and exits non-zero.
-  // The census is the proof: the hold adds no credential job.
+  // The census is the proof: the gate job adds no credential job.
   assert.deepEqual(credentialJobs(mutate), ['deploy']);
-  const jobText = JSON.stringify(hold);
+  const jobText = JSON.stringify(gate);
   for (const name of ['INFRA_DEPLOY_ROLE_ARN', 'INFRA_RUNTIME_ROLE_ARN', 'AWS_ACCOUNT_ID', 'id-token']) {
-    assert.equal(jobText.includes(name), false, `the E2E gate hold must not carry ${name}`);
+    assert.equal(jobText.includes(name), false, `the E2E gate job must not carry ${name}`);
   }
 
   // Exactly one token, for one repository, with exactly one permission.
-  const tokens = hold.steps.filter(step => String(step.uses ?? '').startsWith('actions/create-github-app-token@'));
-  assert.equal(tokens.length, 1, 'the hold mints exactly one App installation token');
+  const tokens = gate.steps.filter(step => String(step.uses ?? '').startsWith('actions/create-github-app-token@'));
+  assert.equal(tokens.length, 1, 'the gate job mints exactly one App installation token');
   const token = tokens[0];
   assert.equal(token.with['app-id'], 3346940);
   assert.equal(token.with['private-key'], '${{ secrets.APP_PRIVATE_KEY }}');
@@ -323,38 +324,38 @@ test('[c1] the E2E gate hold is credential-free, single-token and observes last'
     'actions: write is the token\'s only permission');
 
   // #338: the dispatch precedes the observation and nothing follows the observation.
-  const dispatchIndex = hold.steps.findIndex(step => step.run === 'node scripts/e2e-dispatch.mjs');
-  const observationIndex = hold.steps.findIndex(step => step.run === 'node scripts/e2e-observe.mjs');
+  const dispatchIndex = gate.steps.findIndex(step => step.run === 'node scripts/e2e-dispatch.mjs');
+  const observationIndex = gate.steps.findIndex(step => step.run === 'node scripts/e2e-observe.mjs');
 
   // #416: the live agent identity read is credential-free and precedes both the
-  // App-token mint and the dispatch, so a 503 or a malformed identity fails the hold
+  // App-token mint and the dispatch, so a 503 or a malformed identity fails the gate job
   // before any token exists and before any gate run is dispatched. It carries no
   // token and no AWS credential of its own; AGENT_URL is the job's reviewed literal.
-  const identityIndex = hold.steps.findIndex(step => step.run === 'node scripts/e2e-agent-identity.mjs');
-  assert.ok(identityIndex > 0, 'the hold reads the live agent identity');
-  const identity = hold.steps[identityIndex];
+  const identityIndex = gate.steps.findIndex(step => step.run === 'node scripts/e2e-agent-identity.mjs');
+  assert.ok(identityIndex > 0, 'the gate job reads the live agent identity');
+  const identity = gate.steps[identityIndex];
   assert.equal(identity.name, 'Read the live agent identity');
   assert.equal(identity.id, 'agent-identity');
   assert.equal(identity.if, "env.INFRA_OPERATION == 'deploy-runtime' && env.DELIVERY_TRIGGER == 'deploy'",
     'only the automatic deploy chain reads the pair');
   assert.equal(Object.hasOwn(identity, 'env'), false, 'the identity step carries no token, environment or credential');
   assert.equal(Object.hasOwn(identity, 'uses'), false);
-  assert.equal(hold.env.AGENT_URL, 'https://d1pfqujqt29n11.cloudfront.net',
+  assert.equal(gate.env.AGENT_URL, 'https://d1pfqujqt29n11.cloudfront.net',
     'AGENT_URL is the reviewed Beta edge shared with AnyWear-E2E');
-  assert.equal(identityIndex, hold.steps.indexOf(token) - 1, 'the read immediately precedes the App-token mint');
+  assert.equal(identityIndex, gate.steps.indexOf(token) - 1, 'the read immediately precedes the App-token mint');
   assert.ok(identityIndex < dispatchIndex, 'the read precedes the dispatch');
 
-  assert.ok(dispatchIndex > 0, 'the hold dispatches the qualification');
+  assert.ok(dispatchIndex > 0, 'the gate job dispatches the qualification');
   assert.ok(observationIndex > dispatchIndex, 'the dispatch step precedes the observation step');
-  assert.equal(observationIndex, hold.steps.length - 1, 'nothing runs after the observation');
-  assert.equal(hold.steps[dispatchIndex].id, 'dispatch', 'the dispatch exposes the created run as a step output');
-  assert.equal(hold.steps[dispatchIndex].env.AGENT_COMMIT,
+  assert.equal(observationIndex, gate.steps.length - 1, 'nothing runs after the observation');
+  assert.equal(gate.steps[dispatchIndex].id, 'dispatch', 'the dispatch exposes the created run as a step output');
+  assert.equal(gate.steps[dispatchIndex].env.AGENT_COMMIT,
     '${{ steps.agent-identity.outputs.agent_commit }}', 'the dispatch names the live agent commit');
-  assert.equal(hold.steps[dispatchIndex].env.AGENT_IMAGE_DIGEST,
+  assert.equal(gate.steps[dispatchIndex].env.AGENT_IMAGE_DIGEST,
     '${{ steps.agent-identity.outputs.agent_image_digest }}', 'the dispatch names the live agent image digest');
-  const observation = hold.steps[observationIndex];
-  // #344: the observation must also run for the Client publication, whose hold is
-  // `delivery_trigger=publish`; a manual dispatch of either operation takes none.
+  const observation = gate.steps[observationIndex];
+  // #344: the observation must also run for the Client publication, whose gate job
+  // runs for `delivery_trigger=publish`; a manual dispatch of either operation takes none.
   assert.equal(observation.if,
     "always() && (env.INFRA_OPERATION == 'deploy-runtime' && env.DELIVERY_TRIGGER == 'deploy'"
     + " || env.INFRA_OPERATION == 'publish-client' && env.DELIVERY_TRIGGER == 'publish')",
@@ -363,12 +364,12 @@ test('[c1] the E2E gate hold is credential-free, single-token and observes last'
   assert.equal(observation.env.E2E_RUN_ID, '${{ steps.dispatch.outputs.run_id }}');
   assert.equal(observation.env.E2E_RUN_URL, '${{ steps.dispatch.outputs.run_url }}');
   assert.equal(observation.env.AGENT_COMMIT, '${{ steps.agent-identity.outputs.agent_commit }}',
-    'the outcome line names the agent commit the hold read');
+    'the outcome line names the agent commit the gate job read');
   assert.equal(observation.id, 'observe', 'the observation exposes the outcome as a step output');
-  assert.deepEqual(hold.outputs, { outcome: '${{ steps.observe.outputs.outcome }}' },
+  assert.deepEqual(gate.outputs, { outcome: '${{ steps.observe.outputs.outcome }}' },
     'the job publishes exactly the observation step\'s outcome: ADR 0033 §7\'s job output');
-  assert.equal(hold.steps.indexOf(token) < dispatchIndex, true, 'the token exists before the dispatch');
-  assert.equal(hold.steps[dispatchIndex].env.GH_TOKEN, '${{ steps.app.outputs.token }}');
+  assert.equal(gate.steps.indexOf(token) < dispatchIndex, true, 'the token exists before the dispatch');
+  assert.equal(gate.steps[dispatchIndex].env.GH_TOKEN, '${{ steps.app.outputs.token }}');
 });
 
 // #338: the pre-mutation admission read is the deploy job's first work after
@@ -460,8 +461,8 @@ test('[c1] mutate.yml holds exactly five App-token allocations and no sixth', as
     { jobName: 'deploy', permissions: ['permission-contents'], actionPermission: undefined,
       repositories: 'AnyWear-Service' },
     // Allocation 3: the qualification dispatch and the read-back of the same run.
-    { jobName: 'e2e-hold', permissions: ['permission-actions'], actionPermission: 'write', repositories: 'AnyWear-E2E' },
-  ], 'five allocations: verify reads the agent/Service trees and the Client, deploy reads E2E and the Service tree, the hold writes E2E');
+    { jobName: 'e2e-gate', permissions: ['permission-actions'], actionPermission: 'write', repositories: 'AnyWear-E2E' },
+  ], 'five allocations: verify reads the agent/Service trees and the Client, deploy reads E2E and the Service tree, the gate job writes E2E');
   // The Client token is gated to the one operation that publishes.
   const clientToken = mutate.jobs.verify.steps
     .find(step => step.with?.repositories === 'AnyWear-Client');
@@ -613,16 +614,18 @@ test('[c1] every workflow gate on the release identity names exactly RELEASE_IDE
 
 // #344: the scheduled entry. It is the single writer's scheduled qualification
 // starter (ADR 0033 §10): a nightly reconcile plus a manual smoke/full, dispatched
-// and held with the one AnyWear-E2E token the deploy chain's hold also uses. It
+// and held with the one AnyWear-E2E token the deploy chain's gate job also uses. It
 // declares no environment, no OIDC identity and no AWS credential.
-test('[c1] schedule.yml is a two-job, credential-free hold with the fixed job name', async () => {
+test('[c1] schedule.yml is a two-job, credential-free gate with the fixed job name', async () => {
   const schedule = await loadWorkflow('schedule.yml');
   const text = await readFile(workflowFile('schedule.yml'), 'utf8');
-  assert.deepEqual(Object.keys(schedule.jobs), ['preflight', 'hold'],
-    'the E2E admission read keys on schedule.yml → hold, so neither job may be renamed away');
-  const { preflight, hold } = schedule.jobs;
+  assert.deepEqual(Object.keys(schedule.jobs), ['preflight', 'e2e-gate'],
+    'the E2E admission read keys on schedule.yml → e2e-gate, so neither job may be renamed away');
+  const { preflight } = schedule.jobs;
+  const gate = schedule.jobs['e2e-gate'];
+  assert.equal(gate.name, undefined, 'the schedule e2e-gate job must declare no `name:`, or the jobs API reports the display name instead of the job key');
   assert.equal(preflight.needs, undefined);
-  assert.equal(hold.needs, 'preflight');
+  assert.equal(gate.needs, 'preflight');
   // Exactly one schedule and the manual dispatch surface.
   assert.deepEqual(Object.keys(schedule.on).sort(), ['schedule', 'workflow_dispatch']);
   assert.deepEqual(schedule.on.schedule, [{ cron: '17 3 * * *' }]);
@@ -665,16 +668,16 @@ test('[c1] schedule.yml is a two-job, credential-free hold with the fixed job na
   assert.equal(schedule.env.SCHEDULE_OPERATION, "${{ inputs.operation || 'reconcile' }}");
   assert.equal(schedule.env.EXPECTED_SERVICE_COMMIT, '${{ inputs.expected_service_commit }}');
   assert.equal(schedule.env.EXPECTED_CLIENT_COMMIT, '${{ inputs.expected_client_commit }}');
-  // The preflight validates before any token; the hold installs the pinned
+  // The preflight validates before any token; the gate job installs the pinned
   // dependencies before its first module run.
   assert.match(text, /node scripts\/schedule-e2e\.mjs validate/);
-  const holdSteps = hold.steps;
-  const install = holdSteps.findIndex(step => step.run === 'npm ci');
-  const dispatch = holdSteps.findIndex(step => step.run === 'node scripts/schedule-e2e.mjs dispatch');
-  assert.ok(install >= 0 && dispatch > install, 'the hold installs dependencies before its first module run');
+  const gateSteps = gate.steps;
+  const install = gateSteps.findIndex(step => step.run === 'npm ci');
+  const dispatch = gateSteps.findIndex(step => step.run === 'node scripts/schedule-e2e.mjs dispatch');
+  assert.ok(install >= 0 && dispatch > install, 'the gate job installs dependencies before its first module run');
   // One App token, narrowed to AnyWear-E2E with `actions: write` and nothing else.
-  const tokens = holdSteps.filter(step => String(step.uses ?? '').startsWith('actions/create-github-app-token@'));
-  assert.equal(tokens.length, 1, 'the scheduled hold mints exactly one App installation token');
+  const tokens = gateSteps.filter(step => String(step.uses ?? '').startsWith('actions/create-github-app-token@'));
+  assert.equal(tokens.length, 1, 'the scheduled gate job mints exactly one App installation token');
   assert.equal(tokens[0].with['app-id'], 3346940);
   assert.equal(tokens[0].with['private-key'], '${{ secrets.APP_PRIVATE_KEY }}');
   assert.equal(tokens[0].with.repositories, 'AnyWear-E2E');
@@ -682,11 +685,11 @@ test('[c1] schedule.yml is a two-job, credential-free hold with the fixed job na
   assert.deepEqual(Object.keys(tokens[0].with).filter(name => name.startsWith('permission-')), ['permission-actions']);
   // The dispatch precedes the observation and nothing follows the observation; the
   // observation reuses the deploy chain's recorder.
-  const observe = holdSteps.findIndex(step => step.run === 'node scripts/e2e-observe.mjs');
+  const observe = gateSteps.findIndex(step => step.run === 'node scripts/e2e-observe.mjs');
   assert.ok(observe > dispatch, 'the dispatch precedes the observation');
-  assert.equal(observe, holdSteps.length - 1, 'nothing runs after the observation');
-  assert.equal(holdSteps[dispatch].id, 'dispatch');
-  const observation = holdSteps[observe];
+  assert.equal(observe, gateSteps.length - 1, 'nothing runs after the observation');
+  assert.equal(gateSteps[dispatch].id, 'dispatch');
+  const observation = gateSteps[observe];
   assert.equal(observation.if, 'always()', 'every scheduled run leaves exactly one outcome');
   assert.equal(observation.id, 'observe');
   assert.equal(observation.env.GH_TOKEN, '${{ steps.app.outputs.token }}');
@@ -694,8 +697,8 @@ test('[c1] schedule.yml is a two-job, credential-free hold with the fixed job na
   assert.equal(observation.env.E2E_RUN_URL, '${{ steps.dispatch.outputs.run_url }}');
   assert.equal(observation.env.AGENT_COMMIT, '${{ inputs.expected_agent_commit }}',
     'the scheduled full names the agent commit the entry dispatched');
-  assert.deepEqual(hold.outputs, { outcome: '${{ steps.observe.outputs.outcome }}' });
-  assert.equal(hold['timeout-minutes'], 65, 'the 65-minute job outlives the 55-minute observation ceiling');
+  assert.deepEqual(gate.outputs, { outcome: '${{ steps.observe.outputs.outcome }}' });
+  assert.equal(gate['timeout-minutes'], 65, 'the 65-minute job outlives the 55-minute observation ceiling');
   // The entry dispatches E2E only: it runs no writer gate of its own and launches
   // no operation. #338's admission read lives in `mutate.yml`'s `deploy` job alone,
   // so this document must not even name it. #385: the three whole-file raw-text

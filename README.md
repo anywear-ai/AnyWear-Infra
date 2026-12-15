@@ -131,7 +131,7 @@ says when to use each, including the hand stop and start of Beta.
 | --- | --- | --- |
 | [check.yml](.github/workflows/check.yml) | PR / push `main` | CDK build and tests, contract/workflow tests, live-Foundation comparison and both source matrices; no dispatch surface |
 | [runtime.yml](.github/workflows/runtime.yml) | manual dispatch | `state`: fixed AWS read-only state/SSM status, usable with the stage switch closed, no tasks, no mutation and no artifact |
-| [mutate.yml](.github/workflows/mutate.yml) | manual `operation` (16 options) | `deploy-foundation`, `deploy-billing`, `deploy-platform`, `deploy-egress`, `delete-egress`, `deploy-runtime`, `stop-runtime`, `deploy-agent`, `restore-release`, `migrate`, `admission-status`, `add-testers`, `set-testers`, `rearm-object-deletion`, `publish-client`, `read-agent-run`. Every run is one `preflight` → `verify` → `deploy` chain, and a `deploy-runtime` or `publish-client` run adds `e2e-hold` after a successful `deploy`; the release bytes travel as `service-release-bytes-<run_id>-<run_attempt>` and the published digests as the `verify` output, while a Client publication travels as `client-publish-bytes-<run_id>-<run_attempt>` and its recomputed digest as `verify`'s `client_bundle_digest` output. `delivery_trigger` and `dispatched_by` are accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client` (`publish`/`manual`), and the hold dispatches the E2E gate run and, for `delivery_trigger=deploy` or `publish`, reads it to a terminal state under a 55-minute ceiling, recording exactly one `passed`, `failed` or `unobserved` outcome (`manual` dispatches a `smoke` and does not wait); `unobserved` means the dispatched run could not be read, so no verdict was formed and the step fails. The run's job and step conclusions are the verdict |
+| [mutate.yml](.github/workflows/mutate.yml) | manual `operation` (16 options) | `deploy-foundation`, `deploy-billing`, `deploy-platform`, `deploy-egress`, `delete-egress`, `deploy-runtime`, `stop-runtime`, `deploy-agent`, `restore-release`, `migrate`, `admission-status`, `add-testers`, `set-testers`, `rearm-object-deletion`, `publish-client`, `read-agent-run`. Every run is one `preflight` → `verify` → `deploy` chain, and a `deploy-runtime` or `publish-client` run adds `e2e-gate` after a successful `deploy`; the release bytes travel as `service-release-bytes-<run_id>-<run_attempt>` and the published digests as the `verify` output, while a Client publication travels as `client-publish-bytes-<run_id>-<run_attempt>` and its recomputed digest as `verify`'s `client_bundle_digest` output. `delivery_trigger` and `dispatched_by` are accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client` (`publish`/`manual`), and the gate job dispatches the E2E gate run and, for `delivery_trigger=deploy` or `publish`, reads it to a terminal state under a 55-minute ceiling, recording exactly one `passed`, `failed` or `unobserved` outcome (`manual` dispatches a `smoke` and does not wait); `unobserved` means the dispatched run could not be read, so no verdict was formed and the step fails. The run's job and step conclusions are the verdict |
 | [schedule.yml](.github/workflows/schedule.yml) | daily `03:17 UTC` / manual `operation` (`reconcile`, `smoke`, `full`) | The scheduled entry: dispatches AnyWear-E2E `beta-e2e.yml` — `reconcile` as `trigger=scheduled` and `smoke` as `deploy-smoke`, which accept no expected commit or agent inputs, and `full` as `release-gate`, which requires a 40-hex `expected_service_commit`, may carry an optional `expected_client_commit` and may carry the optional agent triple `expected_agent_commit`, `expected_agent_image_digest` and `agent_url` only when all three are given together — and holds the created run under the same 55-minute ceiling and three-outcome recorder, recording one `passed`, `failed` or `unobserved` outcome. It shares `anywear-infra-runtime`, declares no `environment`, no `id-token` and no AWS credential, and mints exactly one `AnyWear-E2E` `actions: write` App token |
 | [production.yml](.github/workflows/production.yml) | `workflow_call` only | Future Production scaffold with its tested pre-AWS blocker; not a dispatch entry until a separately reviewed onboarding PR completes its contract |
 | [bin/infra.ts](bin/infra.ts), `deployScope=foundation` | CLI | Separate Foundation-only initial role bootstrap; no Service artifact input is required |
@@ -240,7 +240,7 @@ travelled file and strictly loads the schema asset or runtime policy **before** 
 step that requests the OIDC token. `publish-client` takes none of that composite:
 its own three steps after the admission check download the travelled bundle,
 re-hash it and perform the publication under `beta-client-publish-role`, then
-upload the publication record) → `e2e-hold` (**a `deploy-runtime` or
+upload the publication record) → `e2e-gate` (**a `deploy-runtime` or
 `publish-client` run only, after `deploy` succeeded**: it declares no environment,
 holds no `id-token` and no AWS permission, keeps `contents: read` and mints exactly
 one App installation token
@@ -253,19 +253,19 @@ when the response names no run id does it poll the target's `queued` and
 `delivery_trigger=deploy` sends E2E `full`
 with `trigger=deploy-gate`, `expected_service_commit=<service_commit>`, the
 agent triple `expected_agent_commit`, `expected_agent_image_digest` and
-`agent_url` that the hold sends after reading the live agent identity, and
+`agent_url` that the gate job sends after reading the live agent identity, and
 `worker_slot_offset=0`; `delivery_trigger=publish` sends `smoke` with
 `trigger=deploy-smoke`, no expected commits and `worker_slot_offset=0`, inside the
 held run; both then read the dispatched run to a terminal state under a
 55-minute ceiling and record exactly one `passed`, `failed` or
 `unobserved` outcome (`unobserved` means the dispatched run could not be read, so
-no verdict was formed and the hold fails);
+no verdict was formed and the gate job fails);
 `manual` sends `smoke` with `trigger=deploy-smoke`, no expected commits and
 `worker_slot_offset=0` and does not wait; all carry `dispatched_by=<this run
 URL>`). `runtime.yml` is `preflight` → `state`, where `state` is
 the one credential job and runs with the stage switch closed. `schedule.yml` is
-`preflight` → `hold`: the preflight proves reviewed main, the stage switch and the
-operation/input scope with no credential, and the hold mints the same
+`preflight` → `e2e-gate`: the preflight proves reviewed main, the stage switch and the
+operation/input scope with no credential, and the gate job mints the same
 `AnyWear-E2E` `actions: write` token, dispatches `reconcile`/`smoke`/`full` as
 `scheduled`/`deploy-smoke`/`release-gate` and observes the created run with the
 same 55-minute ceiling and three-outcome recorder. No entry but `mutate.yml`'s `deploy` acquires

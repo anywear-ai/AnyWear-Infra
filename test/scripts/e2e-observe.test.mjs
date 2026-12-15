@@ -7,7 +7,7 @@ import { HOLD_CEILING_MS, OBSERVATION_INTERVAL_MS, observeGateRun, RUN_READ_ATTE
   runReadWaits } from '../../scripts/e2e-dispatch.mjs';
 import { runGateObservation } from '../../scripts/e2e-observe.mjs';
 
-// #338/#354: the hold recorder's exit codes and its three-value vocabulary. Nothing
+// #338/#354: the gate recorder's exit codes and its three-value vocabulary. Nothing
 // else imports `scripts/e2e-observe.mjs`, so without this file an inverted
 // 0/1 would leave every other test green. The entry is the one place that maps the
 // observed state to the job's conclusion:
@@ -249,7 +249,7 @@ test('a passed run records passed and exits zero', async () => {
   assert.equal(result.output, 'outcome=passed\n');
 });
 
-// #416: the deploy chain's Runtime hold asserts the dispatched run's name against
+// #416: the deploy chain's Runtime gate job asserts the dispatched run's name against
 // the pair the deployment dispatched. Both members come from the same inputs the
 // dispatch used, so the check cannot drift from the payload.
 const agentCommit = 'c'.repeat(40);
@@ -261,7 +261,7 @@ const deployEnv = overrides => ({
 });
 const gateRunName = third => `Beta E2E gate: full · deploy-gate · ${third} · by ${key}`;
 const key = 'https://github.com/anywear-ai/AnyWear-Infra/actions/runs/77';
-const pairRefusal = (segment, dispatched) => `Refusing the hold: the dispatched gate run ${createdUrl}`
+const pairRefusal = (segment, dispatched) => `Refusing the gate: the dispatched gate run ${createdUrl}`
   + ` is named "${segment}", not the pair this deployment dispatched (${dispatched}).`;
 
 test('a green run whose name states the dispatched pair records passed with both commits', async () => {
@@ -284,10 +284,10 @@ test('a green run whose name states another pair records the refusal and exits n
     reads: [runState('completed', 'success', { display_title: gateRunName(otherPair) })],
   });
   const refusal = pairRefusal(otherPair, `service=${serviceCommit} agent=${agentCommit}`);
-  assert.equal(result.code, 1, 'a refused hold turns the job red');
+  assert.equal(result.code, 1, 'a refused gate turns the job red');
   assert.equal(result.output, 'outcome=failed\n', 'the run\'s own success is not recorded as passed');
   assert.equal(result.summary, `${refusal}\n`, 'the refusal text is the one outcome line');
-  assert.match(result.log, /^::error::Refusing the hold: /m, 'the refusal carries the ::error:: annotation');
+  assert.match(result.log, /^::error::Refusing the gate: /m, 'the refusal carries the ::error:: annotation');
   assert.equal(result.summary.includes('E2E gate passed'), false);
 });
 
@@ -298,16 +298,16 @@ test('a green run whose name is unknown-shaped records the first refusal and exi
     env: deployEnv(),
     reads: [runState('completed', 'success', { display_title: title })],
   });
-  const refusal = `Refusing the hold: the dispatched gate run ${createdUrl} is named "${title}",`
+  const refusal = `Refusing the gate: the dispatched gate run ${createdUrl} is named "${title}",`
     + ` whose third segment "${segment}" is neither "-", a Service commit, nor "service=<sha> agent=<sha>";`
     + ` this deployment dispatched service=${serviceCommit} agent=${agentCommit}.`;
   assert.equal(result.code, 1);
   assert.equal(result.output, 'outcome=failed\n');
   assert.equal(result.summary, `${refusal}\n`);
-  assert.match(result.log, /^::error::Refusing the hold: /m);
+  assert.match(result.log, /^::error::Refusing the gate: /m);
 });
 
-test('a publish-client smoke hold asserts no pair and keeps the agent-free wording', async () => {
+test('a publish-client smoke gate job asserts no pair and keeps the agent-free wording', async () => {
   const result = await observeEntry({
     env: { E2E_RUN_URL: createdUrl, E2E_RECEIPT: 'created', SERVICE_COMMIT: '',
       INFRA_OPERATION: 'publish-client', DELIVERY_TRIGGER: 'publish' },

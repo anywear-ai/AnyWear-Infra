@@ -10,7 +10,7 @@ import { E2E_REPOSITORY } from './e2e-dispatch.mjs';
 // happens before any AWS credential request. It mints one read-only App installation
 // token narrowed to AnyWear-E2E with `actions: read` and nothing else.
 //
-// The hold (`e2e-hold`) prevents a successor from starting while the deployment
+// The gate job (`e2e-gate`) prevents a successor from starting while the deployment
 // that dispatched a gate run is still alive. This read is the net underneath it: a
 // holder that died, a hold that expired at its 55-minute ceiling, or an operator
 // dispatch leaves a live gate run with no run holding `anywear-infra-runtime`, and
@@ -73,7 +73,7 @@ export const ACCEPTED_WORKFLOW_PATHS = Object.freeze([E2E_WORKFLOW_PATH]);
 // service=${{ inputs.expected_service_commit || '-' }}
 // agent=${{ inputs.expected_agent_commit || '-' }} · by ${{ inputs.dispatched_by ||
 // format('@{0}', github.actor) }}"`, and the workflow's `operation` input is a
-// choice of `full|smoke|reconcile`; only `full` runs the regression suite the hold
+// choice of `full|smoke|reconcile`; only `full` runs the regression suite the gate job
 // exists to protect. The other side of this check — that `AnyWear-E2E`'s own
 // `run-name` renders this prefix — belongs to Acceptance (issue #338), because that
 // file is not in this checkout.
@@ -110,7 +110,7 @@ const firstText = (...values) => values.find(value => typeof value === 'string' 
 const runUrlOf = id => `https://github.com/${E2E_REPOSITORY}/actions/runs/${id}`;
 
 /**
- * A `full` gate run is the only run the hold protects; `smoke`/`reconcile` runs change
+ * A `full` gate run is the only run the gate job protects; `smoke`/`reconcile` runs change
  * nothing the next mutation could replace. All three conditions come from the run's
  * own fields, so the answer does not depend on which workflow files exist now.
  */
