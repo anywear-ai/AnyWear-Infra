@@ -37,12 +37,13 @@ const ZONES = ['ap-east-1a', 'ap-east-1b'];
  * The four required parameters are the whole release identity: the image digest,
  * the agent commit, the Runtime-owned target group ARN the service registers into,
  * and the Platform-owned DSN secret ARN. Every other stack input is a
- * `/anywear/beta/*` SSM parameter. The one exception is the agent's four model
- * values (issue #436): they are reviewed stage configuration from
- * `AGENT_MODEL_DECLARATION` — the provider, the model id, the base URL and the
- * partial ARN of the `/anywear/beta/agent_model_api_key` secret — spread into the
- * container's environment, with one read grant on the task role. None of them is a
- * parameter, so the deploy's parameter surface stays exactly the four. Since #439
+ * `/anywear/beta/*` SSM parameter. The one exception is the agent's five model
+ * environment values (issue #436; issue #500 adds the vision model id): they are
+ * reviewed stage configuration from `AGENT_MODEL_DECLARATION` — the provider, the
+ * text model id, the vision model id, the base URL and the partial ARN of the
+ * `/anywear/beta/agent_model_api_key` secret — spread into the container's
+ * environment, with one read grant on the task role. None of them is a parameter,
+ * so the deploy's parameter surface stays exactly the four. Since #439
  * the environment also carries the two Cognito identifiers the image verifies a
  * bearer against, read from `/anywear/beta/cognito_user_pool_id` and
  * `/anywear/beta/cognito_client_id` like every other stage-base input. Since #440
@@ -142,9 +143,10 @@ export class AgentRuntimeStack extends cdk.Stack {
     secretsmanager.Secret.fromSecretNameV2(this, 'AgentModelApiKeySecret',
       AGENT_MODEL_DECLARATION.apiKeySecretName).grantRead(agentTaskRole);
 
-    // Issue #436: the four values the image's `readRuntimeConfig` reads are stage
-    // configuration, not release identity, so they are resolved here from the
-    // reviewed declaration instead of a fifth parameter or an SSM read.
+    // Issue #436: the model environment values the image's `readRuntimeConfig`
+    // reads are stage configuration, not release identity, so they are resolved
+    // here from the reviewed declaration instead of a fifth parameter or an SSM
+    // read. Issue #500 adds AGENT_VISION_MODEL_ID to that set.
     const agentModel = agentModelEnvironment(AGENT_MODEL_DECLARATION, {
       account: cdk.Stack.of(this).account,
       region: cdk.Stack.of(this).region,

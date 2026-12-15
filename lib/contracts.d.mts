@@ -214,31 +214,37 @@ export declare function agentAlarmName(stage: string, signalName: string): reado
 /** The three agent signals' deployed alarm names, keyed by signal name. */
 export declare function agentAlarmNames(stage: string): Readonly<Record<string, readonly string[]>>;
 
-// Issue #436: the four model values the agent image reads from its task
-// environment. They are reviewed stage configuration, not release identity, and
-// the API key is referenced by name — never by value.
+// Issue #436: the model values the agent image reads from its task environment.
+// They are reviewed stage configuration, not release identity, and the API key is
+// referenced by name — never by value. Issue #500 adds the vision model id.
 
-/** The four exact task-environment names the agent image reads. */
+/** The five exact task-environment names the agent image reads. */
 export declare const AGENT_MODEL_ENVIRONMENT_NAMES: readonly [
   'AGENT_MODEL_PROVIDER',
   'AGENT_MODEL_ID',
   'AGENT_MODEL_BASE_URL',
   'AGENT_MODEL_API_KEY_SECRET_ARN',
+  'AGENT_VISION_MODEL_ID',
 ];
 
 /** One reviewed agent model declaration. */
 export interface AgentModelDeclaration {
   /** The provider label the image selects a client for, for example `deepseek`. */
   readonly provider: string;
-  /** The provider's model id, for example `deepseek-v4-pro`. */
+  /**
+   * The provider's model id for text-only, default and `wardrobe_scout` runs,
+   * for example `deepseek-flash`.
+   */
   readonly modelId: string;
+  /** The provider's model id for image-bearing runs, for example `deepseek-flash`. */
+  readonly visionModelId: string;
   /** The provider's API base URL; `https://` only. */
   readonly baseUrl: string;
   /** The reviewed API-key secret name the operator must create byte for byte. */
   readonly apiKeySecretName: string;
 }
 
-/** The reviewed agent model declaration (provider, model id, base URL, secret name). */
+/** The reviewed agent model declaration (provider, text and vision model ids, base URL, secret name). */
 export declare const AGENT_MODEL_DECLARATION: AgentModelDeclaration;
 
 /** The stack or run coordinates the partial API-key secret ARN is derived from. */
@@ -250,7 +256,7 @@ export interface AgentModelCoordinates {
 }
 
 /**
- * Resolve one agent model declaration to the four task environment entries, or
+ * Resolve one agent model declaration to the five task environment entries, or
  * throw. The fourth entry is the partial API-key secret ARN built from `account`
  * and `region`; a malformed declaration, name, account or region throws.
  */

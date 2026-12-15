@@ -2030,29 +2030,32 @@ describe('Agent Runtime stack (Issue #415)', () => {
       .toEqual([]);
   });
 
-  // Issue #436 acceptance 1: the four values the deployed image's
+  // Issue #436 acceptance 1: the model values the deployed image's
   // `readRuntimeConfig` reads are stage configuration, not release identity, so the
-  // template carries them as environment entries — the fourth as the secret's
-  // partial ARN — and no container `Secrets` injection. Issue #439 widened the
-  // exact list to thirteen with the two stage-base Cognito identifiers, and #440
-  // widens it to fourteen with the Service base URL: the same kind of reviewed
+  // template carries them as environment entries — the API-key entry as the
+  // secret's partial ARN — and no container `Secrets` injection. Issue #439
+  // widened the exact list to thirteen with the two stage-base Cognito
+  // identifiers, #440 widened it to fourteen with the Service base URL, and #500
+  // widens it to fifteen with AGENT_VISION_MODEL_ID: the same kind of reviewed
   // diff.
-  it('carries the exact reviewed environment name list, the four model values and no secrets', () => {
+  it('carries the exact reviewed environment name list, the five model values and no secrets', () => {
     const resources = Object.values(synthesizeAgent().Resources) as any[];
     const definition = resources.find((resource) => resource.Type === 'AWS::ECS::TaskDefinition');
     const [container] = definition.Properties.ContainerDefinitions;
     const environment = container.Environment as Array<{ Name: string; Value: any }>;
-    // The seven entries the stack already had, the four model values, #439's two
-    // Cognito identifiers and #440's Service base URL.
+    // The seven entries the stack already had, the four AGENT_MODEL_* values,
+    // #500's AGENT_VISION_MODEL_ID, #439's two Cognito identifiers and #440's
+    // Service base URL.
     expect(environment.map((entry) => entry.Name).sort()).toEqual([
       'AGENT_COMMIT_SHA', 'AGENT_DB_SECRET_ARN', 'AGENT_MODEL_API_KEY_SECRET_ARN', 'AGENT_MODEL_BASE_URL',
-      'AGENT_MODEL_ID', 'AGENT_MODEL_PROVIDER', 'AWS_REGION', 'COGNITO_CLIENT_ID', 'COGNITO_USER_POOL_ID',
-      'IMAGE_DIGEST', 'NODE_ENV', 'PORT', 'SERVICE_API_BASE_URL', 'STAGE',
+      'AGENT_MODEL_ID', 'AGENT_MODEL_PROVIDER', 'AGENT_VISION_MODEL_ID', 'AWS_REGION', 'COGNITO_CLIENT_ID',
+      'COGNITO_USER_POOL_ID', 'IMAGE_DIGEST', 'NODE_ENV', 'PORT', 'SERVICE_API_BASE_URL', 'STAGE',
     ]);
     const value = (name: string) => environment.find((entry) => entry.Name === name)?.Value;
     // The reviewed declaration, pinned here so a value change is a reviewed diff.
     expect(value('AGENT_MODEL_PROVIDER')).toBe('deepseek');
-    expect(value('AGENT_MODEL_ID')).toBe('deepseek-v4-pro');
+    expect(value('AGENT_MODEL_ID')).toBe('deepseek-flash');
+    expect(value('AGENT_VISION_MODEL_ID')).toBe('deepseek-flash');
     expect(value('AGENT_MODEL_BASE_URL')).toBe('https://api.deepseek.com');
     expect(value('AGENT_MODEL_API_KEY_SECRET_ARN')).toBe(
       'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_model_api_key');

@@ -72,7 +72,7 @@ const withoutParameter = (parameter) => {
 };
 
 // The deployed agent stack's task definition and task role, in the shape
-// `cloudformation get-template` returns: the four model values as environment
+// `cloudformation get-template` returns: the five model values as environment
 // entries, the two Cognito identifiers as refs to defaulted SSM imports, and the
 // two secretsmanager grants on the task role.
 //
@@ -138,8 +138,8 @@ const deployedTemplate = ({ packing = 'packed' } = {}) => ({
   },
 });
 
-// The seven entries the stack had before #436, the four model values and #439's two
-// Cognito identifiers.
+// The seven entries the stack had before #436, the four AGENT_MODEL_* values,
+// #500's AGENT_VISION_MODEL_ID and #439's two Cognito identifiers.
 const taskEnvironment = () => [
   ['STAGE', 'beta'], ['NODE_ENV', 'production'], ['AWS_REGION', 'ap-east-1'],
   ['AGENT_COMMIT_SHA', AGENT_COMMIT], ['IMAGE_DIGEST', IMAGE_DIGEST],
@@ -500,9 +500,11 @@ test('the model-configuration read-back runs after settle on the settled task de
     gate: 'beta-anywear-agent-model-configuration',
     result: 'proven',
     task_definition: settled.service.task_definition,
-    environment: ['AGENT_MODEL_PROVIDER', 'AGENT_MODEL_ID', 'AGENT_MODEL_BASE_URL', 'AGENT_MODEL_API_KEY_SECRET_ARN'],
+    environment: ['AGENT_MODEL_PROVIDER', 'AGENT_MODEL_ID', 'AGENT_MODEL_BASE_URL', 'AGENT_MODEL_API_KEY_SECRET_ARN',
+      'AGENT_VISION_MODEL_ID'],
     provider: 'deepseek',
-    model_id: 'deepseek-v4-pro',
+    model_id: 'deepseek-flash',
+    vision_model_id: 'deepseek-flash',
     base_url: 'https://api.deepseek.com',
     secret_arn: MODEL_SECRET_ARN,
     // The acceptance number and the observed packing, both on the line: two grants
@@ -528,7 +530,7 @@ test('a settled task definition without the model values refuses the run before 
   assert.equal(health, 0, 'no health probe after a refused model read-back');
 });
 
-test('assertAgentModelTaskDefinition accepts only the four reviewed entries and no secrets', () => {
+test('assertAgentModelTaskDefinition accepts only the five reviewed entries and no secrets', () => {
   const expected = expectedModel();
   assert.deepEqual(assertAgentModelTaskDefinition(deployedTaskDefinition(), expected), expected);
 
@@ -536,20 +538,31 @@ test('assertAgentModelTaskDefinition accepts only the four reviewed entries and 
     assert.throws(() => assertAgentModelTaskDefinition(definition, expected), pattern);
   // Missing values: the old seven-entry environment, and one removed value.
   refuse({ containerDefinitions: [{ name: 'AgentContainer',
-    environment: taskEnvironment().filter((entry) => !entry.name.startsWith('AGENT_MODEL_')) }] },
+    environment: taskEnvironment().filter((entry) => !entry.name.startsWith('AGENT_MODEL_')
+      && entry.name !== 'AGENT_VISION_MODEL_ID') }] },
   /does not carry AGENT_MODEL_PROVIDER/);
   refuse(deployedTaskDefinition({ environment: taskEnvironment()
     .filter((entry) => entry.name !== 'AGENT_MODEL_BASE_URL') }), /does not carry AGENT_MODEL_BASE_URL/);
-  // A wrong value is refused naming both sides.
+  refuse(deployedTaskDefinition({ environment: taskEnvironment()
+    .filter((entry) => entry.name !== 'AGENT_VISION_MODEL_ID') }),
+  /does not carry AGENT_VISION_MODEL_ID/);
+  // A wrong value is refused naming both sides. `deepseek-v4-pro` is the retired
+  // Agent chat model, so the read-back refuses it for both reviewed ids.
   refuse(deployedTaskDefinition({ environment: taskEnvironment().map((entry) =>
-    entry.name === 'AGENT_MODEL_ID' ? { ...entry, value: 'doubao-seed-2-0-lite-260428' } : entry) }),
-  /carries AGENT_MODEL_ID doubao-seed-2-0-lite-260428, not the reviewed deepseek-v4-pro/);
+    entry.name === 'AGENT_MODEL_ID' ? { ...entry, value: 'deepseek-v4-pro' } : entry) }),
+  /carries AGENT_MODEL_ID deepseek-v4-pro, not the reviewed deepseek-flash/);
+  refuse(deployedTaskDefinition({ environment: taskEnvironment().map((entry) =>
+    entry.name === 'AGENT_VISION_MODEL_ID' ? { ...entry, value: 'deepseek-v4-pro' } : entry) }),
+  /carries AGENT_VISION_MODEL_ID deepseek-v4-pro, not the reviewed deepseek-flash/);
   // Duplicated and unreviewed model names.
   refuse(deployedTaskDefinition({ environment: taskEnvironment()
     .concat([{ name: 'AGENT_MODEL_ID', value: expected.AGENT_MODEL_ID }]) }), /duplicate name/);
   refuse(deployedTaskDefinition({ environment: taskEnvironment()
     .concat([{ name: 'AGENT_MODEL_TEMPERATURE', value: '0.2' }]) }),
   /unreviewed model environment name AGENT_MODEL_TEMPERATURE/);
+  refuse(deployedTaskDefinition({ environment: taskEnvironment()
+    .concat([{ name: 'AGENT_VISION_MODEL_VERSION', value: '2026-12-15' }]) }),
+  /unreviewed model environment name AGENT_VISION_MODEL_VERSION/);
   // A `secrets:` injection would put a value in the task definition.
   refuse(deployedTaskDefinition({ secrets: [{ name: 'AGENT_MODEL_API_KEY', valueFrom: MODEL_SECRET_ARN }] }),
     /must not inject container secrets/);

@@ -66,15 +66,24 @@ const outputOf = (stack, key) => (stack?.Outputs ?? []).find((output) => output.
 // --------------------------------------------------------------------------
 // Agent model configuration (Issue #436)
 //
-// The four model values are stage configuration: the stack synthesizes them from
-// `AGENT_MODEL_DECLARATION`, so the deploy passes no model parameter. The
-// read-back proves the *registered* task definition carries them and that the
-// deployed template's task role carries the one model-secret read. No Secrets
+// The five model environment values (the four AGENT_MODEL_* names plus
+// AGENT_VISION_MODEL_ID, Issue #500) are stage configuration: the stack
+// synthesizes them from `AGENT_MODEL_DECLARATION`, so the deploy passes no model
+// parameter. The read-back proves the *registered* task definition carries them and
+// that the deployed template's task role carries the one model-secret read. No Secrets
 // Manager call is made from this session — the key's existence and value are the
 // operator's `describe-secret` record and the task's own startup read.
 
 const AGENT_MODEL_SECRET_ACTIONS = Object.freeze([
   'secretsmanager:DescribeSecret', 'secretsmanager:GetSecretValue']);
+
+// The reviewed model environment is closed: the four AGENT_MODEL_* names plus
+// Issue #500's AGENT_VISION_MODEL_ID. A name under either prefix that is not in
+// AGENT_MODEL_ENVIRONMENT_NAMES is an unreviewed model setting and refuses the
+// read-back.
+const AGENT_MODEL_ENVIRONMENT_PREFIXES = Object.freeze(['AGENT_MODEL_', 'AGENT_VISION_']);
+const isAgentModelEnvironmentName = (name) =>
+  AGENT_MODEL_ENVIRONMENT_PREFIXES.some((prefix) => name.startsWith(prefix));
 
 // Resolve one deployed-template value expression the way the deployed stack does:
 // the partition reference resolves to `aws`, and the region/account references are
@@ -108,10 +117,12 @@ function expectedModelEnvironment(expected) {
 }
 
 /**
- * Prove the registered agent task definition carries the four reviewed model
- * values and no secret injection (Issue #436).
+ * Prove the registered agent task definition carries the five reviewed model
+ * environment values and no secret injection (Issue #436; Issue #500 adds the
+ * vision model id).
  *
- * The environment must name exactly the four `AGENT_MODEL_*` entries, each once and
+ * The environment must name exactly the entries in `AGENT_MODEL_ENVIRONMENT_NAMES`
+ * — the four `AGENT_MODEL_*` names plus `AGENT_VISION_MODEL_ID` — each once and
  * with the reviewed value, and the container must declare no `secrets`: the key
  * reaches the task by reference, never as a value.
  */
@@ -138,7 +149,7 @@ export function assertAgentModelTaskDefinition(definition, expected) {
   }
   const model = new Map();
   for (const entry of environment) {
-    if (!entry.name.startsWith('AGENT_MODEL_')) continue;
+    if (!isAgentModelEnvironmentName(entry.name)) continue;
     if (!AGENT_MODEL_ENVIRONMENT_NAMES.includes(entry.name)) {
       throw new Error(`The deployed agent task definition carries the unreviewed model environment name ${entry.name}`);
     }
@@ -863,6 +874,7 @@ export async function deployAgent({ io, env, inputs,
     environment: AGENT_MODEL_ENVIRONMENT_NAMES,
     provider: expectedModel.AGENT_MODEL_PROVIDER,
     model_id: expectedModel.AGENT_MODEL_ID,
+    vision_model_id: expectedModel.AGENT_VISION_MODEL_ID,
     base_url: expectedModel.AGENT_MODEL_BASE_URL,
     secret_arn: expectedModel.AGENT_MODEL_API_KEY_SECRET_ARN,
     // The acceptance number first, then the observed packing: the run log alone
