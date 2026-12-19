@@ -74,7 +74,7 @@ env:
   EXPECTED_SERVICE_COMMIT: ${{ inputs.expected_service_commit }}
   EXPECTED_CLIENT_COMMIT: ${{ inputs.expected_client_commit }}
   # #416: the optional agent half of the pair. `schedule-e2e.mjs validate` proves the
-  # `full`-only scope and the shapes before the hold job can mint a token, and the
+  # `full`-only scope and the shapes before the gate job can mint a token, and the
   # dispatch forwards the triple whole.
   EXPECTED_AGENT_COMMIT: ${{ inputs.expected_agent_commit }}
   EXPECTED_AGENT_IMAGE_DIGEST: ${{ inputs.expected_agent_image_digest }}
@@ -84,7 +84,7 @@ jobs:
   # Credential-free validation: reviewed main, the open stage switch and the
   # operation/input scope. A schedule event on a non-main branch never starts, and a
   # `full` dispatch without its expected Service commit, or a `reconcile`/`smoke`
-  # carrying one, is refused here — before the hold job can mint a token.
+  # carrying one, is refused here — before the gate job can mint a token.
   preflight:
     if: github.ref == 'refs/heads/main' && vars.ENABLE_BETA_MUTATION == 'true'
     runs-on: ubuntu-latest
@@ -102,13 +102,15 @@ jobs:
       - run: npm ci
       - name: Validate the scheduled operation and its input scope
         run: node scripts/schedule-e2e.mjs validate
-  # The hold. This workflow runs no writer gate of its own — it dispatches E2E and
+  # The gate job. This workflow runs no writer gate of its own — it dispatches E2E and
   # mutates nothing. Its name is what matters: AnyWear-E2E's preflight checks the
-  # writer pair `mutate.yml` → `e2e-hold` and `schedule.yml` → `hold`, so
-  # renaming this job hides the scheduled writer from the gate run it starts.
+  # writer pair `mutate.yml` → `e2e-gate` and `schedule.yml` → `e2e-gate`; during the
+  # #491 transition it accepts both the old job names and `e2e-gate`, so renaming
+  # this job outside that accepted pair hides the scheduled writer from the gate run
+  # it starts.
   #
   # It mints the existing AnyWear-E2E `actions: write` App token — the same
-  # allocation the deploy chain's hold uses (ADR 0033 §5 allocation 3) — dispatches
+  # allocation the deploy chain's gate job uses (ADR 0033 §5 allocation 3) — dispatches
   # the gate run, then reads the created run to a terminal state under the same
   # 55-minute ceiling, from the same `scripts/e2e-observe.mjs` that records
   # the deploy chain's outcome. The job's 65-minute timeout outlives that ceiling, so
@@ -117,7 +119,7 @@ jobs:
   # as the job output; `unobserved` means the dispatched run could not be read, so no
   # verdict was formed and the step fails. A red gate run is a red E2E run; the
   # entry itself creates no record and never changes a deployment verdict.
-  hold:
+  e2e-gate:
     needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 65

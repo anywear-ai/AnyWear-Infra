@@ -3,7 +3,7 @@ import { SHA } from './lib/json-contract.mjs';
 import { dispatchedPair, observeGateRun, recordGateOutcome, RUN_READ_ATTEMPTS,
   runReadWaits } from './e2e-dispatch.mjs';
 
-// #338/#354: the deploy chain's hold recorder. It is the `e2e-hold` job's last
+// #338/#354: the deploy chain's gate recorder. It is the `e2e-gate` job's last
 // step and runs under `if: always()`, so every deployment run that took the hold
 // ends with exactly one outcome line in its step summary and its `outcome` step
 // output. The step never changes the `deploy` job's conclusion.
@@ -14,7 +14,7 @@ import { dispatchedPair, observeGateRun, recordGateOutcome, RUN_READ_ATTEMPTS,
 // nothing was submitted. `unobserved` means no verdict was formed — the dispatched
 // run could not be read, every bounded by-id read answered `404`, a read failed
 // another way, or a run may exist that this step cannot name — and the step exits
-// non-zero, because an unknown hold is never recorded as a good one.
+// non-zero, because an unknown gate outcome is never recorded as a good one.
 //
 // The record names the run when one was recorded, the reads it made, the wait
 // schedule's total and the dispatch receipt, so a reader can tell a slow-visible
@@ -25,7 +25,7 @@ import { dispatchedPair, observeGateRun, recordGateOutcome, RUN_READ_ATTEMPTS,
 // dispatch used, and a green run whose name states any other pair — or a shape this
 // reader does not know — is recorded `failed` with the refusal text as its one
 // outcome line and exits non-zero. The `deploy` job's own conclusion is untouched:
-// a refused hold is a red hold job, not a failed deployment.
+// a refused gate is a red gate job, not a failed deployment.
 const WAITS_MS = runReadWaits().reduce((total, milliseconds) => total + milliseconds, 0);
 const READ_FAILURES = Object.freeze(['not-readable', 'read-failed', 'id-mismatch', 'deadline-reached']);
 const readFailureOf = error => (READ_FAILURES.includes(error?.code) ? error.code : 'read-failed');
@@ -109,7 +109,7 @@ export async function runGateObservation(
     return 1;
   }
   await recordGateOutcome({ env, out, result: { ...result, ...receiptField, ...tuple } });
-  // #416: a refused pair is recorded `failed` and exits non-zero, so the hold job
+  // #416: a refused pair is recorded `failed` and exits non-zero, so the gate job
   // turns red while the deployment's own `deploy` job conclusion is untouched.
   return result.refused === true ? 1 : 0;
 }

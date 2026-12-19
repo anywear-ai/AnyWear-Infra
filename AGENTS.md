@@ -126,7 +126,7 @@ and must not be relabeled as an Infra-produced deployment.
   nonterminal and refuses at a 30-minute budget naming the holder, before any AWS
   credential request, and the `deploy-operation` composite then proves the
   travelled release bytes against the published digests before the first OIDC
-  request. Since #226 a `deploy-runtime` run adds `e2e-hold` after a
+  request. Since #226 a `deploy-runtime` run adds `e2e-gate` after a
   successful `deploy` (since #344 a `publish-client` run adds it too): no
   environment, no `id-token`, no AWS permission,
   `contents: read` and one App installation token narrowed to `AnyWear-E2E` with
@@ -134,7 +134,7 @@ and must not be relabeled as an Infra-produced deployment.
   `delivery_trigger=deploy` or `publish` — reading it to a terminal state under a
   55-minute ceiling, recording exactly one `passed`, `failed` or
   `unobserved` outcome (`unobserved` means the dispatched run could not be read, so
-  no verdict was formed and the hold fails).
+  no verdict was formed and the gate job fails).
   `delivery_trigger` and `dispatched_by` are
   accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client`
   (`publish`/`manual`) and proved in the same credential-free preflight: a chain

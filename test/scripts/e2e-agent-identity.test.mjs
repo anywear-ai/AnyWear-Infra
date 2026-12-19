@@ -6,7 +6,7 @@ import path from 'node:path';
 import { AGENT_IDENTITY_TIMEOUT_MS, agentHealthUrl, readAgentIdentity,
   runAgentIdentity } from '../../scripts/e2e-agent-identity.mjs';
 
-// #416: the `e2e-hold` job's credential-free live-agent read. It freezes the three
+// #416: the `e2e-gate` job's credential-free live-agent read. It freezes the three
 // values the qualification pair is dispatched with, and every other result fails the
 // step: a 503, any other non-200, a timeout or transport failure, bad JSON, a body
 // that is not the expected shape and a malformed identity. There is no fallback and
@@ -20,7 +20,7 @@ const agentImageDigest = `sha256:${'d'.repeat(64)}`;
 const env = (overrides = {}) => ({ AGENT_URL: agentUrl, ...overrides });
 const healthBody = (overrides = {}) => ({ status: 'ok', agent_commit: agentCommit,
   agent_image_digest: agentImageDigest, ...overrides });
-const remedy = 'finish deploy-agent for this revision and re-run this deployment\'s hold job.';
+const remedy = 'finish deploy-agent for this revision and re-run this deployment\'s gate job.';
 
 // A fake fetch that records the one request and answers with the given body. An
 // `Error` body is thrown, which is how a timeout or a transport failure reaches the
@@ -40,7 +40,7 @@ const rejectionOf = promise => promise.then(() => undefined, error => error);
 
 const expectRefusal = (error, ...parts) => {
   assert.ok(error instanceof Error, `the read refuses with an Error, got ${String(error)}`);
-  assert.match(error.message, /^Refusing the hold: /);
+  assert.match(error.message, /^Refusing the gate: /);
   for (const part of parts) {
     assert.ok(error.message.includes(part), `"${part}" is named in: ${error.message}`);
   }

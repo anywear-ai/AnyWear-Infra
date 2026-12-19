@@ -4,7 +4,7 @@ import { DIGEST, parseJson, SHA } from './lib/json-contract.mjs';
 
 // #416: the credential-free live agent read.
 //
-// The deploy chain's `e2e-hold` job reads the agent revision it is about to pair
+// The deploy chain's `e2e-gate` job reads the agent revision it is about to pair
 // with the Service revision it just deployed, before it dispatches the E2E gate and
 // before it mints the App token. The read is one public `GET <AGENT_URL>/chat/health`:
 // no credential of any kind is sent, the signal is a 15-second timeout, and the
@@ -23,19 +23,19 @@ const HTTP_OK = 200;
 const AGENT_HEALTH_PATH = '/chat/health';
 const HTTPS_URL = /^https:\/\/[^\s]+$/;
 
-const REMEDY = 'finish deploy-agent for this revision and re-run this deployment\'s hold job.';
+const REMEDY = 'finish deploy-agent for this revision and re-run this deployment\'s gate job.';
 
 /** The refusal: the endpoint, the failure and the action that makes the next run readable. */
 function refused(url, cause) {
-  return new Error(`Refusing the hold: the live agent identity could not be read from ${url} (${cause}); ${REMEDY}`);
+  return new Error(`Refusing the gate: the live agent identity could not be read from ${url} (${cause}); ${REMEDY}`);
 }
 
 function agentBaseUrl(value) {
   if (typeof value !== 'string' || value === '') {
-    throw new Error(`Refusing the hold: AGENT_URL is not set, so the live agent identity cannot be read; ${REMEDY}`);
+    throw new Error(`Refusing the gate: AGENT_URL is not set, so the live agent identity cannot be read; ${REMEDY}`);
   }
   if (!HTTPS_URL.test(value)) {
-    throw new Error(`Refusing the hold: the live agent endpoint "${value}" is not an HTTPS URL; ${REMEDY}`);
+    throw new Error(`Refusing the gate: the live agent endpoint "${value}" is not an HTTPS URL; ${REMEDY}`);
   }
   return value;
 }
@@ -103,7 +103,7 @@ export function agentIdentityLine(identity) {
  * Freeze the identity as the step's outputs (`agent_url`, `agent_commit`,
  * `agent_image_digest`) and print the line naming them. The dispatch and the
  * observation steps read these outputs, so the pair the gate is dispatched with and
- * the pair the hold later asserts against come from this one read.
+ * the pair the gate job later asserts against come from this one read.
  */
 export async function publishAgentIdentity({ env = process.env, identity, out = process.stdout } = {}) {
   if (typeof env.GITHUB_OUTPUT === 'string' && env.GITHUB_OUTPUT !== '') {

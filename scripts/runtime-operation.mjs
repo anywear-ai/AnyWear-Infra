@@ -748,7 +748,7 @@ export async function runOperation(env = process.env, {
       }
     }
     // Issue #316: a `deploy-runtime` that changed the Runtime stack and then failed
-    // never reached `e2e-hold`, so this run dispatched no gate run. The
+    // never reached `e2e-gate`, so this run dispatched no gate run. The
     // incident's retry was a new manual dispatch, which produces only `smoke` — not
     // the `full` the commit still owes — and nothing in the run said so. One line,
     // with both remedies and the queued alternative, in the job that already reports

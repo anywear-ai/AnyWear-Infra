@@ -437,22 +437,24 @@ jobs:
         run: echo "AGENT_SERVICE_TOKEN=$TOKEN" >> "$GITHUB_ENV"
       - uses: ./.github/actions/deploy-operation
         if: env.INFRA_OPERATION != 'publish-client'
-  # #226/#338/#344: the E2E gate hold. It runs only after `deploy` succeeded for
+  # #226/#338/#344: the `e2e-gate` job. It runs only after `deploy` succeeded for
   # `deploy-runtime` or for `publish-client`. It declares no `environment`, holds no
   # `id-token` and no AWS permission, and mints exactly one App installation token,
   # narrowed to AnyWear-E2E with `actions: write` only; that one token both
-  # dispatches the gate run and reads the dispatched run back.
+  # dispatches the gate run and reads the dispatched run back. The hold is the
+  # run-level concurrency effect: this run keeps `anywear-infra-runtime` occupied
+  # until the job ends, not an action the job takes on E2E.
   #
   # For `delivery_trigger=deploy` (Runtime) and `delivery_trigger=publish` (Client)
-  # the job is the hold: after the dispatch step — which exposes the created run's id
-  # and URL and the dispatch receipt as its step outputs — the final step observes
-  # that run to a terminal state, so this run, and with it
+  # the gate job dispatches and observes: after the dispatch step — which exposes
+  # the created run's id and URL and the dispatch receipt as its step outputs — the
+  # final step observes that run to a terminal state, so this run, and with it
   # `anywear-infra-runtime`, stays alive for the gate run instead of releasing
   # the environment to the next writer. The observation's ceiling is 55 minutes
   # measured from the moment the dispatched run was created, under the one-hour
   # lifetime of the token minted immediately before the dispatch; the job's 65-minute
   # timeout is longer, so the deadline fires first and the recorder still runs. The
-  # hold records exactly one outcome — `passed`, `failed` or `unobserved` —
+  # gate job records exactly one outcome — `passed`, `failed` or `unobserved` —
   # in the step summary and the job output: `unobserved` means the dispatched run
   # could not be read, so no verdict was formed and the step fails, while a red
   # gate run leaves the deployment's (or publication's) own success standing.
@@ -463,9 +465,9 @@ jobs:
   # (`GET <AGENT_URL>/chat/health`) with no credential, dispatches the `full` run
   # whose name states `service=<sha> agent=<sha>`, and then requires that name to
   # state exactly the pair it dispatched. A refused pair is recorded `failed` with
-  # the refusal text and exits non-zero, so the hold turns red while the deployment's
-  # own conclusion is untouched.
-  e2e-hold:
+  # the refusal text and exits non-zero, so the gate job turns red while the
+  # deployment's own conclusion is untouched.
+  e2e-gate:
     needs: deploy
     if: success() && (inputs.operation == 'deploy-runtime' || inputs.operation == 'publish-client')
     runs-on: ubuntu-latest
@@ -499,7 +501,7 @@ jobs:
       # #416: the agent half of the qualification pair. The read is credential-free —
       # one public `GET <AGENT_URL>/chat/health`, no token, no environment, no AWS —
       # and it precedes the App-token mint, so a 503, a timeout, bad JSON or a
-      # malformed identity fails the hold before any credential exists and before any
+      # malformed identity fails the gate job before any credential exists and before any
       # gate run is dispatched. The automatic chain never degrades to a Service-only
       # run: when the pair cannot be named, nothing is dispatched.
       - name: Read the live agent identity
@@ -524,26 +526,26 @@ jobs:
       # outputs, which the observation below reads, plus the dispatch receipt
       # (`created`, `not_submitted` or `acceptance_unknown`) so the recorder can tell
       # "nothing was submitted" from "a run may exist that this step cannot name".
-      - name: Dispatch the deploy chain's gate run and print its run
+      - name: Dispatch the gate run and print its run
         id: dispatch
         shell: bash
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           # #416: the frozen live-agent revision the pair names. The job-level
           # `AGENT_COMMIT` is the `deploy-agent` artifact input, which is empty on
-          # this operation; the step value is the identity this hold read.
+          # this operation; the step value is the identity this gate job read.
           AGENT_COMMIT: ${{ steps.agent-identity.outputs.agent_commit }}
           AGENT_IMAGE_DIGEST: ${{ steps.agent-identity.outputs.agent_image_digest }}
         run: node scripts/e2e-dispatch.mjs
       # #338: the observation is the job's last step and runs even when an earlier
-      # step failed, so every hold that ran leaves exactly one outcome. It records
+      # step failed, so every gate job that ran leaves exactly one outcome. It records
       # `failed` and exits zero when the dispatch receipt proves nothing was
       # submitted (the job is already red from the step that failed); a dispatched
       # run it cannot read records `unobserved` and fails the job; a terminal
       # non-success run, the 55-minute ceiling and `passed` record their one
       # outcome and exit zero. #416: a green run whose name states another pair (or
       # an unknown shape) records the refusal text as one `failed` outcome and exits
-      # non-zero, so the hold turns red while the deployment's own conclusion stands.
+      # non-zero, so the gate job turns red while the deployment's own conclusion stands.
       # Its `outcome` is the job output above.
       - name: Observe the dispatched gate run and record its one outcome
         id: observe

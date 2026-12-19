@@ -158,7 +158,7 @@ minimum Client version floor in its step log; there is no deployment record to
 write or read.
 `APP_PRIVATE_KEY` stays in protected secrets and is used only by the four
 operations that take a release, by the `deploy` job's read-only `AnyWear-E2E`
-admission token, and by the `deploy-runtime` E2E gate hold, which mints a
+admission token, and by the `deploy-runtime` E2E gate job, which mints a
 write-scoped `AnyWear-E2E` token from the same App after the deployment succeeds.
 Publication ZIP/receipt/handshake ceremony stays retired.
 
@@ -219,8 +219,8 @@ gates.
 | --- | --- | --- |
 | [check.yml](../../.github/workflows/check.yml) | none (PR / push main) | Source checks only; no dispatch surface |
 | [runtime.yml](../../.github/workflows/runtime.yml) | `state` | `state`: CFN and SSM read-only session, no tasks/PassRole/deploy role or schema assertion, works with the switch closed, publishes no artifact |
-| [mutate.yml](../../.github/workflows/mutate.yml) | `deploy-foundation`, `deploy-billing`, `deploy-platform`, `deploy-egress`, `delete-egress`, `deploy-runtime`, `stop-runtime`, `deploy-agent`, `restore-release`, `migrate`, `admission-status`, `add-testers`, `set-testers`, `rearm-object-deletion`, `publish-client`, `read-agent-run` | Chain: `preflight` (no credentials) → `verify` (read-only release token only, and a separate read-only `AnyWear-Client` token for `publish-client`; publishes the Service bytes as `service-release-bytes-<run_id>-<run_attempt>` with the published digests as its `release_assets` output, or the verified Client tree as `client-publish-bytes-<run_id>-<run_attempt>` with its digest as `client_bundle_digest`) → `deploy` (the only job holding an AWS credential; the read-only `AnyWear-E2E` admission check runs after checkout and `npm ci`, before the release-byte download and the mutating composite, and refuses before any AWS credential request; `prove-release-bytes` then runs first inside that composite, which `publish-client` skips) → `e2e-hold` (`deploy-runtime` and `publish-client` only, after `deploy` succeeded: no environment, no `id-token`, no AWS permission, one write-scoped `AnyWear-E2E` App token, which also reads the dispatched run back; for `delivery_trigger=deploy` or `publish` it dispatches the E2E gate run and observes it to a terminal state under a 55-minute ceiling, recording exactly one `passed`, `failed` or `unobserved` outcome (`unobserved` means the dispatched run could not be read, so no verdict was formed and the hold fails), while `manual` dispatches a `smoke` and ends). No separate observation or record job. `delivery_trigger`/`dispatched_by` are accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client` (`publish`/`manual`); retention protection is accepted but only varies for `deploy-*`/`restore-release`; stack-specific deployment and selected verification tasks |
-| [schedule.yml](../../.github/workflows/schedule.yml) | `reconcile`, `smoke`, `full` (daily `17 3 * * *`, plus dispatch) | The scheduled entry: `preflight` proves reviewed main, the stage switch and the operation/input scope with no credential, and `hold` mints the same `AnyWear-E2E` `actions: write` App token, dispatches `beta-e2e.yml` (`reconcile` as `trigger=scheduled`, `smoke` as `deploy-smoke`, `full` as `release-gate` with `expected_service_commit`, any `expected_client_commit` and the optional agent triple `expected_agent_commit`, `expected_agent_image_digest` and `agent_url`, given together) and observes the created run with the deploy chain's 55-minute ceiling and recorder. No `environment`, no `id-token`, no AWS credential, no admission read of its own |
+| [mutate.yml](../../.github/workflows/mutate.yml) | `deploy-foundation`, `deploy-billing`, `deploy-platform`, `deploy-egress`, `delete-egress`, `deploy-runtime`, `stop-runtime`, `deploy-agent`, `restore-release`, `migrate`, `admission-status`, `add-testers`, `set-testers`, `rearm-object-deletion`, `publish-client`, `read-agent-run` | Chain: `preflight` (no credentials) → `verify` (read-only release token only, and a separate read-only `AnyWear-Client` token for `publish-client`; publishes the Service bytes as `service-release-bytes-<run_id>-<run_attempt>` with the published digests as its `release_assets` output, or the verified Client tree as `client-publish-bytes-<run_id>-<run_attempt>` with its digest as `client_bundle_digest`) → `deploy` (the only job holding an AWS credential; the read-only `AnyWear-E2E` admission check runs after checkout and `npm ci`, before the release-byte download and the mutating composite, and refuses before any AWS credential request; `prove-release-bytes` then runs first inside that composite, which `publish-client` skips) → `e2e-gate` (`deploy-runtime` and `publish-client` only, after `deploy` succeeded: no environment, no `id-token`, no AWS permission, one write-scoped `AnyWear-E2E` App token, which also reads the dispatched run back; for `delivery_trigger=deploy` or `publish` it dispatches the E2E gate run and observes it to a terminal state under a 55-minute ceiling, recording exactly one `passed`, `failed` or `unobserved` outcome (`unobserved` means the dispatched run could not be read, so no verdict was formed and the gate job fails), while `manual` dispatches a `smoke` and ends). No separate observation or record job. `delivery_trigger`/`dispatched_by` are accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client` (`publish`/`manual`); retention protection is accepted but only varies for `deploy-*`/`restore-release`; stack-specific deployment and selected verification tasks |
+| [schedule.yml](../../.github/workflows/schedule.yml) | `reconcile`, `smoke`, `full` (daily `17 3 * * *`, plus dispatch) | The scheduled entry: `preflight` proves reviewed main, the stage switch and the operation/input scope with no credential, and `e2e-gate` mints the same `AnyWear-E2E` `actions: write` App token, dispatches `beta-e2e.yml` (`reconcile` as `trigger=scheduled`, `smoke` as `deploy-smoke`, `full` as `release-gate` with `expected_service_commit`, any `expected_client_commit` and the optional agent triple `expected_agent_commit`, `expected_agent_image_digest` and `agent_url`, given together) and observes the created run with the deploy chain's 55-minute ceiling and recorder. No `environment`, no `id-token`, no AWS credential, no admission read of its own |
 | [production.yml](../../.github/workflows/production.yml) | none (`workflow_call` only) | Future Production scaffold; source-disabled pre-AWS blocker; not an entry |
 
 `deploy-platform`, `deploy-runtime`, `restore-release` and `migrate` require the
@@ -249,7 +249,7 @@ Runtime deploy sets the API origin parameter on the Platform stack before its
 stopped Platform template. Source delivery alone does not grant an environment
 writer or establish runtime acceptance.
 
-### The deploy chain receiver, the Client publication and their E2E gate hold (#226, #338, #344)
+### The deploy chain receiver, the Client publication and their E2E gate job (#226, #338, #344)
 
 A `deploy-runtime` run accepts two context inputs that no other operation takes
 except `publish-client`: `delivery_trigger` (choice
@@ -283,12 +283,12 @@ The `deploy` job re-hashes that tree, assumes `beta-client-publish-role` under a
 read-only session, resolves the live interface and refuses a mismatch before the
 first write. Nothing is written before both proofs pass.
 
-After a successful `deploy-runtime` or `publish-client`, `e2e-hold` dispatches the
+After a successful `deploy-runtime` or `publish-client`, `e2e-gate` dispatches the
 E2E gate run. It declares no `environment`, holds no `id-token` and no AWS
 permission, keeps `contents: read`, and mints exactly one App installation token
 narrowed to `AnyWear-E2E` with `actions: write` only; the same token reads the
 dispatched run back. For `delivery_trigger=deploy` or `publish` the job is the
-hold: its final step reads the dispatched run to a terminal state, so this run — and
+gate: its final step reads the dispatched run to a terminal state, so this run — and
 with it `anywear-infra-runtime` — stays alive for the gate run instead of releasing
 the environment to the next writer, and it records exactly one `passed`, `failed` or
 `unobserved` outcome in the step summary and the job output. `unobserved` means no
@@ -313,7 +313,7 @@ not a duplicate to suppress. The `anywear-infra-runtime` concurrency group
 holder instead of replacing it, and no pre-dispatch listing of the target's active
 runs is read. The dispatch step records exactly one receipt — `created` once the
 POST returned a parsable response, `not_submitted` when the POST was refused, or
-`acceptance_unknown` when it may have been accepted before it broke — so the hold
+`acceptance_unknown` when it may have been accepted before it broke — so the gate job
 can tell a dispatch that never happened from one whose run it cannot name. The
 dispatch calls the workflow-dispatch REST endpoint with
 `return_run_details: true` through `gh api` (`gh workflow run` does not expose the
@@ -802,14 +802,14 @@ require the dispatching run's HTTPS URL, and a non-empty value is accepted only 
 a run an app identity created. Only a `full` run is the gate verdict, so neither a
 `smoke` dispatch nor a re-run of a failed gate run recovers the tuple.
 
-A run whose job list cannot be read is not an `unobserved` hold: the run's own
+A run whose job list cannot be read is not an `unobserved` gate outcome: the run's own
 conclusion stands and the outcome line says `failed job(s): none named (the job
 list could not be read: …)` on a `::warning`, so an unread job list never invents a
 verdict or hides one.
 
 The escape from a stuck hold — or from a refused admission — is to cancel the
 **gate** run, never the deployment run. Cancelling the gate run makes the observed
-run terminal, so the hold records `failed` and ends at once, and it empties the
+run terminal, so the gate job records `failed` and ends at once, and it empties the
 admission check immediately. Cancelling the deployment run releases
 `anywear-infra-runtime` but leaves the child gate run running against a tuple
 nobody is holding.
@@ -852,13 +852,14 @@ operation/input scope — `full` requires a 40-hex Service commit, only `full` a
 either expected commit or the agent triple `expected_agent_commit`,
 `expected_agent_image_digest` and `agent_url`, given together or not at all — with
 no token. A `full` dispatched without that triple renders `agent=-` in the run
-name's third segment and asserts no pair. `hold` mints exactly one App installation
+name's third segment and asserts no pair. `e2e-gate` mints exactly one App installation
 token narrowed to `AnyWear-E2E` with `actions: write` only, dispatches
 `beta-e2e.yml`, and records exactly one `passed`, `failed` or `unobserved` line in
 the step summary and the `outcome` job output, using the same 55-minute ceiling and
-recorder as the deploy chain's hold. The job name `hold` is fixed: the E2E
-repository's admission read keys on the writer pair `mutate.yml` → `e2e-hold`
-and `schedule.yml` → `hold`, so renaming it hides this writer from the gate run it
+recorder as the deploy chain's gate job. The job name `e2e-gate` is fixed: the E2E
+repository's admission read keys on the writer pair `mutate.yml` → `e2e-gate`
+and `schedule.yml` → `e2e-gate` (during the #491 transition it accepts both the old
+job names and `e2e-gate`), so renaming it hides this writer from the gate run it
 starts. The entry declares no `environment`, no `id-token` and no AWS credential, and
 creates no record of its own. The trigger names are E2E's own contract: the schedule
 event carries no inputs, so the workflow names `reconcile`, and the E2E
@@ -1579,16 +1580,16 @@ never fails on a merely-settling service, and the `Beta state:` summary line sta
 each service's verdict and counts. A stopped Beta (no Runtime stack) prints no
 `ecs` block and reads no ECS.
 
-**A deploy that needed a retry still owes its `full` gate.** `e2e-hold` runs
+**A deploy that needed a retry still owes its `full` gate.** `e2e-gate` runs
 only after a successful `deploy`, so a `deploy-runtime` run that changed
 `AnyWearRuntimeStack-beta` and then failed dispatched no gate run: the
 Service commit still owes a `full`. The failed run's summary states that in one
 line, with both remedies:
 
 - **Re-run all jobs of the failed run.** This keeps `delivery_trigger=deploy`, so
-  the hold dispatches `full · deploy-gate · service=<commit> agent=<agent commit>`.
+  the gate job dispatches `full · deploy-gate · service=<commit> agent=<agent commit>`.
   Re-run **all** jobs, not
-  only the failed jobs: `e2e-hold` is `skipped` in the failed attempt, so a
+  only the failed jobs: `e2e-gate` is `skipped` in the failed attempt, so a
   failed-jobs-only re-run never runs it and records no gate verdict. The retry needs no
   change-set rename: the CDK deploy step deletes a previous attempt's same-named
   change set before creating its own, and because the release is already live the

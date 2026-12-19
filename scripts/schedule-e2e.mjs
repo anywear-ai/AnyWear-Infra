@@ -18,7 +18,7 @@ import { dispatchRun } from './e2e-dispatch.mjs';
 // nightly window needs no inputs at all.
 //
 // `validate` is the credential-free preflight: it proves reviewed main, the open
-// stage switch and the operation/input scope before the hold job can mint a token.
+// stage switch and the operation/input scope before the gate job can mint a token.
 
 /** The scheduled entry's operation menu. A value outside it is refused. */
 export const SCHEDULE_OPERATIONS = Object.freeze(['reconcile', 'smoke', 'full']);
@@ -66,7 +66,7 @@ export function validateScheduleEntry(env = process.env) {
   const suppliedAgentValues = agentValues.filter(([, value]) => value !== '');
   // #416: one member given whole or not at all. A partial triple would name an agent
   // revision without the endpoint or the image the gate compares, so it is refused
-  // here, before the hold job can mint a token.
+  // here, before the gate job can mint a token.
   if (suppliedAgentValues.length > 0 && suppliedAgentValues.length < agentValues.length) {
     const missing = agentValues.filter(([, value]) => value === '').map(([name]) => name);
     throw new Error(`The agent inputs are accepted together only; missing ${missing.join(', ')}`);

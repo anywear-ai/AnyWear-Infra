@@ -25,7 +25,7 @@ export { E2E_REPOSITORY };
 // second exported definition across `lib/contracts.mjs` and `scripts/`.
 export { RUN_READ_ATTEMPTS, RUN_READ_WAIT_MS, runReadWaits } from './lib/created-run-read.mjs';
 
-// The deploy chain's gate hop and hold (#226, #338). After `deploy`
+// The deploy chain's gate dispatch and observation (#226, #338). After `deploy`
 // succeeded for `deploy-runtime`, this dispatches the E2E `beta-e2e.yml`
 // gate run that judges the tuple the deployment left live. For
 // `delivery_trigger=deploy` the job then reads that run to a terminal state: the
@@ -67,7 +67,7 @@ const GH_OPTIONS = { timeout: 60_000, maxBuffer: MAX_BUFFER };
  * dispatched run's name against these same values. A manual Runtime deployment and
  * every Client publication dispatch a `smoke` and name no member.
  *
- * The dispatch (`gatePayload`) and the hold's read-back of the run name both take
+ * The dispatch (`gatePayload`) and the gate job's read-back of the run name both take
  * the pair from here, so the expectation and the assertion cannot diverge. A value
  * that cannot be named is refused, never degraded to a Service-only expectation:
  * the automatic chain either names both revisions or dispatches nothing.
@@ -249,7 +249,7 @@ export function assertRunNamesPair({ display_title: displayTitle, run_url: runUr
   } catch (error) {
     if (!(error instanceof GateRunNameError)) throw error;
     const named = typeof displayTitle === 'string' ? displayTitle : String(displayTitle ?? '');
-    throw new GateRunRefusal(`Refusing the hold: the dispatched gate run ${runUrl} is named "${named}",`
+    throw new GateRunRefusal(`Refusing the gate: the dispatched gate run ${runUrl} is named "${named}",`
       + ` whose third segment "${error.segment}" is neither "-", a Service commit, nor`
       + ` "service=<sha> agent=<sha>"; this deployment dispatched ${dispatched}.`);
   }
@@ -259,7 +259,7 @@ export function assertRunNamesPair({ display_title: displayTitle, run_url: runUr
     : parsed.shape === 'pair' && parsed.service_commit === expected.service_commit
       && parsed.agent_commit === agentCommit;
   if (!statesThePair) {
-    throw new GateRunRefusal(`Refusing the hold: the dispatched gate run ${runUrl} is named`
+    throw new GateRunRefusal(`Refusing the gate: the dispatched gate run ${runUrl} is named`
       + ` "${thirdSegmentOf(displayTitle)}", not the pair this deployment dispatched (${dispatched}).`);
   }
   return parsed;
@@ -470,10 +470,10 @@ export async function dispatchRun({ env = process.env, run = execute, out = proc
  * itself — the only write outside `dispatchRun`'s single `finally` — and the two
  * never write together.
  *
- * #416: the hold's live-agent identity rides `AGENT_COMMIT`, which is also the
+ * #416: the gate job's live-agent identity rides `AGENT_COMMIT`, which is also the
  * `deploy-agent` artifact input's environment name, and `validateOperationInputs`
  * refuses that input on every other operation. The credential-free preflight has
- * already proved the dispatch's own operation inputs, so the hold's live read is
+ * already proved the dispatch's own operation inputs, so the gate job's live read is
  * removed from the copy validated here; `gatePayload` validates it as the
  * qualification pair, and the deploy-agent scope rule still refuses an actual
  * dispatch input at the preflight that reads it.
@@ -559,7 +559,7 @@ async function failedJobNames({ run, ghEnv, runId }) {
  * #416: when `expectedPair` is supplied, a `success` conclusion is only `passed`
  * once the run's own name states exactly that pair. A name that does not is a
  * `failed` result with `refused: true` and the refusal text, so the recorder writes
- * the refusal as the run's one outcome and the hold job turns red; the E2E run's
+ * the refusal as the run's one outcome and the gate job turns red; the E2E run's
  * own conclusion is untouched either way.
  */
 export async function observeGateRun({ env = process.env, run = execute, wait = sleep, out = process.stdout,
@@ -667,7 +667,7 @@ export function gateOutcomeLine(result) {
   if (result.refused === true) {
     return typeof result.refusal === 'string' && result.refusal !== ''
       ? result.refusal
-      : 'Refusing the hold: the dispatched gate run name does not state the pair this deployment dispatched.';
+      : 'Refusing the gate: the dispatched gate run name does not state the pair this deployment dispatched.';
   }
   const tuple = outcomeTuple(result);
   if (result.outcome === 'passed') {
@@ -711,8 +711,8 @@ export function gateOutcomeLine(result) {
  * because no verdict was formed and the step exits non-zero; the ceiling and the
  * unreadable job list are warnings on the step log, never errors, because the
  * deployment's own conclusion stands. #416: a refused pair is an error annotation
- * too — the hold turned red on a run it will not accept — and its one line is the
- * refusal text.
+ * too — the gate job turned red on a run it will not accept — and its one line is
+ * the refusal text.
  */
 export async function recordGateOutcome({ env = process.env, result, out = process.stdout } = {}) {
   const line = gateOutcomeLine(result);

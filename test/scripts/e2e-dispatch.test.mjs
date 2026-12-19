@@ -303,9 +303,9 @@ test('the dispatch arguments carry exactly the payload inputs and the verbatim k
 const gateRunName = third => `Beta E2E gate: full · deploy-gate · ${third} · by ${key}`;
 const otherService = 'e'.repeat(40);
 const otherAgent = 'f'.repeat(40);
-const pairRefusal = (segment, dispatched) => `Refusing the hold: the dispatched gate run ${createdUrl}`
+const pairRefusal = (segment, dispatched) => `Refusing the gate: the dispatched gate run ${createdUrl}`
   + ` is named "${segment}", not the pair this deployment dispatched (${dispatched}).`;
-const unknownRefusal = (title, segment, dispatched) => `Refusing the hold: the dispatched gate run ${createdUrl}`
+const unknownRefusal = (title, segment, dispatched) => `Refusing the gate: the dispatched gate run ${createdUrl}`
   + ` is named "${title}", whose third segment "${segment}" is neither "-", a Service commit,`
   + ` nor "service=<sha> agent=<sha>"; this deployment dispatched ${dispatched}.`;
 
@@ -403,7 +403,7 @@ test('an unknown-shaped name is refused with the first refusal text and the disp
   }
 });
 
-// #338: the hold. The dispatched run is read to a terminal state on a fixed
+// #338: the gate job. The dispatched run is read to a terminal state on a fixed
 // interval and never past `created_at + HOLD_CEILING_MS`; the outcome is exactly
 // `passed`, `failed` or `unobserved` — the failed jobs are named only when
 // the run is a non-success, a run that cannot be read is `unobserved` rather than a
@@ -782,7 +782,7 @@ test('the one outcome line names the run, the conclusion and the failed jobs, or
     refused: true, refusal, service_commit: serviceCommit, agent_commit: agentCommit }), refusal);
 });
 
-// #354: a hold that could not read the dispatched run records `unobserved`, and
+// #354: a gate job that could not read the dispatched run records `unobserved`, and
 // that word names the reads, the wait schedule's total and the dispatch receipt.
 test('an unobserved outcome names the reads, the waits and the receipt, never the ceiling', () => {
   const line = gateOutcomeLine({ outcome: 'unobserved', run_url: createdUrl, reads: 5,
@@ -835,7 +835,7 @@ test('the recorder writes exactly one summary line, the step outcome and the rig
     assert.equal(note.text(), `::warning::${notedLine}\n`, 'an unread job list is a warning on a known conclusion');
 
     // #416: the refusal is recorded as exactly one `failed` outcome with the
-    // `::error::` annotation, so the hold job turns red on it.
+    // `::error::` annotation, so the gate job turns red on it.
     const refusedSink = sinkOf();
     const refusal = pairRefusal(`service=${otherService} agent=${otherAgent}`,
       `service=${serviceCommit} agent=${agentCommit}`);
