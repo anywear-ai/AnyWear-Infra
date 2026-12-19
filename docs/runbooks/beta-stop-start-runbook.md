@@ -115,4 +115,4 @@ expected.
   exist until then.
 
 Stacks, gates and evidence: [Beta infrastructure runbook](https://github.com/anywear-ai/AnyWear-Infra/blob/main/docs/runbooks/beta-infrastructure.md).
-Costs: [Cost model (AWS Beta & GitHub Actions)](https://github.com/anywear-ai/AnyWear-Meta/blob/main/architecture/nfr-design/6-cost-optimization/cost-model.md).
+Costs: [Cost model (AWS Beta & GitHub Actions)](https://github.com/anywear-ai/AnyWear-Meta/blob/main/architecture/backend/nfr-design/6-cost-optimization/cost-model.md).
