@@ -36,7 +36,8 @@ holds none. Only the Egress stack's address is the Egress stack's own.
 
 There is no `environmentRunning` switch, no `BetaActive` output and no stopped
 template. Run state is one fact: whether the Runtime stack exists. Stop deletes
-Runtime then Egress; start recreates Egress then Runtime. The Runtime deploy is
+the agent stack when it exists, then Runtime then Egress; start recreates
+Egress then Runtime. The Runtime deploy is
 also the edge repair: once its stack is terminal it compares the Platform stack's
 `ApiOriginDomainName` parameter with the load-balancer name that stack published,
 and when they differ it sets that parameter before it reads `/health`, so the
@@ -45,6 +46,14 @@ start's own `deploy-runtime` run ends with the public `/health` answering.
 `restore-release` requires Runtime to exist ("start first"). A Platform mutation still
 reads Runtime terminal first (one writer), and a missing Runtime is the stopped
 state rather than an inactive variant to maintain.
+
+Since #415 Beta also has a fourth disposable stack, `AnyWearAgentRuntimeStack-beta`, the
+AnyWear-Agent chat service slice. Its lifetime is nested inside the Runtime stack's:
+`stop-runtime` deletes it before the Runtime stack when it exists and refuses a non-terminal one
+without deleting anything, `delete-egress` refuses while it exists, and `deploy-agent` is the only
+operation that creates it. The two-step start (`deploy-egress`, then `deploy-runtime`) does not
+recreate it; the [Beta stop and start runbook](beta-stop-start-runbook.md#the-anywear-agent-stack)
+has the `deploy-agent` dispatch.
 
 ## Step C: the release slice left this repository (historical, pre-#195)
 
