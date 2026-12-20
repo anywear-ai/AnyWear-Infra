@@ -1,10 +1,10 @@
 # Beta Stop and Start
 
-Stop deletes two stacks; start recreates them in reverse order. Everything runs through
+Stop deletes the disposable stacks; start recreates the Egress and Runtime stacks in reverse order. Everything runs through
 `AnyWear-Infra`'s `mutate.yml` — no console clicks, no local CDK. Starting Beta needs the
 owner's explicit go-ahead; stopping does not.
 
-This procedure is the **extended-idle** case, not Beta's normal state. Beta normally runs with `AnyWearEgressStack-beta` and `AnyWearRuntimeStack-beta` in place; stop is for a long idle period, and finishing start restores every resource to that normal state, in order (egress, then runtime).
+This procedure is the **extended-idle** case, not Beta's normal state. Beta normally runs with `AnyWearEgressStack-beta` and `AnyWearRuntimeStack-beta` in place, and with `AnyWearAgentRuntimeStack-beta` when the AnyWear-Agent slice is deployed; stop is for a long idle period, and finishing start restores the Egress and Runtime stacks in order (egress, then runtime). A start does not recreate the agent stack — see [The AnyWear-Agent stack](#the-anywear-agent-stack) for its own dispatch.
 
 ## Stop (~8 min)
 
@@ -14,6 +14,12 @@ gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main \
 # wait for green, then
 gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main -f operation=delete-egress
 ```
+
+`stop-runtime` also reads and deletes `AnyWearAgentRuntimeStack-beta` when it exists, before the
+Runtime stack — its `AgentTargetGroupArn` points at a Runtime-owned target group, so the Runtime
+stack has to outlive it. A non-terminal agent or Runtime stack is a refusal that deletes nothing.
+`delete-egress` refuses while the agent stack exists, so the stop order is the agent stack, then
+Runtime, then Egress — the two dispatches above already do that.
 
 `delete-egress` deletes the Egress stack, and the stack's EIP is released with it: the
 stopped state keeps no idle allocation, and nothing has to be carried to the next start.
@@ -67,6 +73,36 @@ and reads as `reader-failed` with the `CONNECT_TIMEOUT` line in its task log; an
 before #257 (including that one) exits 3 for every read failure and reads as `reader-failed` with
 the code printed.
 
+### The AnyWear-Agent stack
+
+`AnyWearAgentRuntimeStack-beta` is the AnyWear-Agent chat service slice (#415). It is not one of
+the two start dispatches: `stop-runtime` deletes it before the Runtime stack when it exists, and a
+start (`deploy-egress`, then `deploy-runtime`) does not recreate it. To bring it back after a
+start, run `deploy-agent` with the agent artifact identity the last green `deploy-agent` run
+deployed (its step log prints `AGENT_ARTIFACT_TAG`, `AGENT_COMMIT` and `SERVICE_COMMIT`):
+
+```sh
+AGENT_ARTIFACT_TAG="agent-artifacts-<agent commit>"
+AGENT_COMMIT="<agent commit>"
+AGENT_SERVICE_COMMIT="<the Service commit the sealed agent artifact was built against>"
+
+# after deploy-egress and deploy-runtime are green — deploy-agent reads the live Runtime stack
+gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main \
+  -f operation=deploy-agent \
+  -f agent_artifact_tag="$AGENT_ARTIFACT_TAG" -f agent_commit="$AGENT_COMMIT" \
+  -f service_commit="$AGENT_SERVICE_COMMIT"
+```
+
+`deploy-agent` is manual-only: leave `service_artifact_tag` empty and use the default
+`delivery_trigger=manual` with no `dispatched_by`. `service_commit` is the Service provenance the
+sealed agent artifact was built against (`agent-image.json`'s `service_source.service_commit`) —
+not necessarily the live Service commit. The live pair is checked before any mutation: the
+artifact's `service_contract.api_commit` must equal the `api` gitlink the live Service commit
+pins, and its `service_contract.client_version` must not be below the live `/health` floor. The
+operation requires `AnyWearEgressStack-beta` and `AnyWearRuntimeStack-beta` terminal — the refusal
+names the order: `deploy-egress`, then `deploy-runtime`, then `deploy-agent`. Its inputs and
+refusal reasons are in the [Beta infrastructure runbook](beta-infrastructure.md#entry-points).
+
 ## Optional: the daily E2E reconcile
 
 While Beta is stopped the 03:17 UTC reconcile fails (it reads `/health` first). Nothing
@@ -84,6 +120,7 @@ gh workflow enable  reconcile-schedule.yml -R anywear-ai/AnyWear-E2E   # after a
 | --- | --- | --- | --- |
 | `curl -s -o /dev/null -w '%{http_code}' https://d1pfqujqt29n11.cloudfront.net/health` | 200 | 502 while a start's `deploy-runtime` runs, or after its edge repair failed | 502 |
 | `AnyWearRuntimeStack-beta` status | `CREATE_COMPLETE` or `UPDATE_COMPLETE` | `CREATE_COMPLETE` or `UPDATE_COMPLETE`, and its `ApiLoadBalancerDnsName` differs from the distribution's origin | does not exist |
+| `AnyWearAgentRuntimeStack-beta` status | `CREATE_COMPLETE` or `UPDATE_COMPLETE` when the AnyWear-Agent slice is deployed; absent otherwise | not part of a start — `deploy-agent` creates it | does not exist |
 | `aws ec2 describe-addresses --region ap-east-1` count | three | one after `deploy-egress` and before the load balancer exists | zero |
 
 A 502 alone is not `Stopped`: read the Runtime stack's existence with it. That repair needs the
@@ -102,11 +139,14 @@ they are not orphans and never need a manual release — a green stop leaves zer
 after a green stop, that one is a leftover worth investigating; anything seen while Beta runs is
 expected.
 
-## Two things that bite
+## Three things that bite
 
 - The runtime dispatch repoints the distribution's origin itself; do not insert a
   `deploy-platform` between the two dispatches, and do not read a 502 during the run as a
   failure of the start.
+- A start does not recreate the agent stack: after the two dispatches Beta has Egress and Runtime
+  only, and `deploy-agent` is the separate dispatch that brings `AnyWearAgentRuntimeStack-beta`
+  back (see [The AnyWear-Agent stack](#the-anywear-agent-stack)).
 - Stop releases every address. `delete-egress` releases the Egress stack's own allocation and
   `stop-runtime` releases the load balancer's two, so a stopped Beta leaves nothing behind to
   bill, to clean up or to carry between runs, and the next start allocates a new outbound
