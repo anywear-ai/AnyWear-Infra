@@ -230,7 +230,7 @@ export const RECOVERY_A_CANDIDATE = Object.freeze({
   family: 'migrate',
   automatic: false,
   dispatch: null,
-  // Fixed by AnyWear-Service PR #218 (head 4eaf35b86e9d7a607ad4a598d78feed7cee45261):
+  // Fixed by AnyWear-Service PR #218 (head 359d28039bf8a730098be1490329a3de9378c350):
   // the Service-owned CLI, no argv. It reads the two confirmation variables as
   // environment and acquires the existing Service migration advisory lock itself.
   service_command: Object.freeze(['node', 'dist/reverse-0041.js']),
@@ -405,7 +405,7 @@ export async function runCheckpointSetupCandidate({
 // ---------------------------------------------------------------------------
 // Recovery-A (reverse 0041) candidate.
 //
-// Service PR #218 (head 4eaf35b86e9d7a607ad4a598d78feed7cee45261) fixes the
+// Service PR #218 (head 359d28039bf8a730098be1490329a3de9378c350) fixes the
 // interface this candidate consumes: the Service-owned `node dist/reverse-0041.js`
 // one-shot, environment RECOVERY_A_SNAPSHOT_IDENTIFIER and
 // RECOVERY_A_MAINTENANCE_WINDOW_ID, stdout containing only canonical JSON lines —
