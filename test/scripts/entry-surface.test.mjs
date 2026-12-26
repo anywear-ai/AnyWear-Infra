@@ -49,10 +49,9 @@ test('[c2] the workflow directory is exactly the four Beta entries plus the call
   const betaEntries = files.filter(file => file === 'check.yml' || dispatchSurfaces.includes(file));
   assert.deepEqual(betaEntries, ['check.yml', 'mutate.yml', 'runtime.yml', 'schedule.yml']);
 
-  // `check.yml` is the automatic entry: PR, main pushes and the merge queue's serial
-  // re-test, no dispatch surface.
-  assert.deepEqual(Object.keys(workflows['check.yml'].on).sort(), ['merge_group', 'pull_request', 'push']);
-  assert.deepEqual(workflows['check.yml'].on.push, { branches: ['main'] });
+  // `check.yml` is the automatic entry: PR and the merge queue's serial re-test,
+  // no post-merge push and no dispatch surface.
+  assert.deepEqual(Object.keys(workflows['check.yml'].on).sort(), ['merge_group', 'pull_request']);
   assert.equal(Object.hasOwn(workflows['check.yml'].on, 'workflow_dispatch'), false);
 
   // `production.yml` stays callable-only and is not an entry.

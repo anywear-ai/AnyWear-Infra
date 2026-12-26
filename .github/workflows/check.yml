@@ -1,8 +1,6 @@
 name: Infra source checks
 on:
   pull_request:
-  push:
-    branches: [main]
   # The merge queue's serial re-test on the queue's temporary branch.
   merge_group:
     branches: [main]
