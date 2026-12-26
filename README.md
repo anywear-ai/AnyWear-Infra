@@ -218,7 +218,11 @@ operation). After proving the candidate boundary, writer quiescence, the snapsho
 and the exact schema-35/42 journal baseline, it registers one
 `beta-anywear-migrate` one-shot running the Service command
 `node dist/reverse-0041.js` under the existing migration task role and lock, then
-verifies the committed schema-34/41 postconditions. See [the Beta
+verifies the committed schema-34/41 postconditions. A Service
+`reverse_0041_indeterminate` / `committed:true` result (post-commit read-back
+failed) is reported distinctly as an indeterminate committed outcome — the
+database may be schema 34 — and is never automatically re-run; operator review is
+required. See [the Beta
 runbook](docs/runbooks/beta-infrastructure.md#manual-reverse-0041-recovery-and-artifact-quarantine-554).
 The strict schema-asset loader quarantines any asset carrying the retired 0041
 migration for every reader, so a schema-35 artifact cannot be redeployed through

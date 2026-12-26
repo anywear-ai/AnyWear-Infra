@@ -38,6 +38,21 @@ export const REVERSE_0041_JOURNAL_BEFORE = 42;
 export const REVERSE_0041_JOURNAL_AFTER = 41;
 export const REVERSE_0041_BASELINE_TAIL = '0040_weather_snapshot_cache_leases';
 
+/**
+ * The Service command's post-commit read-back failure outcome: the transaction
+ * was committed (or may have been) and the database may now be schema 34 even
+ * though the one-shot exited non-zero. This is never a pre-commit refusal and
+ * must never be re-run automatically; only operator review decides the next step.
+ */
+export class Reverse0041IndeterminateError extends Error {
+  constructor(message, options = {}) {
+    super(message, options);
+    this.name = 'Reverse0041IndeterminateError';
+    this.indeterminate = true;
+    this.committed = true;
+  }
+}
+
 // Stack names are module-local: the shared exported constants live with the
 // other operation modules and `lib/contracts.mjs` (one definition per shared
 // constant; the entry-manifest check enforces it).
@@ -350,12 +365,33 @@ function reverse0041LogMessages(events, label) {
 }
 
 /**
- * Read the launched reverse one-shot's own CloudWatch stream and require exactly
- * one completed record. A refused record, an ambiguous count, a malformed line or
- * a record naming different attestations/artifact fails the run; a failure never
- * turns into a success merely because the process exit was zero.
+ * Parse the three Service result record classes out of one log scan. Unrelated
+ * pino lines are ignored; a line that looks like a result record but is not valid
+ * JSON fails closed rather than being skipped.
  */
-export async function readReverse0041ResultLog(io, task, definition, expected) {
+export function parseReverse0041Messages(messages) {
+  const completed = [];
+  const refused = [];
+  const indeterminate = [];
+  for (const message of messages) {
+    if (!/"event"\s*:\s*"reverse_0041_(?:completed|refused|indeterminate)"/.test(message)) continue;
+    let value;
+    try { value = parseJson(message); }
+    catch { throw new Error('reverse-0041 result log line is malformed'); }
+    if (value?.event === 'reverse_0041_completed') completed.push(value);
+    else if (value?.event === 'reverse_0041_refused') refused.push(value);
+    else if (value?.event === 'reverse_0041_indeterminate') indeterminate.push(value);
+  }
+  return { completed, refused, indeterminate };
+}
+
+/**
+ * Read and validate the authenticated stopped task's own log stream and return
+ * every parsed result record class. Two complete matching scans are required
+ * after task cessation; an empty stream returns empty arrays only after the
+ * bounded ingestion budget.
+ */
+export async function readReverse0041TerminalEvidence(io, task, definition) {
   const taskId = task?.taskArn?.match(/^arn:aws:ecs:ap-east-1:650880818323:task\/beta-anywear\/([a-f0-9]{32})$/)?.[1];
   const container = definition?.containerDefinitions?.find(item => item.name === 'OneShot');
   const options = container?.logConfiguration?.options;
@@ -385,24 +421,11 @@ export async function readReverse0041ResultLog(io, task, definition, expected) {
       if (seen.has(next) || page === 15) throw new Error('reverse-0041 result log pagination did not complete');
       seen.add(next); token = next;
     }
-    const completed = [];
-    for (const message of messages) {
-      if (!/"event"\s*:\s*"reverse_0041_(?:completed|refused)"/.test(message)) continue;
-      let value;
-      try { value = parseJson(message); }
-      catch { throw new Error('reverse-0041 result log line is malformed'); }
-      if (value?.event === 'reverse_0041_refused') {
-        throw new Error(`reverse-0041 was refused by the Service command (gate ${value.gate ?? 'unstated'}): ${value.message ?? 'no message'}`);
-      }
-      if (value?.event === 'reverse_0041_completed') completed.push(value);
-    }
-    if (completed.length > 1) {
-      throw new Error(`reverse-0041 requires exactly one completed result record; observed ${completed.length}`);
-    }
-    if (completed.length === 1) {
-      validateReverse0041Completed(completed[0], expected);
-      const current = canonicalJson(completed[0]);
-      if (previous === current) return completed[0];
+    const evidence = parseReverse0041Messages(messages);
+    const present = evidence.completed.length + evidence.refused.length + evidence.indeterminate.length > 0;
+    if (present) {
+      const current = canonicalJson(evidence);
+      if (previous === current) return evidence;
       if (previous !== undefined) throw new Error('reverse-0041 result log evidence changed during readback');
       previous = current;
     } else {
@@ -412,7 +435,72 @@ export async function readReverse0041ResultLog(io, task, definition, expected) {
     }
     if (attempt < 4) await io.sleep(2000);
   }
+  return { completed: [], refused: [], indeterminate: [] };
+}
+
+/**
+ * Read the launched reverse one-shot's own CloudWatch stream and require exactly
+ * one completed record. A refused record, an ambiguous count, a malformed line or
+ * a record naming different attestations/artifact fails the run; a failure never
+ * turns into a success merely because the process exit was zero.
+ */
+export async function readReverse0041ResultLog(io, task, definition, expected) {
+  const evidence = await readReverse0041TerminalEvidence(io, task, definition);
+  if (evidence.refused.length > 0) {
+    const record = evidence.refused[0];
+    throw new Error(`reverse-0041 was refused by the Service command (gate ${record?.gate ?? 'unstated'}): ${record?.message ?? 'no message'}`);
+  }
+  if (evidence.indeterminate.length > 0) {
+    throw new Reverse0041IndeterminateError('reverse-0041 reported an indeterminate post-commit outcome (committed:true); the database may be schema 34 and operator review is required');
+  }
+  if (evidence.completed.length > 1) {
+    throw new Error(`reverse-0041 requires exactly one completed result record; observed ${evidence.completed.length}`);
+  }
+  if (evidence.completed.length === 1) {
+    validateReverse0041Completed(evidence.completed[0], expected);
+    return evidence.completed[0];
+  }
   throw new Error('reverse-0041 completed result evidence is unavailable');
+}
+
+/**
+ * Classify a non-zero one-shot exit from the stopped task's own log stream.
+ *
+ * `reverse_0041_indeterminate` with `committed:true` means the Service failed its
+ * post-commit read-back: the database may now be schema 34 and must not be called
+ * unchanged. `reverse_0041_refused` is the pre-commit refusal (transaction rolled
+ * back). Anything else (no identity, unreadable log, unrelated task) returns null
+ * so the caller keeps the launch failure it already had.
+ */
+export async function readReverse0041FailureOutcome(io, error) {
+  const taskArn = error?.taskArn;
+  const definitionArn = error?.taskDefinitionArn;
+  if (typeof taskArn !== 'string' || typeof definitionArn !== 'string') return null;
+  const task = (await io.aws(['ecs', 'describe-tasks', '--cluster', 'beta-anywear',
+    '--tasks', taskArn]))?.tasks?.[0];
+  const definition = (await io.aws(['ecs', 'describe-task-definition',
+    '--task-definition', definitionArn]))?.taskDefinition;
+  if (!task || !definition || task.taskArn !== taskArn) return null;
+  let evidence;
+  try { evidence = await readReverse0041TerminalEvidence(io, task, definition); }
+  catch { return null; }
+  if (evidence.indeterminate.length > 0) {
+    if (evidence.indeterminate.length !== 1) {
+      throw new Error('reverse-0041 requires exactly one indeterminate result record');
+    }
+    const record = evidence.indeterminate[0];
+    if (record?.committed !== true) {
+      throw new Error('reverse-0041 indeterminate record does not state committed:true');
+    }
+    return { kind: 'indeterminate', record };
+  }
+  if (evidence.refused.length > 0) {
+    if (evidence.refused.length !== 1) {
+      throw new Error('reverse-0041 requires exactly one refused result record');
+    }
+    return { kind: 'refused', record: evidence.refused[0] };
+  }
+  return null;
 }
 
 /**
@@ -431,6 +519,7 @@ export async function runReverse0041({
   io, env, release, candidateAsset,
   readSchema = readReverse0041AppliedSchema,
   readResult = readReverse0041ResultLog,
+  readFailure = readReverse0041FailureOutcome,
 } = {}) {
   const inputs = reverse0041Inputs(env);
   if (!inputs) throw new Error('reverse-0041 requires its explicit operator attestations');
@@ -457,7 +546,34 @@ export async function runReverse0041({
     + `Launching the single Service reverse one-shot under migration lock ${REVERSE_0041_MIGRATION_LOCK_KEY}.\n`);
   let landed = false;
   try {
-    const launched = await io.oneShot('migrate', revision, REVERSE_0041_ACTION);
+    let launched;
+    try {
+      launched = await io.oneShot('migrate', revision, REVERSE_0041_ACTION);
+    } catch (error) {
+      // A non-zero exit is normally a pre-commit refusal (the Service transaction
+      // rolled back and the database is unchanged), but the Service's post-commit
+      // read-back failure is an indeterminate committed outcome. Classify it from
+      // the stopped task's own log before deciding what this run may claim.
+      let outcome = null;
+      try { outcome = await readFailure(io, error); }
+      catch { outcome = null; }
+      if (outcome?.kind === 'indeterminate') {
+        const line = 'reverse-0041 indeterminate: the Service command reported committed:true after the one-shot '
+          + `exited non-zero, so the database may now be schema ${REVERSE_0041_TO_SCHEMA} even though this run failed; `
+          + 'do not automatically re-run. Operator review is required before any further action. '
+          + `maintenance window ${inputs.maintenance_window_id}; snapshot ${inputs.snapshot_identifier}; `
+          + `candidate ${release.releaseTag}@${release.serviceCommit}.`;
+        process.stderr.write(`${line}\n`);
+        if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, `${line}\n`);
+        throw new Reverse0041IndeterminateError(line, { cause: error });
+      }
+      if (outcome?.kind === 'refused') {
+        const record = outcome.record ?? {};
+        throw new Error(`reverse-0041 was refused by the Service command before commit (gate ${record.gate ?? 'unstated'}): `
+          + `${record.message ?? 'no message'}; the transaction rolled back and the database stayed schema ${REVERSE_0041_FROM_SCHEMA}`, { cause: error });
+      }
+      throw error;
+    }
     landed = true;
     const completed = await readResult(io, launched?.task, launched?.definition, expected);
     validateReverse0041Completed(completed, expected);

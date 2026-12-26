@@ -1109,7 +1109,16 @@ What the operation proves before any database change, in order:
    `anywear-service` from 35 to 34 (require 1), verifies its postconditions and
    commits once. Any refusal or mismatch exits non-zero with a
    `reverse_0041_refused` record naming the gate and rolls the whole transaction
-   back — the database stays schema 35 and unchanged.
+   back — the database stays schema 35 and unchanged. The Service command's exit
+   contract is: exit 0 only after the commit and its postcondition read-back
+   (final stdout JSON `reverse_0041_completed` / `REVERSE_0041_OK`); exit 1 with
+   `reverse_0041_refused` for a pre-commit refusal; and – if the commit succeeded
+   but the Service's post-commit read-back failed – a non-zero exit with
+   `reverse_0041_indeterminate` and `committed:true`. That last case is **not** a
+   refusal: the database may already be schema 34. Infra reports it as an
+   "indeterminate committed outcome", fails the run, writes one distinct summary
+   line, and must not automatically re-run; operator review decides the next
+   action.
 6. **Postconditions.** Exit 0 is accepted only together with exactly one
    `reverse_0041_completed` record naming this run's window, snapshot, candidate
    commit and image digest. A second read-only `schema-journal` probe must show

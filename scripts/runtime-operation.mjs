@@ -405,7 +405,16 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
         const stderr = String(error.stderr ?? '');
         if (stdout) process.stdout.write(stdout);
         if (stderr) process.stderr.write(stderr);
-        throw new Error('One-shot execution failed; preserve task resources and inspect redacted run evidence');
+        const failure = new Error('One-shot execution failed; preserve task resources and inspect redacted run evidence');
+        // Issue #554: the Service reverse command can exit non-zero after commit
+        // (`reverse_0041_indeterminate`, committed:true). The launcher printed the
+        // task identity before it exited, so keep that identity on the thrown error
+        // for the reverse-0041 caller to read the stopped task's own log outcome.
+        const taskArns = [...new Set([...stdout.matchAll(/^Task ARN: (arn:aws:ecs:[^\s]+)$/gm)].map(match => match[1]))];
+        const definitionArns = [...new Set([...stdout.matchAll(/^Task definition: (arn:aws:ecs:[^\s]+)$/gm)].map(match => match[1]))];
+        if (taskArns.length === 1) failure.taskArn = taskArns[0];
+        if (definitionArns.length === 1) failure.taskDefinitionArn = definitionArns[0];
+        throw failure;
       }
       // Preserve the launch's own output first: the identity, exit-code and digest
       // checks below can still throw, and a failed launch must name its task.

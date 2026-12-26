@@ -8,8 +8,10 @@ import path from 'node:path';
 import {
   REVERSE_0041_ACTION, REVERSE_0041_COMMAND, REVERSE_0041_JOURNAL_ROW_ID,
   REVERSE_0041_RETIRED_MIGRATION, REVERSE_0041_SNAPSHOT_ENV, REVERSE_0041_WINDOW_ENV,
+  Reverse0041IndeterminateError,
   assertReverse0041BaselineRecord, assertReverse0041Quiescence, assertReverse0041RecoveredRecord,
-  readReverse0041ResultLog, reverse0041Inputs, runReverse0041, validateReverse0041Completed,
+  parseReverse0041Messages, readReverse0041FailureOutcome, readReverse0041ResultLog,
+  reverse0041Inputs, runReverse0041, validateReverse0041Completed,
   verifyReverse0041Snapshot,
 } from '../../scripts/lib/reverse-0041.mjs';
 import { validateSchemaAsset, validateReverse0041CandidateSchemaAsset } from '../../scripts/lib/schema-asset.mjs';
@@ -466,6 +468,57 @@ test('the Service success record must name this run and the exact 35→34 journa
     reverseDefinition(['node', 'dist/migrate.js']), expectedOutcome), /task\/log destination is unproven/);
   await assert.rejects(readReverse0041ResultLog(resultLogIo(['{"event":"reverse_0041_completed"']), reverseTask(),
     reverseDefinition(), expectedOutcome), /result log line is malformed/);
+  // The post-commit read-back failure outcome is distinct and names committed:true.
+  const indeterminateMessage = JSON.stringify({ event: 'reverse_0041_indeterminate', code: 'REVERSE_0041_INDETERMINATE',
+    committed: true, gate: 'post_commit_read_back', message: 'post-commit read-back failed' });
+  await assert.rejects(readReverse0041ResultLog(resultLogIo([indeterminateMessage]), reverseTask(),
+    reverseDefinition(), expectedOutcome), (error) => {
+    assert.ok(error instanceof Reverse0041IndeterminateError);
+    assert.equal(error.committed, true);
+    assert.match(error.message, /indeterminate post-commit outcome/);
+    return true;
+  });
+  const parsed = parseReverse0041Messages([completedMessage, refusedMessage, indeterminateMessage, 'pino line']);
+  assert.equal(parsed.completed.length, 1);
+  assert.equal(parsed.refused.length, 1);
+  assert.equal(parsed.indeterminate.length, 1);
+});
+
+function failureLogIo(messages) {
+  const calls = [];
+  const io = {
+    async aws(args) {
+      calls.push([...args]);
+      if (args[0] === 'ecs' && args[1] === 'describe-tasks') return { tasks: [reverseTask()] };
+      if (args[0] === 'ecs' && args[1] === 'describe-task-definition') return { taskDefinition: reverseDefinition() };
+      if (args[0] === 'logs' && args[1] === 'get-log-events') {
+        if (args.includes('--next-token')) return { events: [], nextForwardToken: 'forward-1' };
+        return { events: messages.map(message => ({ message })), nextForwardToken: 'forward-1' };
+      }
+      throw new Error(`unexpected AWS call ${args.join(' ')}`);
+    },
+    async sleep() {},
+  };
+  return { io, calls };
+}
+
+test('a failed one-shot is classified from its own task log: indeterminate is not a refusal', async () => {
+  const launchError = Object.assign(new Error('One-shot execution failed'), { taskArn, taskDefinitionArn: definitionArn });
+  const indeterminate = JSON.stringify({ event: 'reverse_0041_indeterminate', committed: true,
+    gate: 'post_commit_read_back', message: 'post-commit read-back failed' });
+  const refused = JSON.stringify({ event: 'reverse_0041_refused', gate: 'service_actions_rows', message: 'nonzero service_actions rows' });
+  const { io } = failureLogIo([indeterminate]);
+  assert.deepEqual(await readReverse0041FailureOutcome(io, launchError),
+    { kind: 'indeterminate', record: JSON.parse(indeterminate) });
+  const refusedIo = failureLogIo([refused]).io;
+  assert.deepEqual(await readReverse0041FailureOutcome(refusedIo, launchError),
+    { kind: 'refused', record: JSON.parse(refused) });
+  // No identity, no matching outcome or a non-matching task leaves the caller's
+  // original launch failure alone.
+  assert.equal(await readReverse0041FailureOutcome(failureLogIo([indeterminate]).io, new Error('no identity')), null);
+  assert.equal(await readReverse0041FailureOutcome(failureLogIo(['unrelated line']).io, launchError), null);
+  await assert.rejects(readReverse0041FailureOutcome(failureLogIo([JSON.stringify({
+    event: 'reverse_0041_indeterminate', committed: false })]).io, launchError), /does not state committed:true/);
 });
 
 test('one-shot admission and session policy carry only the reverse and verify vectors', () => {
@@ -597,4 +650,57 @@ test('a non-zero Service one-shot exit is a failed run and reads no postconditio
     readResult: async () => { throw new Error('the failed task must not be read as a success record'); } }),
   /One-shot execution failed/);
   assert.equal(postReads, 1, 'only the pre-launch baseline read ran; no postcondition read followed a failed one-shot');
+});
+
+test('an indeterminate committed outcome is distinct, never re-run and requires operator review', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'reverse-0041-indeterminate-'));
+  try {
+    const summary = path.join(dir, 'summary.md');
+    const io = orchestrationIo();
+    let launches = 0;
+    io.io.oneShot = async () => {
+      launches += 1;
+      throw Object.assign(new Error('One-shot execution failed; preserve task resources and inspect redacted run evidence'),
+        { taskArn, taskDefinitionArn: definitionArn });
+    };
+    let postReads = 0;
+    await assert.rejects(runReverse0041({
+      io: io.io, env: reverseEnv({ GITHUB_STEP_SUMMARY: summary }), release, candidateAsset: candidateAsset(),
+      readSchema: async () => { postReads++; return baselineRecord(); },
+      readResult: async () => { throw new Error('no success record may be read after a non-zero exit'); },
+      readFailure: async (receivedIo, error) => {
+        assert.equal(receivedIo, io.io);
+        assert.equal(error.taskArn, taskArn);
+        return { kind: 'indeterminate', record: { event: 'reverse_0041_indeterminate', committed: true } };
+      },
+    }), (error) => {
+      assert.ok(error instanceof Reverse0041IndeterminateError);
+      assert.equal(error.committed, true);
+      assert.match(error.message, /may now be schema 34/);
+      assert.match(error.message, /do not automatically re-run/i);
+      return true;
+    });
+    assert.equal(launches, 1, 'an indeterminate outcome is never automatically re-run');
+    assert.equal(postReads, 1, 'no postcondition read is attempted for an indeterminate outcome');
+    const text = await readFile(summary, 'utf8');
+    assert.match(text, /reverse-0041 indeterminate/);
+    assert.match(text, /may now be schema 34/);
+    assert.match(text, /do not automatically re-run/i);
+
+    // A pre-commit refusal classification names the Service gate and states the
+    // rolled-back schema-35 state; it is not the indeterminate message.
+    const refused = orchestrationIo();
+    refused.io.oneShot = async () => {
+      throw Object.assign(new Error('One-shot execution failed; preserve task resources and inspect redacted run evidence'),
+        { taskArn, taskDefinitionArn: definitionArn });
+    };
+    await assert.rejects(runReverse0041({
+      io: refused.io, env: reverseEnv(), release, candidateAsset: candidateAsset(),
+      readSchema: async () => baselineRecord(),
+      readResult: async () => { throw new Error('no success record'); },
+      readFailure: async () => ({ kind: 'refused', record: { gate: 'service_actions_rows', message: 'nonzero rows' } }),
+    }), /gate service_actions_rows.*database stayed schema 35/);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
 });
