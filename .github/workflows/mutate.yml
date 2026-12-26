@@ -8,10 +8,10 @@ on:
     inputs:
       operation:
         type: choice
-        options: [deploy-foundation, deploy-billing, deploy-platform, deploy-egress, delete-egress, deploy-runtime, stop-runtime, deploy-agent, restore-release, migrate, admission-status, add-testers, set-testers, rearm-object-deletion, publish-client]
+        options: [deploy-foundation, deploy-billing, deploy-platform, deploy-egress, delete-egress, deploy-runtime, stop-runtime, deploy-agent, restore-release, migrate, reverse-0041, admission-status, add-testers, set-testers, rearm-object-deletion, publish-client]
         required: true
       service_artifact_tag:
-        description: Sealed Service artifact tag; required by deploy-platform, deploy-runtime, restore-release and migrate only
+        description: Sealed Service artifact tag; required by deploy-platform, deploy-runtime, restore-release, migrate and reverse-0041 only
         type: string
         default: ''
       service_commit:
@@ -85,6 +85,20 @@ on:
         description: The manifest's lease_generation for rearm-object-deletion only; a positive integer, empty otherwise
         type: string
         default: ''
+      # Issue #554: the manual, one-shot reverse of the delivered Service schema 35
+      # (0041_service_actions). Both attestations belong to reverse-0041 alone; the
+      # per-operation scope is enforced in the credential-free preflight. The
+      # snapshot identifier is verified against RDS before the one-shot; the
+      # maintenance-window id is the operator's recorded authorization for the
+      # single writer window and travels to the Service command.
+      reverse_0041_snapshot_identifier:
+        description: Aurora cluster snapshot identifier taken in the schema-35 state before any DDL, for reverse-0041 only; empty on every other operation
+        type: string
+        default: ''
+      reverse_0041_maintenance_window_id:
+        description: Recorded identifier of the single authorized maintenance window for reverse-0041 only; required there, empty on every other operation
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -138,6 +152,8 @@ env:
   TESTER_EMAILS: ${{ inputs.tester_emails }}
   OBJECT_DELETION_MANIFEST_ID: ${{ inputs.object_deletion_manifest_id }}
   OBJECT_DELETION_EXPECTED_GENERATION: ${{ inputs.object_deletion_expected_generation }}
+  REVERSE_0041_SNAPSHOT_IDENTIFIER: ${{ inputs.reverse_0041_snapshot_identifier }}
+  REVERSE_0041_MAINTENANCE_WINDOW_ID: ${{ inputs.reverse_0041_maintenance_window_id }}
   INFRA_RETENTION_PROTECTION: ${{ inputs.retention_protection }}
   GH_TELEMETRY: disabled
 jobs:
@@ -333,7 +349,7 @@ jobs:
           GH_TOKEN: ${{ steps.admission.outputs.token }}
         run: node scripts/e2e-admission.mjs
       - name: Download the Service release bytes that travelled from verify
-        if: env.INFRA_OPERATION == 'deploy-platform' || env.INFRA_OPERATION == 'restore-release' || env.INFRA_OPERATION == 'deploy-runtime' || env.INFRA_OPERATION == 'migrate'
+        if: env.INFRA_OPERATION == 'deploy-platform' || env.INFRA_OPERATION == 'restore-release' || env.INFRA_OPERATION == 'deploy-runtime' || env.INFRA_OPERATION == 'migrate' || env.INFRA_OPERATION == 'reverse-0041'
         uses: actions/download-artifact@v4
         with:
           name: service-release-bytes-${{ github.run_id }}-${{ github.run_attempt }}

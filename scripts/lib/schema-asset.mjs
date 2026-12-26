@@ -25,6 +25,30 @@ export const SCHEMA_JOURNAL_DIALECT = 'postgresql';
 // The deployment-path read is bounded to the same 256 rows the live read uses.
 export const SCHEMA_MAX_MIGRATIONS = 256;
 export const SCHEMA_MIGRATION_TAG = /^\d{4}_[a-z0-9_]+$/;
+// Issue #554: the delivered schema-35 release added this one Drizzle migration.
+// The approved recovery removes its applied row/table/columns and returns the
+// Service to schema 34/journal 41. A schema asset that still carries this
+// migration (or its exact SQL hash under another name) is quarantined: loading
+// it for a deploy or migrate operation refuses before any credential is
+// requested, so the automatic repair paths cannot re-apply 0041 against the
+// recovered baseline. The immutable schema-35 artifacts stay evidence and are
+// never edited; this is a reader-side refusal only.
+export const QUARANTINED_SERVICE_SCHEMA_MIGRATIONS = Object.freeze([
+  Object.freeze({
+    id: '0041_service_actions',
+    sha256: 'bdc11b106d3bf3b09e0ecce32d4c4f3d984a30c7eadcc31a1789f8a75cb48765',
+  }),
+]);
+// The one Service schema boundary the manual `reverse-0041` operation accepts:
+// the no-DDL candidate with constants 34/34, the whole 41-entry journal and the
+// 0040 baseline tail. It never accepts the delivered 35/42 artifact.
+export const REVERSE_0041_CANDIDATE_SCHEMA = Object.freeze({
+  current_version: 34,
+  minimum_version: 34,
+  minimum_migration_count: 41,
+  journal_length: 41,
+  last_migration_id: '0040_weather_snapshot_cache_leases',
+});
 
 const SCHEMA_ASSET_FIELDS = Object.freeze(['schema_version', 'record_type', 'current_version',
   'minimum_version', 'minimum_migration_count', 'journal', 'migrations']);
@@ -104,6 +128,16 @@ function validateSchemaAssetIdentity(asset, identity) {
     }
     matches(migration.sha256, HASH, `${owner} schema migration SQL hash`);
   }
+  if (owner === 'service') {
+    for (const migration of asset.migrations) {
+      const quarantined = QUARANTINED_SERVICE_SCHEMA_MIGRATIONS.find(candidate =>
+        candidate.id === migration.id || candidate.sha256 === migration.sha256);
+      if (quarantined) {
+        throw new Error(`Service schema migration ${quarantined.id} is quarantined after reverse-0041: `
+          + 'only a schema-34/journal-41 no-DDL Service release may be deployed or migrated');
+      }
+    }
+  }
   return asset;
 }
 
@@ -115,6 +149,34 @@ export function validateSchemaAsset(asset) {
 /** Strictly validate one `agent-schema.json` asset and return it unchanged. */
 export function validateAgentSchemaAsset(asset) {
   return validateSchemaAssetIdentity(asset, AGENT_SCHEMA_IDENTITY);
+}
+
+/**
+ * Validate the one Service schema boundary `reverse-0041` may run.
+ *
+ * It must be the sealed no-DDL candidate: current and minimum version 34, the
+ * whole 41-entry journal present as the minimum, and the baseline tail
+ * `0040_weather_snapshot_cache_leases`. The generic validator has already
+ * quarantined any asset that carries the retired 0041 migration, and the strict
+ * equality below prevents a narrower/older or different-tail artifact from
+ * being called the recovery candidate.
+ */
+export function validateReverse0041CandidateSchemaAsset(asset) {
+  validateSchemaAsset(asset);
+  const expected = REVERSE_0041_CANDIDATE_SCHEMA;
+  const tail = asset.migrations[asset.migrations.length - 1];
+  if (asset.current_version !== expected.current_version
+    || asset.minimum_version !== expected.minimum_version
+    || asset.minimum_migration_count !== expected.minimum_migration_count
+    || asset.migrations.length !== expected.journal_length
+    || asset.journal.entries.length !== expected.journal_length
+    || tail?.id !== expected.last_migration_id) {
+    throw new Error('reverse-0041 requires the sealed schema-34/journal-41 no-DDL Service candidate '
+      + `ending at ${expected.last_migration_id}; observed current ${asset.current_version}, `
+      + `minimum ${asset.minimum_version}, minimum migration count ${asset.minimum_migration_count}, `
+      + `journal length ${asset.migrations.length}, tail ${tail?.id ?? 'missing'}`);
+  }
+  return asset;
 }
 
 /**

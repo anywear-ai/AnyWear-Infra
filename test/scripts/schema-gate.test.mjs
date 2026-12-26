@@ -1125,11 +1125,11 @@ test('the Beta runbook records the schema carry-forward and the non-reader actio
     return lines.slice(start, end).join('\n');
   };
 
-  // Entry points: after retiring the run diagnostic the mutate menu is fifteen
-  // operations in the prose census and in the row's dispatch list.
-  assert.match(markdown, /the fifteen mutation\s+operations/);
-  assert.equal(/the sixteen mutation\s+operations/.test(markdown), false,
-    'the stale sixteen-operation census is gone');
+  // Entry points: after #554 adds the manual reverse-0041 repair the mutate menu
+  // is sixteen operations in the prose census and in the row's dispatch list.
+  assert.match(markdown, /the sixteen mutation\s+operations/);
+  assert.equal(/the fifteen mutation\s+operations/.test(markdown), false,
+    'the stale fifteen-operation census is gone');
   const mutateRow = lines.find((line) => line.startsWith('| [mutate.yml]'));
   assert.ok(mutateRow, 'the mutate.yml entry row');
   assert.ok(mutateRow.includes('`deploy-agent`'), 'the mutate.yml row lists deploy-agent');

@@ -200,7 +200,7 @@ identities. This source map alone is not runtime proof or authorization to deplo
 ## Entry points
 
 Infra exposes four entries and three manual dispatch surfaces. `check.yml` is
-automatic; `runtime.yml` (`state`), `mutate.yml` (the fifteen mutation
+automatic; `runtime.yml` (`state`), `mutate.yml` (the sixteen mutation
 operations) and `schedule.yml` (the scheduled E2E gate entry) are the only
 manual dispatch surfaces; `production.yml` is
 `workflow_call`-only and not an entry. The manual entries use exact reviewed
@@ -209,9 +209,9 @@ main, the `beta` environment and shared non-cancelling queue
 nothing in flight cancelled). Their local composites split verification from
 execution: [verify-operation](../../.github/actions/verify-operation/action.yml)
 rejects cross-family operations, validates the reviewed Service artifact identity
-for the four operations that take one, and reads that release and its tag ref over
+for the five operations that take one, and reads that release and its tag ref over
 REST and downloads only the operation's consumed files (three stage-base files, or
-only `service-schema.json` for `deploy-runtime` and `migrate`) before App
+only `service-schema.json` for `deploy-runtime`, `migrate` and `reverse-0041`) before App
 credentials;
 [deploy-operation](../../.github/actions/deploy-operation/action.yml) proves the
 travelled release bytes against the published digests and strictly loads the schema
@@ -228,11 +228,11 @@ gates.
 | --- | --- | --- |
 | [check.yml](../../.github/workflows/check.yml) | none (`pull_request` / `merge_group`) | Source checks only; no dispatch surface |
 | [runtime.yml](../../.github/workflows/runtime.yml) | `state` | `state`: CFN and SSM read-only session, no tasks/PassRole/deploy role or schema assertion, works with the switch closed, publishes no artifact |
-| [mutate.yml](../../.github/workflows/mutate.yml) | `deploy-foundation`, `deploy-billing`, `deploy-platform`, `deploy-egress`, `delete-egress`, `deploy-runtime`, `stop-runtime`, `deploy-agent`, `restore-release`, `migrate`, `admission-status`, `add-testers`, `set-testers`, `rearm-object-deletion`, `publish-client` | Chain: `preflight` (no credentials) → `verify` (read-only release token only, and a separate read-only `AnyWear-Client` token for `publish-client`; publishes the Service bytes as `service-release-bytes-<run_id>-<run_attempt>` with the published digests as its `release_assets` output, or the verified Client tree as `client-publish-bytes-<run_id>-<run_attempt>` with its digest as `client_bundle_digest`) → `deploy` (the only job holding an AWS credential; the read-only `AnyWear-E2E` admission check runs after checkout and `npm ci`, before the release-byte download and the mutating composite, and refuses before any AWS credential request; `prove-release-bytes` then runs first inside that composite, which `publish-client` skips) → `e2e-gate` (`deploy-runtime` and `publish-client` only, after `deploy` succeeded: no environment, no `id-token`, no AWS permission, one write-scoped `AnyWear-E2E` App token, which also reads the dispatched run back; for `delivery_trigger=deploy` or `publish` it dispatches the E2E gate run and observes it to a terminal state under a 55-minute ceiling, recording exactly one `passed`, `failed` or `unobserved` outcome (`unobserved` means the dispatched run could not be read, so no verdict was formed and the gate job fails), while `manual` dispatches a `smoke` and ends). No separate observation or record job. `delivery_trigger`/`dispatched_by` are accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client` (`publish`/`manual`); retention protection is accepted but only varies for `deploy-*`/`restore-release`; stack-specific deployment and selected verification tasks |
+| [mutate.yml](../../.github/workflows/mutate.yml) | `deploy-foundation`, `deploy-billing`, `deploy-platform`, `deploy-egress`, `delete-egress`, `deploy-runtime`, `stop-runtime`, `deploy-agent`, `restore-release`, `migrate`, `reverse-0041`, `admission-status`, `add-testers`, `set-testers`, `rearm-object-deletion`, `publish-client` | Chain: `preflight` (no credentials) → `verify` (read-only release token only, and a separate read-only `AnyWear-Client` token for `publish-client`; publishes the Service bytes as `service-release-bytes-<run_id>-<run_attempt>` with the published digests as its `release_assets` output, or the verified Client tree as `client-publish-bytes-<run_id>-<run_attempt>` with its digest as `client_bundle_digest`) → `deploy` (the only job holding an AWS credential; the read-only `AnyWear-E2E` admission check runs after checkout and `npm ci`, before the release-byte download and the mutating composite, and refuses before any AWS credential request; `prove-release-bytes` then runs first inside that composite, which `publish-client` skips) → `e2e-gate` (`deploy-runtime` and `publish-client` only, after `deploy` succeeded: no environment, no `id-token`, no AWS permission, one write-scoped `AnyWear-E2E` App token, which also reads the dispatched run back; for `delivery_trigger=deploy` or `publish` it dispatches the E2E gate run and observes it to a terminal state under a 55-minute ceiling, recording exactly one `passed`, `failed` or `unobserved` outcome (`unobserved` means the dispatched run could not be read, so no verdict was formed and the gate job fails), while `manual` dispatches a `smoke` and ends). No separate observation or record job. `delivery_trigger`/`dispatched_by` are accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client` (`publish`/`manual`); retention protection is accepted but only varies for `deploy-*`/`restore-release`; `reverse-0041` is manual-only with the two attestations described under [Manual reverse-0041 recovery](#manual-reverse-0041-recovery-and-artifact-quarantine-554); stack-specific deployment and selected verification tasks |
 | [schedule.yml](../../.github/workflows/schedule.yml) | `reconcile`, `smoke`, `full` (daily `17 3 * * *`, plus dispatch) | The scheduled entry: `preflight` proves reviewed main, the stage switch and the operation/input scope with no credential, and `e2e-gate` mints the same `AnyWear-E2E` `actions: write` App token, dispatches `beta-e2e.yml` (`reconcile` as `trigger=scheduled`, `smoke` as `deploy-smoke`, `full` as `release-gate` with `expected_service_commit`, any `expected_client_commit` and the optional agent triple `expected_agent_commit`, `expected_agent_image_digest` and `agent_url`, given together) and observes the created run with the deploy chain's 55-minute ceiling and recorder. No `environment`, no `id-token`, no AWS credential, no admission read of its own |
 | [production.yml](../../.github/workflows/production.yml) | none (`workflow_call` only) | Future Production scaffold; source-disabled pre-AWS blocker; not an entry |
 
-`deploy-platform`, `deploy-runtime`, `restore-release` and `migrate` require the
+`deploy-platform`, `deploy-runtime`, `restore-release`, `migrate` and `reverse-0041` require the
 reviewed Service release tag and source commit; `publish-client` requires the
 reviewed Client run id, run attempt and `dist/bundle-manifest.json` digest; every
 other operation rejects them.
@@ -268,7 +268,7 @@ except `publish-client`: `delivery_trigger` (choice
 with its run URL, and a human sends the `manual` default with no
 URL. No value names the release chain: a version tag asserts the sealed artifact
 and changes nothing in Beta, so the chain has no dispatch value and a tag-shaped
-dispatch is rejected at the dispatch layer before a run exists. The other thirteen
+dispatch is rejected at the dispatch layer before a run exists. The other fourteen
 operations refuse a trigger that names an entry event. `release_version` does not exist: no tag reaches Infra, so the input has no
 producer and no tag-to-commit proof runs here.
 
@@ -691,12 +691,15 @@ load balancer's DNS name. The load balancer is `internet-facing`, so reachabilit
 not the obstacle — admission is. Its security group admits port 80 only from
 CloudFront's origin-facing prefix list (`pl-14b2577d`), and a private-subnet task
 reaches it through the NAT gateway, whose address is not on that list, so the
-connection is dropped before any listener runs. All three listener rules also require
+connection is dropped before any listener runs. Both listener rules also require
 the `X-AnyWear-Origin-Verify` header that only the distribution injects, and the
 default rule answers a fixed `403 {"error":"forbidden_origin"}`. In priority order,
-the verified-origin rules send `/chat/actions` and `/chat/actions/*` to the Service
-API target group, the remaining `/chat` and `/chat/*` routes to the Agent target
-group, and every other path to the Service API target group. Calling the load
+the verified-origin Agent chat rule (priority 2) sends every `/chat` and `/chat/*`
+path — `/chat/health`, threads, replies and the retired `/chat/actions*` paths
+included — to the Agent target group, and the catch-all verified-origin Service
+rule (priority 3) sends every other path to the Service API target group. Issue
+#554 removed the temporary priority-1 `/chat/actions` → Service rule; priority 1
+stays unused so the deletion does not race a priority ELB still holds. Calling the load
 balancer directly would cost a Runtime-stack ingress rule plus that shared header in
 the agent's task environment; the published base costs the public edge instead —
 NAT and CloudFront before the load balancer — and adds no rule, no secret and no
@@ -1018,7 +1021,7 @@ For state-only observation dispatch `runtime.yml`; it takes no value and works
 with the stage switch closed. For mutation select `mutate.yml` and its operation,
 adding identity/retention only for `deploy-*`/`restore-release`, tester payload
 only for `add-testers`/`set-testers`, and the artifact identity only for
-`deploy-platform`, `deploy-runtime`, `restore-release` and `migrate`. There is no
+`deploy-platform`, `deploy-runtime`, `restore-release`, `migrate` and `reverse-0041`. There is no
 admission-mode input. A hand-dispatched `deploy-runtime` leaves both context
 inputs at their defaults (`delivery_trigger=manual`, empty `dispatched_by`): the
 `deploy` value and its run URL belong to the Service deploy chain, and no value
@@ -1031,6 +1034,114 @@ through `runtime.yml` remains the way to document live state outside a deploymen
 run, and it changes nothing. Initial role bootstrap uses the
 [Foundation-only procedure](cutover-and-recovery.md#foundation-only-bootstrap),
 because no sealed Service artifact is needed to create the artifact publisher role.
+
+### Manual reverse-0041 recovery and artifact quarantine (#554)
+
+The delivered schema-35 Service change added the `0041_service_actions` table and
+its two child columns. Returning Beta's Service database to the pre-#554
+schema-34/journal-41 baseline is a **separate, manual, one-shot** operation named
+`reverse-0041` on `mutate.yml`. It is candidate code only until freshly reviewed:
+the issue-local [recovery plan in #554](https://github.com/anywear-ai/AnyWear/issues/554#issuecomment-8088208369)
+requires fresh independent review, the user's exact-diff approval and the named
+Service and Infra operators' approval before any dispatch. No deploy, normal
+migration or automatic chain calls it, and this runbook's description is not
+authorization to execute it. There is no raw operator SQL or `psql` path.
+
+Dispatch shape — both attestations are required for `reverse-0041` and refused on
+every other operation; leave `delivery_trigger` at its `manual` default and
+`dispatched_by` empty:
+
+- `operation=reverse-0041`
+- `service_artifact_tag` and `service_commit` — the sealed **schema-34/journal-41
+  no-DDL Service candidate**, not the delivered schema-35 release;
+- `reverse_0041_maintenance_window_id` — the operator's recorded identifier of the
+  single authorized maintenance window;
+- `reverse_0041_snapshot_identifier` — the pre-change Aurora cluster snapshot
+  taken in the schema-35 state and retained until the new tuple is qualified and
+  the owner releases it.
+
+What the operation proves before any database change, in order:
+
+1. **Inputs and candidate boundary.** Missing, malformed or misplaced
+   attestations refuse in `preflight` before any job holds a token or OIDC
+   identity. `verify` downloads only the candidate's `service-schema.json`; the
+   strict loader must see `current_version=34`, `minimum_version=34`,
+   `minimum_migration_count=41`, a contiguous 41-entry journal ending
+   `0040_weather_snapshot_cache_leases`, and no retired 0041 entry.
+   `prove-release-bytes` re-validates the same candidate boundary before the
+   credential step.
+2. **Writer quiescence (one writer).** The Platform and Egress stacks must be
+   terminal (the one-shot needs Egress for its image pull). Runtime and Agent may
+   be absent, or, when present, both must be terminal and every service
+   (`beta-anywear-api`, `beta-anywear-worker`, `beta-anywear-agent`) must report
+   desired/running/pending `0/0/0`; no task may be RUNNING in the
+   `beta-anywear` cluster. The `anywear-infra-runtime` queue serializes Infra
+   mutations; the operator still confirms the single authorized maintenance
+   window, that no other writer is queued, and that the Service deploy chain and
+   automatic delivery are paused.
+3. **Snapshot attestation.** RDS `describe-db-clusters` resolves the Beta Aurora
+   cluster from the Platform stack's `DatabaseHost` output;
+   `describe-db-cluster-snapshots` must resolve the named snapshot to exactly one
+   `available`, manual or automated, `aurora-postgresql` cluster snapshot of that
+   cluster, created no later than this run. Its identifier, creation time and
+   cluster are printed in the step log.
+4. **Live baseline proof.** A read-only `schema-journal` verify one-shot from the
+   candidate image must report application schema 35 and exactly 42 applied rows,
+   the final row being exactly id 430 / tag `0041_service_actions` / hash
+   `bdc11b106d3bf3b09e0ecce32d4c4f3d984a30c7eadcc31a1789f8a75cb48765` /
+   created_at `1798250761347`, with only that one 0041 row, all 41 prior rows
+   tagged, and local journal length 41. The Service command additionally re-checks
+   the full baseline hash/timestamp prefix, the catalog inventory, the zero-row
+   gates (`service_actions` rows = 0, non-null `outfit_generations.service_action_id`
+   = 0, non-null `async_tasks.service_action_id` = 0, and
+   `async_tasks.task_type='wardrobe_add'` = 0), `pg_depend` for unexpected
+   dependencies, and the non-action row counts/digests inside its transaction.
+5. **One Service one-shot.** The existing `beta-anywear-migrate` task family,
+   existing migration task role and existing one-shot execution role register
+   exactly `["node","dist/reverse-0041.js"]` with no argv or payload. The task
+   receives its existing migrate environment plus the two attestations as
+   `REVERSE_0041_MAINTENANCE_WINDOW_ID` and `REVERSE_0041_SNAPSHOT_IDENTIFIER`.
+   The reviewed Service command is the only actor in the database: one
+   transaction holding `MIGRATION_LOCK_KEY=2031001` re-reads the preconditions,
+   explicitly drops the two child FKs, the two unique indexes and the two child
+   columns and then `service_actions` **without `CASCADE`**, deletes exactly
+   journal row 430 (require 1), sets `application_schema_versions` for
+   `anywear-service` from 35 to 34 (require 1), verifies its postconditions and
+   commits once. Any refusal or mismatch exits non-zero with a
+   `reverse_0041_refused` record naming the gate and rolls the whole transaction
+   back — the database stays schema 35 and unchanged.
+6. **Postconditions.** Exit 0 is accepted only together with exactly one
+   `reverse_0041_completed` record naming this run's window, snapshot, candidate
+   commit and image digest. A second read-only `schema-journal` probe must show
+   application schema 34, exactly 41 applied rows identical to the verified
+   pre-change first 41 rows, the `0040_weather_snapshot_cache_leases` tail, local
+   journal length 41 and no row 430/0041 hash. A failure after the Service
+   one-shot exited 0 fails the run and writes one "database changed" summary line;
+   nothing reports success.
+
+The one new permission in source is `rds:DescribeDBClusterSnapshots`, a read-only
+action added to the existing region-conditioned runtime-role statement that
+already holds `rds:DescribeDBClusters`. It is source-only until a separately
+authorized `deploy-platform` applies it; until then the authorization preflight
+refuses `reverse-0041`. No new task family, task role, execution role, write
+action or wildcard is added; the STS session stays the existing per-operation
+restricted runtime session.
+
+**Artifact quarantine.** After recovery the live database is schema 34/journal
+41. The strict schema-asset loader now refuses any `service-schema.json` carrying
+the retired `0041_service_actions` migration (by tag or by its SQL hash) before
+any credential — for `deploy-runtime`, `migrate`, `reverse-0041` and every other
+reader. Do not redeploy a schema-35 artifact after recovery, do not restore its
+image as a shortcut, and keep the old release tags, SQL, snapshots and artifacts
+immutable as evidence. The Service deploy chain and its automatic merge dispatch
+must be paused by the operator for the maintenance window and stay paused; Infra
+cannot pause another repository's workflow. After recovery only the reviewed
+schema-34 no-DDL candidate is eligible: the existing schema gate also refuses an
+older release against a newer live journal, and the new quarantine refuses the
+retired 0041 asset outright. The post-recovery order remains: recover the database
+first, then `deploy-runtime` the schema-34 no-DDL candidate, then Agent v8 with
+its own migration, then the Client gate; old Agent v7 and Client v26 are never
+started against the recovered tuple.
 
 ### Foundation service set (retired by #195)
 

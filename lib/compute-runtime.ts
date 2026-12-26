@@ -164,25 +164,22 @@ export class ComputeRuntime extends Construct {
       stringValue: this.loadBalancer.loadBalancerArn,
       description: 'The API load balancer ARN the agent stack reads for its ALB metric dimensions',
     });
-    // The API and Agent share one CloudFront-verified ALB listener. Service owns
-    // `/chat/actions` and every action subpath, while Agent owns the rest of
-    // `/chat`. ALB evaluates the lowest numeric priority first, so the specific
-    // Service action rule must sit above the broader Agent chat rule. All three
-    // rules require the same CloudFront origin-verification header, and the fixed
-    // 403 default action below is unchanged.
-    listener.addAction('ChatActionsVerifiedOrigin', {
-      priority: 1,
-      conditions: [
-        elasticloadbalancingv2.ListenerCondition.httpHeader(
-          'X-AnyWear-Origin-Verify',
-          [originHeaderValue],
-        ),
-        elasticloadbalancingv2.ListenerCondition.pathPatterns(['/chat/actions', '/chat/actions/*']),
-      ],
-      action: elasticloadbalancingv2.ListenerAction.forward([targetGroup]),
-    });
-    // The existing Agent chat rule keeps its construct id and conditions, moving
-    // below the Service action rule to priority 2.
+    // The API and Agent share one CloudFront-verified ALB listener. Every `/chat`
+    // and `/chat/*` path — including `/chat/health`, threads, replies and the
+    // retired `/chat/actions*` paths — belongs to the Agent; every other verified
+    // path keeps the catch-all Service rule. Both rules require the same
+    // CloudFront origin-verification header, and the fixed 403 default action
+    // below is unchanged.
+    //
+    // Issue #554: the temporary `/chat/actions` → Service rule is gone with the
+    // Service action schema, so there is nothing left to route above the Agent
+    // rule. The chat rule keeps its construct/logical id and its priority 2 and
+    // the catch-all Service rule keeps its priority 3. Priority 1 stays unused on
+    // purpose: renumbering these two in the same update that deletes the old
+    // priority-1 rule would let CloudFormation race a priority ELB still holds
+    // (ELB refuses a duplicate). Removing only the obsolete rule needs no
+    // dependency handoff, so the dependency chain that guarded its creation is
+    // removed too; any future renumber needs its own reviewed handoff.
     listener.addAction('CloudFrontVerifiedOrigin', {
       priority: 2,
       conditions: [
@@ -195,8 +192,8 @@ export class ComputeRuntime extends Construct {
       action: elasticloadbalancingv2.ListenerAction.forward([agentTargetGroup]),
     });
     // The existing catch-all Service rule is still last: every other verified
-    // request (no path condition) goes to the Service API target group, whose logical
-    // id and name are unchanged.
+    // request (no path condition) goes to the Service API target group, whose
+    // logical id and name are unchanged.
     listener.addAction('ServiceApiVerifiedOrigin', {
       priority: 3,
       conditions: [elasticloadbalancingv2.ListenerCondition.httpHeader(
@@ -205,15 +202,6 @@ export class ComputeRuntime extends Construct {
       )],
       action: elasticloadbalancingv2.ListenerAction.forward([targetGroup]),
     });
-    // ELB refuses a rule priority that is already in use, and CloudFormation may
-    // update independent rules concurrently. Make the handoff explicit: the
-    // fallback frees priority 2, the chat rule then frees priority 1, and only then
-    // is the new actions rule created at priority 1.
-    const chatActionsRule = listener.node.findChild('ChatActionsVerifiedOriginRule') as Construct;
-    const chatRule = listener.node.findChild('CloudFrontVerifiedOriginRule') as Construct;
-    const serviceRule = listener.node.findChild('ServiceApiVerifiedOriginRule') as Construct;
-    chatRule.node.addDependency(serviceRule);
-    chatActionsRule.node.addDependency(chatRule);
 
     const image = ecs.ContainerImage.fromRegistry(
       `${props.repository.repositoryUri}@${imageDigest.valueAsString}`,

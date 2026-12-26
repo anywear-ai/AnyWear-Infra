@@ -118,7 +118,7 @@ function listenerTarget(rules: RuntimeListenerRule[], pathname: string): string 
 }
 
 test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
-  '%s routes /chat/actions to Service above the Agent chat rule',
+  '%s sends every /chat path, including /chat/actions, to Agent with no Service action rule',
   (name, variant) => {
     const { template } = synthesize(variant);
     const rules = runtimeListenerRules(template);
@@ -127,15 +127,26 @@ test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
     expect(rules.map(({ priority, targetGroup, pathPatterns, conditionFields }) => ({
       priority, targetGroup, pathPatterns, conditionFields,
     }))).toEqual([
-      { priority: 1, targetGroup: service, pathPatterns: ['/chat/actions', '/chat/actions/*'],
-        conditionFields: ['http-header', 'path-pattern'] },
       { priority: 2, targetGroup: agent, pathPatterns: ['/chat', '/chat/*'],
         conditionFields: ['http-header', 'path-pattern'] },
       { priority: 3, targetGroup: service, pathPatterns: undefined, conditionFields: ['http-header'] },
     ]);
+    // Issue #554 removed the temporary Service-owned `/chat/actions` rule. No
+    // listener rule may carry that path condition, and only the catch-all Service
+    // rule may target the Service API target group.
+    expect(rules.some((rule) => rule.logicalId.includes('ChatActionsVerifiedOrigin'))).toBe(false);
+    expect(rules.every((rule) => !(rule.pathPatterns ?? []).some((pattern) => pattern.includes('/chat/actions'))))
+      .toBe(true);
+    expect(rules.filter((rule) => rule.targetGroup === service).map((rule) => rule.pathPatterns))
+      .toEqual([undefined]);
+    // Priorities stay the ones the previous handoff assigned (chat 2, catch-all
+    // 3). Priority 1 is unused because deleting the old rule must not race a
+    // renumber against a priority ELB still holds.
+    expect(rules.map((rule) => rule.priority)).toEqual([2, 3]);
+    expect(new Set(rules.map((rule) => rule.priority)).size).toBe(rules.length);
 
     // The verified-origin condition is the same CloudFormation secret header on
-    // all three rules; requests without it match no rule and keep the default 403.
+    // both rules; requests without it match no rule and keep the default 403.
     const expectedOriginHeader = `{{resolve:secretsmanager:arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/${variant.stage}/cloudfront_origin_header:SecretString:::}}`;
     expect(new Set(rules.map((rule) => rule.originHeaderValue))).toEqual(new Set([expectedOriginHeader]));
     const listener = Object.values(template.Resources as Record<string, any>)
@@ -149,29 +160,28 @@ test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
       Type: 'fixed-response',
     }]);
 
-    // The two existing rules keep their logical ids. CloudFormation moves the
-    // fallback first, then chat, then creates the new action rule so no update
-    // ever asks ELB for a priority already in use.
-    const [actionsRule, chatRule, serviceRule] = rules;
+    // The two surviving rules keep their logical ids and no explicit dependency
+    // remains: deleting only the obsolete rule moves no priority, so the old
+    // chain is no longer a handoff the template needs.
+    const [chatRule, serviceRule] = rules;
     expect(chatRule.logicalId).toBe('ComputeRuntimeLoadBalancerHttpListenerCloudFrontVerifiedOriginRule5CA288B3');
     expect(serviceRule.logicalId).toBe('ComputeRuntimeLoadBalancerHttpListenerServiceApiVerifiedOriginRuleFBDE0DC2');
-    expect(chatRule.dependsOn).toEqual([serviceRule.logicalId]);
-    expect(actionsRule.dependsOn).toEqual([chatRule.logicalId]);
+    expect(chatRule.dependsOn).toEqual([]);
     expect(serviceRule.dependsOn).toEqual([]);
 
     const routes: Array<[string, string]> = [
-      // Service-owned action routes: exact collection plus the seven-route family
-      // and descendants.
-      ['/chat/actions', service],
-      ['/chat/actions/', service],
-      ['/chat/actions/action-id', service],
-      ['/chat/actions/action-id/activate', service],
-      ['/chat/actions/action-id/decision', service],
-      ['/chat/actions/action-id/cancel', service],
-      ['/chat/actions/retire-conversation', service],
-      ['/chat/actions/open-summaries', service],
-      // Every other Agent chat route stays with the Agent, including near-misses
-      // that do not have the `/chat/actions/` prefix.
+      // The retired Service action paths now follow the same Agent chat rule as
+      // every other `/chat/*` route (where the new Agent answers 404).
+      ['/chat/actions', agent],
+      ['/chat/actions/', agent],
+      ['/chat/actions/action-id', agent],
+      ['/chat/actions/action-id/activate', agent],
+      ['/chat/actions/action-id/decision', agent],
+      ['/chat/actions/action-id/cancel', agent],
+      ['/chat/actions/retire-conversation', agent],
+      ['/chat/actions/open-summaries', agent],
+      // Every Agent chat route, including health, threads and replies, stays with
+      // the Agent, and near-misses outside `/chat` keep the Service catch-all.
       ['/chat', agent],
       ['/chat/', agent],
       ['/chat/health', agent],
@@ -188,6 +198,8 @@ test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
       ['/readyz', service],
       ['/wardrobe', service],
       ['/vto/generations', service],
+      ['/chatx', service],
+      ['/chat-actions', service],
     ];
     for (const [pathname, expectedTarget] of routes) {
       expect(listenerTarget(rules, pathname)).toBe(expectedTarget);

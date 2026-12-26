@@ -6,7 +6,7 @@ import { validateReleaseInput, SELECTED_RELEASE_DIRECTORY,
   assertSelectedReleaseBytes, releaseAssetsFor } from './lib/release-inputs.mjs';
 import { SERVICE_REPOSITORY } from './lib/deployment-contract.mjs';
 import { loadLocalArtifactInputs } from './local-artifact-inputs.mjs';
-import { loadSchemaAsset } from './lib/schema-asset.mjs';
+import { loadSchemaAsset, validateReverse0041CandidateSchemaAsset } from './lib/schema-asset.mjs';
 import {
   AGENT_CONSUMER_ASSETS, AGENT_SELECTED_DIRECTORY, assertAgentReleaseBytes,
   loadAgentImage, validateAgentInputs,
@@ -69,12 +69,17 @@ if (!expectedRelease) {
   if (JSON.stringify(travelled) !== JSON.stringify(expected)) {
     throw new Error(`The travelled release directory holds [${travelled.join(', ')}], not exactly [${expected.join(', ')}]`);
   }
-  if (env.INFRA_OPERATION === 'deploy-runtime' || env.INFRA_OPERATION === 'migrate') {
+  if (env.INFRA_OPERATION === 'deploy-runtime' || env.INFRA_OPERATION === 'migrate'
+    || env.INFRA_OPERATION === 'reverse-0041') {
     // The schema asset is the Runtime deploy's and the migration's only Service
     // input. Strict content validation happens here, before the restricted
     // session, so the schema-boundary gate or the task launch cannot be the first
     // consumer of an unreadable asset.
-    await loadSchemaAsset(SELECTED_RELEASE_DIRECTORY);
+    const loaded = await loadSchemaAsset(SELECTED_RELEASE_DIRECTORY);
+    // Issue #554: the manual reverse-0041 operation accepts only the sealed
+    // schema-34/journal-41 no-DDL candidate. The generic loader above already
+    // quarantines the retired 0041 migration for every reader.
+    if (env.INFRA_OPERATION === 'reverse-0041') validateReverse0041CandidateSchemaAsset(loaded.asset);
   } else {
     // The same strict loader CDK uses, so the downloaded policy bytes are proven
     // parseable before the restricted session is requested.

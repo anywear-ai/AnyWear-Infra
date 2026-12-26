@@ -64,7 +64,8 @@ test('the plan comes from the reviewed reads table and the runtime session polic
   // `deploy-runtime` runs the bake, so its plan is every reviewed read, skips aside.
   const bake = simulationRequests('runtime', operationEnvironment('deploy-runtime'), 'operation');
   assert.deepEqual(bake.map((request) => request.pair).sort(),
-    Object.keys(reads).filter((pair) => !(pair in SIMULATION_SKIPS)).sort());
+    Object.keys(reads).filter((pair) => !(pair in SIMULATION_SKIPS)
+      && (!(pair in readOperations) || readOperations[pair].includes('deploy-runtime'))).sort());
   // Every plan action is also granted by the session policy the preflight runs under,
   // for the operation that runs the bake and for one that does not.
   for (const operation of ['migrate', 'deploy-runtime']) {
@@ -146,13 +147,14 @@ test('the deploy session policy still grants the change-set read the CDK path pe
 // would leave the Platform deploy — the operation that installs them — blocked.
 test('only deploy-runtime and deploy-agent simulate and are granted the bake reads', () => {
   const operations = Object.values(workflowOperations).flat();
-  // 16 operations: #207 retired `observe` with the record it produced, #213
+  // 17 operations: #207 retired `observe` with the record it produced, #213
   // retired the admission open/close operations, #321 added the abandoned-manifest
-  // re-arm, #344 added the Client publication and #415 added `deploy-agent`
-  // (`state` plus fifteen mutate operations).
-  assert.equal(operations.length, 16);
+  // re-arm, #344 added the Client publication, #415 added `deploy-agent` and #554
+  // added the manual `reverse-0041` repair (`state` plus sixteen mutate operations).
+  assert.equal(operations.length, 17);
   const bakeReads = ['cloudwatch/get-metric-statistics', 'cloudwatch/describe-alarms', 'logs/filter-log-events'];
-  assert.deepEqual(Object.keys(readOperations).sort(), [...bakeReads].sort());
+  const reverseReads = ['rds/describe-db-cluster-snapshots', 'rds/describe-db-clusters'];
+  assert.deepEqual(Object.keys(readOperations).sort(), [...bakeReads, ...reverseReads].sort());
   const agentReads = ['cloudwatch/get-metric-statistics', 'cloudwatch/describe-alarms'];
   for (const pair of bakeReads) {
     assert.ok(pair in reads, `${pair} is a reviewed read`);
@@ -177,6 +179,14 @@ test('only deploy-runtime and deploy-agent simulate and are granted the bake rea
     if (operation === 'publish-client') {
       assert.deepEqual([...plan].sort(), ['cloudformation/describe-stacks', 'ssm/get-parameter'],
         'the publication reads the stack outputs and the two Cognito parameters');
+      continue;
+    }
+    // Issue #554: `reverse-0041` runs its own closed read set too — the
+    // quiescence/one-shot/Aurora reads only — so the universal reads do not apply.
+    if (operation === 'reverse-0041') {
+      assert.deepEqual([...plan].sort(), ['cloudformation/describe-stacks', 'ecs/describe-services',
+        'ecs/describe-task-definition', 'ecs/describe-tasks', 'ecs/list-tasks',
+        'rds/describe-db-cluster-snapshots', 'rds/describe-db-clusters']);
       continue;
     }
     // The universal reads stay in every other operation's plan.

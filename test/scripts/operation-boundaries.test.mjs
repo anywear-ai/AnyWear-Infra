@@ -27,12 +27,13 @@ test('the workflow map and family derivation cover every operation', () => {
   assert.deepEqual(Object.keys(workflowOperations).sort(), ['.github/workflows/mutate.yml', '.github/workflows/runtime.yml']);
   assert.deepEqual(workflowOperations['.github/workflows/runtime.yml'], ['state']);
   // #213: the correct post-retirement count is 12, not the 11 the issue text says;
-  // `deploy-billing` remains. #321 adds the re-arm, #344 the Client publication
-  // and #415 `deploy-agent`, so the mutate menu is fifteen operations.
+  // `deploy-billing` remains. #321 adds the re-arm, #344 the Client publication,
+  // #415 `deploy-agent` and #554 the manual `reverse-0041` repair, so the mutate
+  // menu is sixteen operations.
   assert.deepEqual(workflowOperations['.github/workflows/mutate.yml'], ['deploy-foundation', 'deploy-billing', 'deploy-platform',
-    'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'deploy-agent', 'restore-release', 'migrate',
+    'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'deploy-agent', 'restore-release', 'migrate', 'reverse-0041',
     'admission-status', 'add-testers', 'set-testers', 'rearm-object-deletion', 'publish-client']);
-  assert.equal(workflowOperations['.github/workflows/mutate.yml'].length, 15);
+  assert.equal(workflowOperations['.github/workflows/mutate.yml'].length, 16);
   assert.ok(!workflowOperations['.github/workflows/mutate.yml'].includes('deploy-workload'));
   for (const operation of Object.values(workflowOperations).flat()) {
     const boundary = operationBoundary(env(operation));
@@ -469,7 +470,13 @@ test('the deploy-agent runtime session passes the agent task and execution roles
 // `deploy-runtime` still does.
 test('the runtime read set is scoped to the operation that performs the read', () => {
   const bakeReads = ['cloudwatch/get-metric-statistics', 'cloudwatch/describe-alarms', 'logs/filter-log-events'];
-  assert.deepEqual(Object.keys(readOperations).sort(), [...bakeReads].sort());
+  const reverseReads = ['rds/describe-db-clusters', 'rds/describe-db-cluster-snapshots'];
+  assert.deepEqual(Object.keys(readOperations).sort(), [...bakeReads, ...reverseReads].sort());
+  for (const pair of reverseReads) {
+    assert.deepEqual(readOperations[pair], ['reverse-0041']);
+    assert.equal(operationReads(env('migrate')).includes(pair), false, `${pair} is reverse-0041 only`);
+    assert.equal(operationReads(env('reverse-0041')).includes(pair), true, `${pair} is reverse-0041's Aurora read`);
+  }
   // Issue #415: `deploy-agent` runs its own bake and reads the two CloudWatch
   // families; `logs/filter-log-events` stays the Service worker bake's read alone.
   for (const pair of bakeReads) {

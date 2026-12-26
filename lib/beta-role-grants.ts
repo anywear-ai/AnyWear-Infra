@@ -325,7 +325,13 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
     actions: ['ecr:DescribeImages'], resources: [p.agentRepository.repositoryArn],
   }));
   runtime.addToPrincipalPolicy(new iam.PolicyStatement({
-    actions: ['rds:DescribeDBClusters', 'rds:DescribeEvents', 'cloudwatch:GetMetricStatistics'],
+    // Issue #554: `reverse-0041` verifies the operator's Aurora cluster snapshot
+    // attestation before launching the one-shot. `rds:DescribeDBClusters` is the
+    // already-granted read the operation uses to resolve the Beta cluster from
+    // the Platform DatabaseHost output; the snapshot read is the one additional
+    // read-only action, region-conditioned the same way. It is source-only until
+    // a separately authorized `deploy-platform` applies it.
+    actions: ['rds:DescribeDBClusters', 'rds:DescribeDBClusterSnapshots', 'rds:DescribeEvents', 'cloudwatch:GetMetricStatistics'],
     resources: ['*'], conditions: regional,
   }));
   oneShots(e2e, ['artifact-verify'], [

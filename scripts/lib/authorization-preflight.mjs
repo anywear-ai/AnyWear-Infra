@@ -76,6 +76,11 @@ export const READ_RESOURCES = Object.freeze({
     .map((name) => arn('cloudwatch', `alarm:${name}`))),
   'logs/filter-log-events': Object.freeze(['/anywear/beta/worker', '/anywear/beta/worker:*']
     .map((name) => arn('logs', `log-group:${name}`))),
+  // Issue #554: only the manual reverse-0041 operation performs these two Aurora
+  // reads. Both actions are region-conditioned on `*` in the runtime role's
+  // identity policy, so `*` is the resource form the simulator evaluates.
+  'rds/describe-db-clusters': Object.freeze(['*']),
+  'rds/describe-db-cluster-snapshots': Object.freeze(['*']),
 });
 
 // Reads that are not simulated, each with the reason. A new reviewed read must be

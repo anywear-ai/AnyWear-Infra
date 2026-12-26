@@ -27,8 +27,9 @@ const bash = process.env.BASH
 
 const BLOCK_START = 'environment="$(jq -n';
 const BLOCK_END = /^\s*end'\)"\s*$/;
-// `jq -n`, nineteen `--arg name value` triples, and the program.
-const ARG_COUNT = 1 + (19 * 3) + 1;
+// `jq -n`, twenty-one `--arg name value` triples (the two Issue #554 reverse-0041
+// attestations were added to the original nineteen), and the program.
+const ARG_COUNT = 1 + (21 * 3) + 1;
 
 function environmentBlock() {
   const lines = readFileSync(scriptPath, 'utf8').split('\n');
@@ -62,7 +63,7 @@ vto_dlq_url=https://sqs.example/vtodlq
 tagging_dlq_url=https://sqs.example/tagd
 service_commit=0123456789abcdef0123456789abcdef01234567
 image_digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-verify_api_url=
+verify_api_url="\${VERIFY_API_URL:-}"
 role="$ROLE"
 agent_db_secret_arn=arn:aws:secretsmanager:ap-east-1:650880818323:secret:agent-AbCdEf
 master_secret_arn=arn:aws:secretsmanager:ap-east-1:650880818323:secret:master-AbCdEf
@@ -98,7 +99,7 @@ for (const role of ['verify', 'agent-bootstrap']) {
       assert.equal(args.length, ARG_COUNT,
         `${role}: the jq invocation lost or gained arguments; got ${args.length}`);
       assert.equal(args[0], '-n');
-      assert.equal(args.filter((argument) => argument === '--arg').length, 19);
+      assert.equal(args.filter((argument) => argument === '--arg').length, 21);
 
       const program = args[args.length - 1];
       assert.match(program, /^if \(\$role \| startswith\("agent-"\)\) then/);
@@ -114,3 +115,37 @@ for (const role of ['verify', 'agent-bootstrap']) {
     }
   });
 }
+
+test('the environment program carries the two reverse-0041 attestations only for the migrate reverse action', () => {
+  const block = environmentBlock();
+  const directory = mkdtempSync(join(tmpdir(), 'one-shot-environment-'));
+  try {
+    const harnessPath = join(directory, 'harness.sh');
+    writeFileSync(harnessPath, harness(block));
+    for (const [label, action, attestations] of [
+      ['ordinary migrate', '', {}],
+      ['reverse-0041', 'reverse-0041', {
+        REVERSE_0041_SNAPSHOT_IDENTIFIER: 'anywear-schema35-baseline-1',
+        REVERSE_0041_MAINTENANCE_WINDOW_ID: 'anywear-554-maintenance-1' }],
+    ]) {
+      const argsFile = join(directory, `args-${action || 'migrate'}.bin`);
+      const result = spawnSync(bash, [harnessPath], {
+        encoding: 'utf8',
+        env: { ...process.env, ROLE: 'migrate', JQ_ARGS_FILE: argsFile,
+          VERIFY_API_URL: action, ...attestations },
+      });
+      assert.equal(result.status, 0, `${label}: ${(result.stderr ?? '').trim()}`);
+      const raw = readFileSync(argsFile, 'utf8');
+      const args = raw.split('\0');
+      if (args[args.length - 1] === '') args.pop();
+      assert.equal(args.length, ARG_COUNT, label);
+      const program = args[args.length - 1];
+      assert.match(program, /\$role == "migrate" and \$api == "reverse-0041"/, label);
+      assert.match(program, /REVERSE_0041_MAINTENANCE_WINDOW_ID/, label);
+      assert.match(program, /REVERSE_0041_SNAPSHOT_IDENTIFIER/, label);
+      assert.equal(args.includes('reverse-0041'), action === 'reverse-0041', label);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

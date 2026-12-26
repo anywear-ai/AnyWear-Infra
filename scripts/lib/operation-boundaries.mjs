@@ -6,6 +6,7 @@ import { apiOriginUpdateArguments } from './runtime-deploy.mjs';
 import { REARM_COMMAND, REARM_OBJECT_DELETION, rearmCommand, rearmRequestArgument } from './object-deletion-rearm.mjs';
 import { clientInvalidationArguments, clientSyncArguments } from './client-interface.mjs';
 import { AGENT_SCHEMA_VERIFY_COMMAND } from './agent-schema-gate.mjs';
+import { REVERSE_0041_ACTION, REVERSE_0041_COMMAND, REVERSE_0041_OPERATION } from './reverse-0041.mjs';
 
 // One dispatch surface per deployable unit. `runtime.yml` hosts the read-only
 // `state` entry; every mutation shares `mutate.yml`, including since #195 the
@@ -17,7 +18,7 @@ import { AGENT_SCHEMA_VERIFY_COMMAND } from './agent-schema-gate.mjs';
 export const workflowOperations = Object.freeze({
   '.github/workflows/runtime.yml': ['state'],
   '.github/workflows/mutate.yml': ['deploy-foundation', 'deploy-billing', 'deploy-platform',
-    'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'deploy-agent', 'restore-release', 'migrate',
+    'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'deploy-agent', 'restore-release', 'migrate', 'reverse-0041',
     'admission-status', 'add-testers', 'set-testers', REARM_OBJECT_DELETION, 'publish-client'],
 });
 
@@ -49,6 +50,10 @@ export const operationFamilies = Object.freeze({
   // family of its own; its one-shot role allow-list is the lifecycle role it
   // already has.
   'rearm-object-deletion': 'beta-schema',
+  // Issue #554: the manual one-shot reverse of Service schema 35→34. It runs a
+  // single reviewed Service command under the existing migration task role and
+  // lock, so it shares the schema family like `migrate` and the re-arm repair.
+  'reverse-0041': 'beta-schema',
   // Issue #344: the Client publication is its own family because it changes no
   // stack — no CDK deploy, no change set, no one-shot task. It writes S3 and
   // CloudFront and then writes one publication record, so it cannot share the
@@ -119,6 +124,12 @@ export const reads = {
   'cloudwatch/get-metric-statistics': 'cloudwatch:GetMetricStatistics',
   'cloudwatch/describe-alarms': 'cloudwatch:DescribeAlarms',
   'logs/filter-log-events': 'logs:FilterLogEvents',
+  // Issue #554: declared by the manual reverse-0041 operation. It reads the one
+  // Aurora cluster by its Platform-published endpoint and verifies the operator's
+  // snapshot attestation before any one-shot is launched. Both are operation-read
+  // only (`readOperations` below), never part of another operation's session.
+  'rds/describe-db-clusters': 'rds:DescribeDBClusters',
+  'rds/describe-db-cluster-snapshots': 'rds:DescribeDBClusterSnapshots',
   // The base role may deny this legacy fallback; this session never adds grants.
   'cloudfront/get-distribution': 'cloudfront:GetDistribution',
 };
@@ -132,6 +143,8 @@ export const readOperations = Object.freeze({
   'cloudwatch/get-metric-statistics': Object.freeze(['deploy-runtime', 'deploy-agent']),
   'cloudwatch/describe-alarms': Object.freeze(['deploy-runtime', 'deploy-agent']),
   'logs/filter-log-events': Object.freeze(['deploy-runtime']),
+  'rds/describe-db-clusters': Object.freeze(['reverse-0041']),
+  'rds/describe-db-cluster-snapshots': Object.freeze(['reverse-0041']),
 });
 // Issue #344: an operation whose own restricted session performs a closed set of
 // reads declares that set here. It is the same read table and the same
@@ -143,6 +156,23 @@ export const readOperations = Object.freeze({
 // entry cannot drift into a fourth read without a reviewed diff here.
 export const closedReadSets = Object.freeze({
   'publish-client': Object.freeze(['sts/get-caller-identity', 'cloudformation/describe-stacks', 'ssm/get-parameter']),
+  // Issue #554: the manual reverse-0041 operation reads only the quiescence facts
+  // (stack state, the three service counts and cluster task list), the one-shot
+  // task/definition it launched, its own log stream, the immutable ECR tag it
+  // resolved and the two Aurora reads behind the snapshot check. It has no SSM,
+  // CloudWatch alarm or bake read.
+  'reverse-0041': Object.freeze([
+    'sts/get-caller-identity',
+    'cloudformation/describe-stacks',
+    'ecs/describe-services',
+    'ecs/describe-tasks',
+    'ecs/describe-task-definition',
+    'ecs/list-tasks',
+    'ecr/describe-images',
+    'logs/get-log-events',
+    'rds/describe-db-clusters',
+    'rds/describe-db-cluster-snapshots',
+  ]),
 });
 // The reviewed read set the dispatched operation's runtime session performs. The
 // simulation plan, the generated session policy and the AWS call allow-list all
@@ -194,6 +224,10 @@ export const operationRoles = Object.freeze({
   // Issue #321: one fenced repair on the existing lifecycle task role — no new
   // role and no new one-shot family.
   'rearm-object-deletion': Object.freeze(['lifecycle']),
+  // Issue #554: the manual one-shot reverse reads the applied journal through the
+  // existing read-only verify family and launches the reviewed reversal command
+  // through the existing migrate family. No new task family or role is introduced.
+  'reverse-0041': Object.freeze(['verify', 'migrate']),
   // Issue #344: the Client publication launches no one-shot task and registers no
   // task definition; its only writes go through the client-publish session.
   'publish-client': Object.freeze([]),
@@ -255,7 +289,8 @@ export const lifecycleActions = operation => ({ 'admission-status': ['status'], 
   'set-testers': ['set-testers', 'status'], [REARM_OBJECT_DELETION]: [REARM_OBJECT_DELETION] }[operation] ?? []);
 // Issue #194: the `verify` family's only non-URL action is the read-only
 // `schema-journal` read. It takes no payload; any other action is refused.
-export const verifyActions = operation => ({ 'deploy-runtime': ['schema-journal'] }[operation] ?? []);
+export const verifyActions = operation => ({
+  'deploy-runtime': ['schema-journal'], 'reverse-0041': ['schema-journal'] }[operation] ?? []);
 // Issue #415: the agent verify family's one action is the read-only journal read
 // `deploy-agent` runs before its migration. It belongs to that operation alone.
 export const agentVerifyActions = operation => ({
@@ -282,6 +317,14 @@ export function assertOneShotAllowed(env, role, action = '', payload) {
   // before the task is registered.
   if (role === 'lifecycle' && action === REARM_OBJECT_DELETION
     && payload !== rearmRequestArgument(env)) throw new Error('Re-arm helper requires the exact composed manifest/generation payload');
+  // Issue #554: the migrate family's only two registered vectors are the ordinary
+  // forward migration (`dist/migrate.js`, action '') and the manual reverse-0041
+  // (`dist/reverse-0041.js`, action 'reverse-0041'). The action word belongs to
+  // reverse-0041 alone, so the two commands can never ride each other's operation.
+  if (role === 'migrate'
+    && action !== (env.INFRA_OPERATION === REVERSE_0041_OPERATION ? REVERSE_0041_ACTION : '')) {
+    throw new Error('One-shot role/action is forbidden for this operation');
+  }
 }
 export function assertDeployAllowed(env, stack) {
   operationBoundary(env);
@@ -426,7 +469,16 @@ export function assertAwsAllowed(env, args, purpose = 'operation', session = 'ru
           assertOneShotAllowed(env, 'lifecycle', REARM_OBJECT_DELETION, command[2]); return;
         }
       }
-      if (family === 'migrate' && command[1] === 'dist/migrate.js' && command.length === 2) return;
+      if (family === 'migrate') {
+        if (env.INFRA_OPERATION === REVERSE_0041_OPERATION) {
+          // The manual reverse operation registers only the reviewed Service
+          // reverse entry point under the existing migrate family/task role. The
+          // ordinary forward `dist/migrate.js` vector is refused there.
+          if (canonicalJson(command) === canonicalJson(REVERSE_0041_COMMAND)) {
+            assertOneShotAllowed(env, 'migrate', REVERSE_0041_ACTION); return;
+          }
+        } else if (command[1] === 'dist/migrate.js' && command.length === 2) return;
+      }
       // Issue #194: the verify family's only accepted registration is the exact
       // schema-journal read, with no payload and no other command.
       if (family === 'verify' && canonicalJson(command) === canonicalJson(VERIFY_SCHEMA_JOURNAL_COMMAND)) {
