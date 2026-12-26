@@ -27,13 +27,12 @@ test('the workflow map and family derivation cover every operation', () => {
   assert.deepEqual(Object.keys(workflowOperations).sort(), ['.github/workflows/mutate.yml', '.github/workflows/runtime.yml']);
   assert.deepEqual(workflowOperations['.github/workflows/runtime.yml'], ['state']);
   // #213: the correct post-retirement count is 12, not the 11 the issue text says;
-  // `deploy-billing` remains. #321 adds the re-arm, #344 the Client publication,
-  // #415 `deploy-agent` and #463 `read-agent-run`, so the mutate menu is sixteen
-  // operations.
+  // `deploy-billing` remains. #321 adds the re-arm, #344 the Client publication
+  // and #415 `deploy-agent`, so the mutate menu is fifteen operations.
   assert.deepEqual(workflowOperations['.github/workflows/mutate.yml'], ['deploy-foundation', 'deploy-billing', 'deploy-platform',
     'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'deploy-agent', 'restore-release', 'migrate',
-    'admission-status', 'add-testers', 'set-testers', 'rearm-object-deletion', 'publish-client', 'read-agent-run']);
-  assert.equal(workflowOperations['.github/workflows/mutate.yml'].length, 16);
+    'admission-status', 'add-testers', 'set-testers', 'rearm-object-deletion', 'publish-client']);
+  assert.equal(workflowOperations['.github/workflows/mutate.yml'].length, 15);
   assert.ok(!workflowOperations['.github/workflows/mutate.yml'].includes('deploy-workload'));
   for (const operation of Object.values(workflowOperations).flat()) {
     const boundary = operationBoundary(env(operation));
@@ -116,10 +115,8 @@ test('the re-arm operation is admitted only as one fenced lifecycle one-shot', (
   // family rather than introducing a fifth operation family.
   assert.equal(operationFamilies['rearm-object-deletion'], 'beta-schema');
   assert.equal(operationFamilies['rearm-object-deletion'], operationFamilies.migrate);
-  // Issue #463: the one-run diagnostic declares its own reviewed family beside the
-  // five that already existed; the family is a declaration, not an inherited label.
   assert.deepEqual([...new Set(Object.values(operationFamilies))].sort(),
-    ['beta-admission', 'beta-deploy', 'beta-evidence', 'beta-observe', 'beta-publish', 'beta-schema']);
+    ['beta-admission', 'beta-deploy', 'beta-observe', 'beta-publish', 'beta-schema']);
   assert.deepEqual(operationRoles['rearm-object-deletion'], ['lifecycle']);
   assert.deepEqual(families(env('rearm-object-deletion'), 'operation'), ['lifecycle']);
   assert.deepEqual(lifecycleActions('rearm-object-deletion'), ['rearm-object-deletion']);
@@ -173,83 +170,30 @@ test('the re-arm operation is admitted only as one fenced lifecycle one-shot', (
   }
 });
 
-// Issue #463: the agent verify family admits the deploy gate's `schema-journal`
-// probe and `read-agent-run`'s two reads. Issue #481 adds the second read action,
-// its optional opaque cursor and its two registered vectors. The adversarial
-// matrix is pinned here so an unadmitted action, a widened payload or cursor, a
-// reordered vector or the other operation's command cannot pass.
-test('read-agent-run is admitted only as the run-evidence and run-children agent-verify one-shot', () => {
-  const chatRunId = '146d1706-56d0-438b-8a6a-1225b9c37e1e';
-  const otherRunId = '5f0c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b';
-  const cursor = Buffer.from(JSON.stringify({ id: chatRunId, parent_step_no: 1, slot: 0 })).toString('base64url');
-  const evidenceEnv = (overrides = {}) => env('read-agent-run', { CHAT_RUN_ID: chatRunId, ...overrides });
-  // The family, the role list and the two actions belong to exactly one operation
-  // each; `beta-evidence` is the reviewed family declaration.
-  assert.equal(operationFamilies['read-agent-run'], 'beta-evidence');
-  assert.deepEqual([...new Set(Object.values(operationFamilies))].sort(),
-    ['beta-admission', 'beta-deploy', 'beta-evidence', 'beta-observe', 'beta-publish', 'beta-schema']);
-  assert.deepEqual(operationRoles['read-agent-run'], ['agent-verify']);
-  assert.deepEqual(families(evidenceEnv(), 'operation'), ['agent-verify']);
+// Issue #415: deploy-agent's agent verify family admits only its one read-only
+// schema-journal probe. The adversarial matrix pins the family, action, task and
+// execution roles, payload ban and exact registration boundary.
+test('deploy-agent is admitted only as the exact schema-journal agent-verify one-shot', () => {
+  const deployEnv = env('deploy-agent');
+  assert.deepEqual(operationRoles['deploy-agent'], ['agent-bootstrap', 'agent-verify', 'agent-migrate']);
+  assert.deepEqual(families(deployEnv, 'operation'), ['agent-bootstrap', 'agent-verify', 'agent-migrate']);
   assert.deepEqual(agentVerifyActions('deploy-agent'), ['schema-journal']);
-  assert.deepEqual(agentVerifyActions('read-agent-run'), ['run-evidence', 'run-children']);
   for (const operation of ['migrate', 'deploy-runtime', 'deploy-platform', 'publish-client', 'state']) {
     assert.deepEqual(agentVerifyActions(operation), [], operation);
+    assert.throws(() => assertOneShotAllowed(env(operation), 'agent-verify', 'schema-journal'), /forbidden/, operation);
   }
-  // `run-evidence` is admitted only with the exact dispatched run id.
-  assertOneShotAllowed(evidenceEnv(), 'agent-verify', 'run-evidence', chatRunId);
-  for (const payload of [undefined, '', otherRunId, chatRunId.toUpperCase(), `${chatRunId} `, 1]) {
-    assert.throws(() => assertOneShotAllowed(evidenceEnv(), 'agent-verify', 'run-evidence', payload),
+  assertOneShotAllowed(deployEnv, 'agent-verify', 'schema-journal');
+  // The schema-journal probe takes no payload and no other action.
+  for (const payload of ['', 'payload', '{}', 1]) {
+    assert.throws(() => assertOneShotAllowed(deployEnv, 'agent-verify', 'schema-journal', payload),
       /forbidden/, String(payload));
   }
-  // `run-children` needs the same run id, and the cursor only exists for it: a
-  // cursor on the wire action, an action that disagrees with the dispatch, a
-  // malformed or oversized cursor and a cursor with no run id are all refusals.
-  assertOneShotAllowed(evidenceEnv({ READ_ACTION: 'run-children' }), 'agent-verify', 'run-children', chatRunId);
-  assertOneShotAllowed(evidenceEnv({ READ_ACTION: 'run-children', CHAT_RUN_CURSOR: cursor }),
-    'agent-verify', 'run-children', chatRunId);
-  assert.throws(() => assertOneShotAllowed(evidenceEnv({ READ_ACTION: 'run-children' }),
-    'agent-verify', 'run-evidence', chatRunId), /forbidden/);
-  assert.throws(() => assertOneShotAllowed(evidenceEnv(), 'agent-verify', 'run-children', chatRunId), /forbidden/);
-  for (const payload of [undefined, '', otherRunId, 1]) {
-    assert.throws(() => assertOneShotAllowed(evidenceEnv({ READ_ACTION: 'run-children' }),
-      'agent-verify', 'run-children', payload), /forbidden/, String(payload));
+  for (const action of ['', 'status', 'schema-journal-extra']) {
+    assert.throws(() => assertOneShotAllowed(deployEnv, 'agent-verify', action), /forbidden/, action);
   }
-  assert.throws(() => assertOneShotAllowed(evidenceEnv({ CHAT_RUN_CURSOR: cursor }),
-    'agent-verify', 'run-evidence', chatRunId), /Only the run-children action takes a read-agent-run cursor/);
-  for (const value of ['has space', 'has/slash', 'x'.repeat(513)]) {
-    assert.throws(() => assertOneShotAllowed(evidenceEnv({ READ_ACTION: 'run-children', CHAT_RUN_CURSOR: value }),
-      'agent-verify', 'run-children', chatRunId), /CHAT_RUN_CURSOR as an opaque/, value);
-  }
-  assert.throws(() => assertOneShotAllowed(env('read-agent-run', { READ_ACTION: 'run-children',
-    CHAT_RUN_CURSOR: cursor }), 'agent-verify', 'run-children', chatRunId),
-  /read-agent-run requires CHAT_RUN_ID/);
-  // Each operation refuses the other's action, and a payload is refused for
-  // `schema-journal` in both directions.
-  assertOneShotAllowed(env('deploy-agent'), 'agent-verify', 'schema-journal');
-  assert.throws(() => assertOneShotAllowed(env('deploy-agent'), 'agent-verify', 'schema-journal', chatRunId), /forbidden/);
-  assert.throws(() => assertOneShotAllowed(env('deploy-agent'), 'agent-verify', 'run-evidence', chatRunId), /forbidden/);
-  assert.throws(() => assertOneShotAllowed(env('deploy-agent'), 'agent-verify', 'run-children', chatRunId), /forbidden/);
-  // The read inputs belong to `read-agent-run` alone, so the gate's own probe
-  // refuses a stray action or cursor instead of silently ignoring it.
-  assert.throws(() => assertOneShotAllowed(env('deploy-agent', { READ_ACTION: 'run-evidence' }),
-    'agent-verify', 'schema-journal'), /forbidden/);
-  assert.throws(() => assertOneShotAllowed(env('deploy-agent', { CHAT_RUN_CURSOR: cursor }),
-    'agent-verify', 'schema-journal'), /forbidden/);
-  assert.throws(() => assertOneShotAllowed(env('migrate', { READ_ACTION: 'run-evidence' }), 'migrate'), /forbidden/);
-  assert.throws(() => assertOneShotAllowed(evidenceEnv(), 'agent-verify', 'schema-journal'), /forbidden/);
-  assert.throws(() => assertOneShotAllowed(evidenceEnv(), 'agent-verify', 'schema-journal', chatRunId), /forbidden/);
-  assert.throws(() => assertOneShotAllowed(evidenceEnv(), 'agent-verify', 'run-evidence'), /forbidden/);
-  // A dispatch with no run id cannot compose the payload at all.
-  assert.throws(() => assertOneShotAllowed(env('read-agent-run'), 'agent-verify', 'run-evidence', chatRunId),
-    /read-agent-run requires CHAT_RUN_ID/);
-  // The family belongs only to the two agent operations.
-  for (const operation of ['deploy-platform', 'deploy-runtime', 'migrate', 'publish-client', 'add-testers',
-    'rearm-object-deletion']) {
-    assert.throws(() => assertOneShotAllowed(env(operation, { CHAT_RUN_ID: chatRunId }),
-      'agent-verify', 'run-evidence', chatRunId), /forbidden/, operation);
-  }
-  // One exact registration vector per operation, under the existing agent verify
-  // task role and execution role.
+  assert.throws(() => assertOneShotAllowed(deployEnv, 'agent-verify'), /forbidden/);
+  // The exact registration vector is pinned under the existing agent verify task
+  // role and execution role.
   const registration = (command, { family = 'beta-anywear-agent-verify',
     taskRole = 'beta-anywear-agent-verify-task', executionRole = 'beta-anywear-agent-oneshot-execution' } = {}) => ({
     family,
@@ -259,68 +203,36 @@ test('read-agent-run is admitted only as the run-evidence and run-children agent
   });
   const register = (operationEnv, definition) => assertAwsAllowed(operationEnv,
     ['ecs', 'register-task-definition', '--cli-input-json', JSON.stringify(definition)]);
-  const evidence = ['node', 'dist/agent-verify.js', 'run-evidence', chatRunId];
-  const children = ['node', 'dist/agent-verify.js', 'run-children', chatRunId];
-  const paged = [...children, cursor];
-  assert.doesNotThrow(() => register(evidenceEnv(), registration(evidence)));
-  // `deploy-agent` still registers its unchanged schema-journal vector.
-  assert.doesNotThrow(() => register(env('deploy-agent'),
-    registration(['node', 'dist/agent-verify.js', 'schema-journal'])));
-  // Issue #481: the child action's two vectors are registered under the same
-  // family, task role and execution role.
-  assert.doesNotThrow(() => register(evidenceEnv({ READ_ACTION: 'run-children' }), registration(children)));
-  assert.doesNotThrow(() => register(evidenceEnv({ READ_ACTION: 'run-children', CHAT_RUN_CURSOR: cursor }),
-    registration(paged)));
+  const schema = ['node', 'dist/agent-verify.js', 'schema-journal'];
+  assert.doesNotThrow(() => register(deployEnv, registration(schema)));
   for (const [label, definition] of [
-    ['a wrong task role', registration(evidence, { taskRole: 'beta-anywear-agent-migrate-task' })],
-    ['a wrong execution role', registration(evidence, { executionRole: 'beta-anywear-one-shot-execution' })],
-    ['the Service verify family', registration(evidence, { family: 'beta-anywear-verify' })],
-    ['a reordered vector', registration(['node', chatRunId, 'dist/agent-verify.js', 'run-evidence'])],
-    ['a missing run id', registration(['node', 'dist/agent-verify.js', 'run-evidence'])],
-    ['a second argument', registration([...evidence, chatRunId])],
-    ['the other operation\'s action', registration(['node', 'dist/agent-verify.js', 'schema-journal'])],
+    ['a wrong task role', registration(schema, { taskRole: 'beta-anywear-agent-migrate-task' })],
+    ['a wrong execution role', registration(schema, { executionRole: 'beta-anywear-one-shot-execution' })],
+    ['the Service verify family', registration(schema, { family: 'beta-anywear-verify' })],
+    ['a reordered vector', registration(['node', 'schema-journal', 'dist/agent-verify.js'])],
+    ['a missing action', registration(['node', 'dist/agent-verify.js'])],
+    ['a second argument', registration([...schema, 'extra'])],
+    ['a different action', registration(['node', 'dist/agent-verify.js', 'status'])],
   ]) {
-    assert.throws(() => register(evidenceEnv(), definition), /forbidden/, label);
+    assert.throws(() => register(deployEnv, definition), /forbidden/, label);
   }
-  // The child action's vector matrix: the cursor is part of the vector, so a
-  // missing, extra or foreign cursor and the wire action's vector are refused.
-  for (const [label, operationEnv, definition] of [
-    ['a child vector under the wire dispatch', evidenceEnv(), registration(children)],
-    ['the wire vector under the child dispatch', evidenceEnv({ READ_ACTION: 'run-children' }), registration(evidence)],
-    ['a cursor the dispatch did not name',
-      evidenceEnv({ READ_ACTION: 'run-children' }), registration(paged)],
-    ['a page without the dispatched cursor',
-      evidenceEnv({ READ_ACTION: 'run-children', CHAT_RUN_CURSOR: cursor }), registration(children)],
-    ['a second cursor', evidenceEnv({ READ_ACTION: 'run-children', CHAT_RUN_CURSOR: cursor }),
-      registration([...paged, cursor])],
-    ['a cursor on the wire vector', evidenceEnv(),
-      registration([...evidence, cursor])],
-  ]) {
-    assert.throws(() => register(operationEnv, definition), /forbidden/, label);
-  }
-  // The other operation refuses this operation's vector.
-  assert.throws(() => register(env('deploy-agent'), registration(evidence)), /forbidden/);
-  assert.throws(() => register(env('deploy-agent'), registration(children)), /forbidden/);
-  // No other operation registers the run-evidence vector at all.
   for (const operation of ['migrate', 'deploy-runtime', 'publish-client', 'deploy-platform']) {
-    assert.throws(() => register(env(operation, { CHAT_RUN_ID: chatRunId }), registration(evidence)), /forbidden/, operation);
-    assert.throws(() => register(env(operation, { CHAT_RUN_ID: chatRunId, READ_ACTION: 'run-children' }),
-      registration(children)), /forbidden/, operation);
+    assert.throws(() => register(env(operation), registration(schema)), /forbidden/, operation);
   }
-  // Run, deregister and the log read stay scoped to the family the session carries.
-  assertAwsAllowed(evidenceEnv(), ['ecs', 'run-task', '--task-definition',
+  // Run, deregister and the schema log read stay scoped to the family the session
+  // carries.
+  assertAwsAllowed(deployEnv, ['ecs', 'run-task', '--task-definition',
     'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-verify:7']);
-  assertAwsAllowed(evidenceEnv(), ['ecs', 'deregister-task-definition', '--task-definition',
+  assertAwsAllowed(deployEnv, ['ecs', 'deregister-task-definition', '--task-definition',
     'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-verify:7']);
-  assertAwsAllowed(evidenceEnv(), ['logs', 'get-log-events', '--log-group-name', '/anywear/beta/one-shot']);
-  assert.throws(() => assertAwsAllowed(evidenceEnv(), ['ecs', 'run-task', '--task-definition',
-    'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-agent-migrate:7']), /forbidden/);
+  assertAwsAllowed(deployEnv, ['logs', 'get-log-events', '--log-group-name', '/anywear/beta/one-shot']);
+  assert.throws(() => assertAwsAllowed(deployEnv, ['ecs', 'run-task', '--task-definition',
+    'arn:aws:ecs:ap-east-1:650880818323:task-definition/beta-anywear-lifecycle:7']), /forbidden/);
   // The session carries the agent verify family and no deploy-session write.
-  const policy = sessionPolicy('runtime', evidenceEnv());
+  const policy = sessionPolicy('runtime', deployEnv);
   assert.match(policy, /beta-anywear-agent-verify/);
   assert.match(policy, /role\/beta-anywear-agent-verify-task/);
   assert.doesNotMatch(policy, /cloudformation:UpdateStack|ecs:BatchDeleteImage/);
-  assert.deepEqual(families(evidenceEnv(), 'operation'), ['agent-verify']);
 });
 
 test('deploy authority is limited to the configured stack set', () => {

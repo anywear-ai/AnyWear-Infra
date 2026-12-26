@@ -332,12 +332,11 @@ test('the agent one-shot task definitions carry an ARN and no connection string'
     assert.match(script, new RegExp(taskRoleOutput), role);
   }
   assert.ok(script.includes('command="dist/${role}.js"'), 'the agent entry point is the role script');
-  // Issue #463/#481: the probe registers its selected action; both read actions
-  // append the one run id, and `run-children` appends its one opaque cursor after
-  // it. The `schema-journal` action's vector is unchanged.
+  // Issue #415: the deploy gate's probe registers only the read-only
+  // `schema-journal` action and takes no payload or cursor argument.
   assert.match(script, /if \$role == "agent-verify" then \[\$action\] else \[\] end/);
-  assert.match(script, /if \$role == "agent-verify" and \(\$action == "run-evidence" or \$action == "run-children"\) then \[\$payload\] else \[\] end/);
-  assert.match(script, /if \$role == "agent-verify" and \$action == "run-children" and \$cursor != "" then \[\$cursor\] else \[\] end/);
+  assert.match(script, /if \[\[ "\$role" == "agent-verify" \]\]; then\n\s*\[\[ "\$verify_api_url" == "schema-journal" \]\]/);
+  assert.doesNotMatch(script, /run-evidence|run-children|\$run_cursor/);
   assert.match(script, /aws ecs deregister-task-definition --task-definition "\$task_definition_arn"/);
   // The agent environment branch is exactly the documented values; the Service
   // branch keeps the DSN inputs. A host, port, database name or assembled URL in the

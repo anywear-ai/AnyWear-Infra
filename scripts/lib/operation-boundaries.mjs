@@ -5,7 +5,7 @@ import { account, region } from './deployment-contract.mjs';
 import { apiOriginUpdateArguments } from './runtime-deploy.mjs';
 import { REARM_COMMAND, REARM_OBJECT_DELETION, rearmCommand, rearmRequestArgument } from './object-deletion-rearm.mjs';
 import { clientInvalidationArguments, clientSyncArguments } from './client-interface.mjs';
-import { agentVerifyCommand, readAgentRunRequest } from './agent-run-evidence.mjs';
+import { AGENT_SCHEMA_VERIFY_COMMAND } from './agent-schema-gate.mjs';
 
 // One dispatch surface per deployable unit. `runtime.yml` hosts the read-only
 // `state` entry; every mutation shares `mutate.yml`, including since #195 the
@@ -13,13 +13,12 @@ import { agentVerifyCommand, readAgentRunRequest } from './agent-run-evidence.mj
 // `observe` operation with the record it produced; #213 retired the admission
 // open/close operations, leaving the tester allowlist surface. Issue #321 adds
 // the one operator repair for an abandoned object-deletion manifest. Issue #344
-// adds `publish-client`, the single writer of the Client's served assets. Issue
-// #463 adds `read-agent-run`, the sealed agent image's one-run diagnostic read.
+// adds `publish-client`, the single writer of the Client's served assets.
 export const workflowOperations = Object.freeze({
   '.github/workflows/runtime.yml': ['state'],
   '.github/workflows/mutate.yml': ['deploy-foundation', 'deploy-billing', 'deploy-platform',
     'deploy-egress', 'delete-egress', 'deploy-runtime', 'stop-runtime', 'deploy-agent', 'restore-release', 'migrate',
-    'admission-status', 'add-testers', 'set-testers', REARM_OBJECT_DELETION, 'publish-client', 'read-agent-run'],
+    'admission-status', 'add-testers', 'set-testers', REARM_OBJECT_DELETION, 'publish-client'],
 });
 
 // The operation -> family mapping keeps the pre-#207 families stable for the
@@ -56,11 +55,6 @@ export const operationFamilies = Object.freeze({
   // deployment family's deploy-session or one-shot rules; the family name is what
   // makes "changes no stack" visible next to the eight operations that do.
   'publish-client': 'beta-publish',
-  // Issue #463: the sealed agent image's one-run diagnostic read is `migrate`'s
-  // shape — one operation, one admitted one-shot family, one task, no stack — but
-  // it joins no existing family: the schema family's two members both write, and
-  // `beta-observe`'s only member is the read-only `state`, which launches no task.
-  'read-agent-run': 'beta-evidence',
 });
 
 // Live entries that execute verification or deployment. Every other path is a
@@ -203,9 +197,6 @@ export const operationRoles = Object.freeze({
   // Issue #344: the Client publication launches no one-shot task and registers no
   // task definition; its only writes go through the client-publish session.
   'publish-client': Object.freeze([]),
-  // Issue #463: one read-only `run-evidence` task from the existing agent verify
-  // family, under its existing task role. No stack, no deploy session.
-  'read-agent-run': Object.freeze(['agent-verify']),
 });
 const oneShotRoles = operation => operationRoles[operation];
 // Issue #421: one entry-event scope per one-shot family. The `migrate` family is
@@ -248,11 +239,8 @@ const oneShotExecutionRole = family => ONE_SHOT_EXECUTION_ROLES[family] ?? 'beta
 // The only non-URL verify action: one read-only journal read.
 const VERIFY_SCHEMA_JOURNAL_COMMAND = Object.freeze(['node', 'dist/verify.js', 'schema-journal']);
 // The agent families' fixed one registered command each: the bootstrap writes the
-// secret's value and the migration applies the release's journal. The verify probe
-// is not fixed: it has one vector per admitted operation, built by
-// `agentVerifyCommand(env)` (`schema-journal` for `deploy-agent`, `run-evidence`
-// plus the dispatched run id for `read-agent-run`, and since #481 the same with
-// `run-children` and its optional opaque cursor).
+// secret's value and the migration applies the release's journal. The deploy
+// gate's read-only verify probe uses the schema gate's one registered command.
 const AGENT_ONE_SHOT_COMMANDS = Object.freeze({
   'agent-bootstrap': Object.freeze(['node', 'dist/agent-bootstrap.js']),
   'agent-migrate': Object.freeze(['node', 'dist/agent-migrate.js']),
@@ -268,42 +256,18 @@ export const lifecycleActions = operation => ({ 'admission-status': ['status'], 
 // Issue #194: the `verify` family's only non-URL action is the read-only
 // `schema-journal` read. It takes no payload; any other action is refused.
 export const verifyActions = operation => ({ 'deploy-runtime': ['schema-journal'] }[operation] ?? []);
-// Issue #415: the agent verify family's actions. `deploy-agent` keeps the same
-// read-only journal read it always had; since #463 `read-agent-run` is the one
-// run-evidence read, and since #481 the same operation's second action is the
-// run-children subtask read. Each action set belongs to exactly one operation.
+// Issue #415: the agent verify family's one action is the read-only journal read
+// `deploy-agent` runs before its migration. It belongs to that operation alone.
 export const agentVerifyActions = operation => ({
-  'deploy-agent': ['schema-journal'], 'read-agent-run': ['run-evidence', 'run-children'] }[operation] ?? []);
-// Issue #481: the two read inputs travel on every dispatch and belong to
-// `read-agent-run` alone, so a stray action or cursor fails here as well as in the
-// credential-free preflight.
-const readInputsPresent = env => (env.READ_ACTION ?? '') !== '' || (env.CHAT_RUN_CURSOR ?? '') !== '';
-// The agent verify family's action/payload/cursor matrix. The deploy gate's
-// `schema-journal` probe takes no payload and no read input; each read action takes
-// exactly the dispatched run id and must be the action the dispatch selected, and
-// the cursor belongs only to `run-children`. A malformed action, run id or cursor is
-// the named input refusal rather than the generic family refusal, so the operator
-// reads which value failed.
-function agentVerifyReadAllowed(env, action, payload) {
-  if (!agentVerifyActions(env.INFRA_OPERATION).includes(action)) return false;
-  if (action === 'schema-journal') return payload === undefined && !readInputsPresent(env);
-  const dispatched = readAgentRunRequest(env);
-  return action === dispatched.action && payload === dispatched.runId;
-}
+  'deploy-agent': ['schema-journal'] }[operation] ?? []);
 const payloadActions = ['set-testers', REARM_OBJECT_DELETION];
 export function assertOneShotAllowed(env, role, action = '', payload) {
   operationBoundary(env);
-  if (env.INFRA_OPERATION !== 'read-agent-run' && readInputsPresent(env)) {
-    throw new Error('One-shot role/action is forbidden for this operation');
-  }
-  // Issue #463: `schema-journal` takes no payload and `run-evidence` takes exactly
-  // the dispatched chat run id; since #481 `run-children` takes the same run id and
-  // the optional cursor. The expected payload is computed only for an admitted
-  // action, so a refused action never reads `CHAT_RUN_ID`.
+  // The agent verify probe is the one unpaginated, no-payload schema-journal read.
   if (!operationOneShotFamilies(env).includes(role)
     || role === 'lifecycle' && !lifecycleActions(env.INFRA_OPERATION).includes(action)
     || role === 'verify' && (!verifyActions(env.INFRA_OPERATION).includes(action) || payload !== undefined)
-    || role === 'agent-verify' && !agentVerifyReadAllowed(env, action, payload)
+    || role === 'agent-verify' && (!agentVerifyActions(env.INFRA_OPERATION).includes(action) || payload !== undefined)
     || (role === 'agent-bootstrap' || role === 'agent-migrate') && action !== ''
     || role !== 'lifecycle' && role !== 'agent-verify' && payload !== undefined
     || role === 'lifecycle' && !payloadActions.includes(action) && payload !== undefined) throw new Error('One-shot role/action is forbidden for this operation');
@@ -436,16 +400,12 @@ export function assertAwsAllowed(env, args, purpose = 'operation', session = 'ru
       if (agentCommand && canonicalJson(command) === canonicalJson(agentCommand)) {
         assertOneShotAllowed(env, family, ''); return;
       }
-      // Issue #463: the agent verify probe's one registered vector is the builder
-      // `agentVerifyCommand(env)`: the unchanged read-only `schema-journal` read for
-      // `deploy-agent`, and `run-evidence` plus the dispatched run id for
-      // `read-agent-run`. A reordered, missing or extra argument, or the other
-      // operation's vector, is refused instead of passing a prefix check.
+      // The agent verify probe's one registered vector is the schema gate's
+      // read-only `schema-journal` read for `deploy-agent`. A reordered, missing or
+      // extra argument is refused instead of passing a prefix check.
       if (family === 'agent-verify') {
-        let expected;
-        try { expected = agentVerifyCommand(env); } catch { expected = undefined; }
-        if (expected && canonicalJson(command) === canonicalJson(expected)) {
-          assertOneShotAllowed(env, family, expected[2], expected[3]); return;
+        if (canonicalJson(command) === canonicalJson(AGENT_SCHEMA_VERIFY_COMMAND)) {
+          assertOneShotAllowed(env, family, 'schema-journal'); return;
         }
       }
       // The re-arm action is not a beta-lifecycle action: its one accepted
