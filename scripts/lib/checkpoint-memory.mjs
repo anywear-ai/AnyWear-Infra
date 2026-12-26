@@ -1,10 +1,10 @@
-import { canonicalJson, exact, matches, integer, HASH, SHA, DIGEST } from './json-contract.mjs';
+import { canonicalJson, exact, matches, integer, parseJson, sha256, HASH, SHA, DIGEST } from './json-contract.mjs';
 import { describeStack, terminalStackStatuses, runtimeStack } from './one-writer.mjs';
 import { validateAppliedSchemaRecord } from './schema-gate.mjs';
 import { validateSchemaAsset } from './schema-asset.mjs';
 import {
   AGENT_CHECKPOINTER_MIGRATION_ROWS, AGENT_CHECKPOINTER_READINESS_ROUTES,
-  AGENT_CHECKPOINTER_SETUP_ENTRYPOINT, AGENT_CHECKPOINTER_TABLES,
+  AGENT_CHECKPOINTER_ROLES, AGENT_CHECKPOINTER_SETUP_ENTRYPOINT, AGENT_CHECKPOINTER_TABLES,
   validateAgentCheckpointerDeclaration,
 } from './agent-checkpointer-declaration.mjs';
 
@@ -153,35 +153,53 @@ export function assertAgentChatHealth(body) {
 }
 
 // ---------------------------------------------------------------------------
-// The saver declaration and the database role-separation deviation.
+// The saver declaration and the approved Beta role-separation deviation.
 // ---------------------------------------------------------------------------
 
 /**
- * The approved gate requires the runtime role to be limited to DML at the
- * PostgreSQL grant layer. The Agent's shipped artifact declares the honest
- * single database-owner login shared by runtime and migrate; its `ddl` and
- * `calls_setup` booleans describe the task/code path only. This gate therefore
- * FAILS CLOSED for that declaration and names the deviation. It accepts only a
- * declaration whose runtime and migrate logins differ (a hypothetical delta that
- * has not been shipped).
+ * User decision (Option A, Beta deviation): the single existing `anywear_agent`
+ * database-owner login/secret is shared by the runtime and migrate task families.
+ * No second DML-only PostgreSQL runtime role is built. The approved split is the
+ * distinct ECS task roles plus the code paths: runtime `ddl:false` /
+ * `calls_setup:false`, migrate one-shot `ddl:true` / `calls_setup:true`.
+ *
+ * This is an explicit APPROVED Beta limitation. Runtime is NOT DML-only at the
+ * PostgreSQL grant layer and no such claim is made; the contract validation item
+ * "runtime role DML-only tests" is waived. The declaration must match the exact
+ * honest roles object the Agent ships and must not claim a DB-grant separation.
+ */
+export const CHECKPOINT_ROLE_SEPARATION_WAIVER = Object.freeze({
+  decision: 'anywear-issue-559-option-a-beta-deviation',
+  issue: 'anywear-ai/AnyWear#559',
+  approved: true,
+  waived_verification_item: 'runtime role DML-only tests',
+  limitation: 'one database-owner login anywear_agent is shared by the runtime and agent-migrate task families; only separate ECS task roles and code paths split DDL/setup. Runtime is NOT DML-only at the PostgreSQL grant layer.',
+});
+
+/**
+ * Assert the approved honest role declaration and record the waiver. The exact
+ * shipped `roles` object is required: the shared `anywear_agent` login with
+ * runtime `ddl:false`/`calls_setup:false` and migrate `ddl:true`/`calls_setup:true`.
+ * A declaration that invents another login or a DB-grant DML-only privilege
+ * wording does not match the shipped artifact and refuses.
  */
 export function assertCheckpointDatabaseRoleSeparation(checkpointer) {
-  const roles = checkpointer?.roles;
-  if (!roles || typeof roles !== 'object' || Array.isArray(roles)) {
-    throw new Error('Agent checkpointer declaration carries no roles');
+  validateAgentCheckpointerDeclaration(checkpointer);
+  const { runtime, migrate } = checkpointer.roles;
+  if (runtime.login !== migrate.login) {
+    refuse(`checkpoint-memory roles declare distinct PostgreSQL logins (${runtime.login} / ${migrate.login}); the approved Option-A Beta deviation is the shipped single database-owner login anywear_agent. A different DB-grant DML-only identity is not approved and refuses`);
   }
-  const { runtime, migrate } = roles;
-  if (typeof runtime?.login !== 'string' || typeof migrate?.login !== 'string'
-    || runtime.login.length === 0 || migrate.login.length === 0) {
-    throw new Error('Agent checkpointer roles must name their PostgreSQL logins');
+  if (canonicalJson(checkpointer.roles) !== canonicalJson(AGENT_CHECKPOINTER_ROLES)) {
+    refuse('checkpoint-memory role declaration does not match the shipped exact roles object; a false DB-grant DML-only claim or any changed login/privilege wording refuses');
   }
-  if (runtime.ddl !== false || runtime.calls_setup !== false || migrate.ddl !== true || migrate.calls_setup !== true) {
-    throw new Error('Agent checkpointer role behavior booleans disagree with the reviewed DDL/setup split');
-  }
-  if (runtime.login === migrate.login) {
-    refuse(`checkpoint-memory role separation is NOT met: roles.runtime.login and roles.migrate.login are both ${runtime.login} (single database-owner login; runtime DDL=${String(runtime.ddl)}, calls_setup=${String(runtime.calls_setup)} describes the task/code path, not PostgreSQL grants). The approved gate requires a runtime role that cannot create or modify schema at the grant layer. This is an open premise/deviation, not an accepted limitation`);
-  }
-  return { runtime: runtime.login, migrate: migrate.login };
+  return {
+    ...CHECKPOINT_ROLE_SEPARATION_WAIVER,
+    runtime_login: runtime.login,
+    migrate_login: migrate.login,
+    shared_login: true,
+    runtime: { ddl: runtime.ddl, calls_setup: runtime.calls_setup },
+    migrate: { ddl: migrate.ddl, calls_setup: migrate.calls_setup },
+  };
 }
 
 /** Validate the `checkpointer` member required on the sealed `agent-schema.json`. */
@@ -222,9 +240,10 @@ export const RECOVERY_A_CANDIDATE = Object.freeze({
   family: 'migrate',
   automatic: false,
   dispatch: null,
-  // The Service owns the entry point and transaction; Infra will pin its exact
-  // command when the Service owner confirms it. No placeholder command is defined.
-  service_command: null,
+  // Fixed by AnyWear-Service PR #218 (head aaef3ff8c7984b489a93ac2e1a4b262e5c762ebc):
+  // the Service-owned CLI, no argv. It reads the two confirmation variables as
+  // environment and acquires the existing Service migration advisory lock itself.
+  service_command: Object.freeze(['node', 'dist/reverse-0041.js']),
   migration_lock_key: 2031001,
   authorization_environment: 'RECOVERY_A_AUTHORIZED',
   maintenance_environment: 'RECOVERY_A_MAINTENANCE_WINDOW_ID',
@@ -257,13 +276,15 @@ export function recoveryAAuthorization(env = process.env) {
   if (env.RECOVERY_A_AUTHORIZED !== 'true') {
     refuse('Recovery-A requires RECOVERY_A_AUTHORIZED=true: an explicit operator/user authorization after exact review; without it nothing is launched');
   }
-  const window = env.RECOVERY_A_MAINTENANCE_WINDOW_ID ?? '';
-  if (!MAINTENANCE_WINDOW_ID.test(window)) {
-    refuse('Recovery-A requires RECOVERY_A_MAINTENANCE_WINDOW_ID (the recorded maintenance window)');
+  // Service PR #218 reads both confirmation variables with `.trim()` and requires
+  // both non-empty; the Infra gate mirrors that exactly.
+  const window = String(env.RECOVERY_A_MAINTENANCE_WINDOW_ID ?? '').trim();
+  if (!window) {
+    refuse('Recovery-A requires RECOVERY_A_MAINTENANCE_WINDOW_ID: the approved maintenance window (non-empty)');
   }
-  const snapshot = env.RECOVERY_A_SNAPSHOT_IDENTIFIER ?? '';
-  if (!SNAPSHOT_IDENTIFIER.test(snapshot)) {
-    refuse('Recovery-A requires RECOVERY_A_SNAPSHOT_IDENTIFIER (the recorded Aurora cluster snapshot taken in the schema-35 state)');
+  const snapshot = String(env.RECOVERY_A_SNAPSHOT_IDENTIFIER ?? '').trim();
+  if (!snapshot) {
+    refuse('Recovery-A requires RECOVERY_A_SNAPSHOT_IDENTIFIER: the recorded Aurora cluster snapshot taken in the schema-35 state (non-empty)');
   }
   return Object.freeze({
     operation: RECOVERY_A_CANDIDATE.operation,
@@ -359,8 +380,9 @@ function checkpointRevision(release) {
 /**
  * The candidate setup operation. NOT reachable from deploy-agent/migrate: it
  * requires the separate operation name, the explicit authorization flag, the
- * maintenance window, a valid Agent declaration, database role separation and
- * proven quiescence, then launches the existing `agent-migrate` one-shot once.
+ * maintenance window, a valid Agent declaration (including the approved Option-A
+ * Beta role waiver), proven quiescence, then launches the existing
+ * `agent-migrate` one-shot once.
  *
  * `probeReadiness` is the injected read-only Agent checkpoint probe (pre and post).
  * Its response is not implemented by this candidate: the caller must supply the
@@ -393,14 +415,16 @@ export async function runCheckpointSetupCandidate({
 // ---------------------------------------------------------------------------
 // Recovery-A (reverse 0041) candidate.
 //
-// Service owns the reviewed one-shot transaction and its existing migration lock
-// (MIGRATION_LOCK_KEY = 2031001). Infra owns this operation definition and the
-// gates around it: explicit authorization, maintenance/quiescence, the sealed
-// schema-34/journal-41 Service candidate artifact, a verified pre-change snapshot,
-// fresh schema-35/journal-42 evidence, exactly zero action rows/links, the single
-// launch, and exact post-verify 34/41 preservation. Service's entry point is NOT
-// named here yet — `launch` must be supplied from the Service owner's confirmed
-// interface; this module invents no Service command.
+// Service PR #218 (head aaef3ff8c7984b489a93ac2e1a4b262e5c762ebc) fixes the
+// interface this candidate consumes: the Service-owned `node dist/reverse-0041.js`
+// one-shot, environment RECOVERY_A_SNAPSHOT_IDENTIFIER and
+// RECOVERY_A_MAINTENANCE_WINDOW_ID, stdout containing only canonical JSON lines —
+// one `reverse_0041_evidence` line when the read gates passed (before any DDL)
+// and exactly one result line `reverse_0041_completed` | `reverse_0041_refused` |
+// `reverse_0041_indeterminate`; exit 0 completed, 2 refused, 3 indeterminate.
+// Service owns the transaction and its existing migration advisory lock (2031001);
+// Infra never sends SQL. Gates that refuse before the evidence line (action rows,
+// links, legacy residue, catalog mismatch, confirmation) emit only the result line.
 // ---------------------------------------------------------------------------
 export const RECOVERY_A_RETIRED_MIGRATION = Object.freeze({
   tag: '0041_service_actions',
@@ -408,6 +432,15 @@ export const RECOVERY_A_RETIRED_MIGRATION = Object.freeze({
   created_at: 1798250761347,
 });
 export const RECOVERY_A_BASELINE_TAIL = '0040_weather_snapshot_cache_leases';
+export const RECOVERY_A_EVIDENCE_RESULT = 'reverse_0041_evidence';
+export const RECOVERY_A_COMPLETED_RESULT = 'reverse_0041_completed';
+export const RECOVERY_A_REFUSED_RESULT = 'reverse_0041_refused';
+export const RECOVERY_A_INDETERMINATE_RESULT = 'reverse_0041_indeterminate';
+export const RECOVERY_A_OK = 'REVERSE_0041_OK';
+export const RECOVERY_A_EXIT = Object.freeze({ completed: 0, refused: 2, indeterminate: 3 });
+export const RECOVERY_A_CATALOG_EXPECTATION = Object.freeze({
+  table: 'service_actions', columns: 31, constraints: 8, indexes: 10,
+});
 
 export function assertRecoveryACandidateAsset(asset) {
   validateSchemaAsset(asset);
@@ -429,124 +462,220 @@ export function assertRecoveryACandidateAsset(asset) {
   return asset;
 }
 
-export const RECOVERY_A_EVIDENCE_VERSION = 1;
-export const RECOVERY_A_EVIDENCE_RECORD_TYPE = 'anywear_recovery_a_evidence';
-const RECOVERY_A_EVIDENCE_FIELDS = Object.freeze(['schema_version', 'record_type', 'service_commit', 'image_digest',
-  'journal', 'catalog', 'counts']);
-const RECOVERY_A_CATALOG_FIELDS = Object.freeze(['service_actions_table',
-  'async_tasks_service_action_id', 'outfit_generations_service_action_id']);
-const RECOVERY_A_COUNTS_FIELDS = Object.freeze(['service_actions_rows',
-  'async_tasks_service_action_id_non_null', 'outfit_generations_service_action_id_non_null']);
+const RECOVERY_A_EVIDENCE_FIELDS = Object.freeze(['result', 'code', 'service_commit', 'image_digest',
+  'snapshot_identifier', 'maintenance_window_id', 'captured_at', 'schema_version', 'journal_rows',
+  'journal_row_0041', 'local_journal_length', 'catalog', 'counts', 'active_work', 'preservation',
+  'preservation_digest']);
+const RECOVERY_A_JOURNAL_ROW_FIELDS = Object.freeze(['id', 'hash', 'created_at']);
+const RECOVERY_A_CATALOG_FIELDS = Object.freeze(['table', 'columns', 'constraints', 'indexes',
+  'columns_total', 'constraints_total', 'indexes_total', 'tables_total',
+  'columns_digest', 'constraints_digest', 'indexes_digest', 'tables_digest']);
+const RECOVERY_A_COUNT_FIELDS = Object.freeze(['service_actions_rows',
+  'outfit_generations_service_action_links', 'async_tasks_service_action_links',
+  'legacy_action_tasks', 'legacy_action_generations']);
+const RECOVERY_A_ACTIVE_WORK_FIELDS = Object.freeze(['non_terminal_tasks', 'active_generations',
+  'reserved_upload_reservations']);
+const RECOVERY_A_COMPLETED_FIELDS = Object.freeze(['result', 'code', 'service_commit', 'image_digest',
+  'snapshot_identifier', 'maintenance_window_id', 'from_schema_version', 'to_schema_version',
+  'journal_rows_before', 'journal_rows_after', 'deleted_journal_id', 'preservation_digest']);
 
-/** Validate the read-only Service-owned Recovery-A evidence envelope. */
-export function validateRecoveryAEvidence(evidence) {
-  exact(evidence, RECOVERY_A_EVIDENCE_FIELDS, 'Recovery-A evidence');
-  if (evidence.schema_version !== RECOVERY_A_EVIDENCE_VERSION
-    || evidence.record_type !== RECOVERY_A_EVIDENCE_RECORD_TYPE) {
-    throw new Error('Unknown Recovery-A evidence schema; it is never guessed');
+/** The `preservation_digest` the Service prints: sha256 of sorted `table:digest` lines. */
+export function reverse0041PreservationDigest(preservation) {
+  if (!preservation || typeof preservation !== 'object' || Array.isArray(preservation)
+    || Object.keys(preservation).length === 0) {
+    throw new Error('Recovery-A evidence preservation map is missing or empty');
+  }
+  const keys = Object.keys(preservation).sort();
+  for (const table of keys) matches(preservation[table], HASH, `Recovery-A preservation digest for ${table}`);
+  return sha256(keys.map((table) => `${table}:${preservation[table]}`).join('\n'));
+}
+
+function requireNonEmpty(value, label) {
+  if (typeof value !== 'string' || value.length === 0) throw new Error(`Invalid Recovery-A ${label}`);
+  return value;
+}
+
+/**
+ * Strictly validate the real `reverse_0041_evidence` stdout record (Service PR #218).
+ * Checks identity/confirmation binding, schema 35 / 42 rows / 41-entry local journal,
+ * exact 0041 journal row hash+created_at, the exact 0041 catalog counts/digests,
+ * zero action rows/links/legacy action residue, and the self-consistent preservation
+ * digest. Active ordinary work is recorded, not a refusal.
+ */
+export function validateReverse0041Evidence(evidence, { release, inputs } = {}) {
+  exact(evidence, RECOVERY_A_EVIDENCE_FIELDS, 'reverse_0041_evidence');
+  if (evidence.result !== RECOVERY_A_EVIDENCE_RESULT || evidence.code !== 'REVERSE_0041_EVIDENCE') {
+    throw new Error('Unknown reverse_0041_evidence identity');
   }
   matches(evidence.service_commit, SHA, 'Recovery-A evidence service commit');
   matches(evidence.image_digest, DIGEST, 'Recovery-A evidence image digest');
-  validateAppliedSchemaRecord(evidence.journal);
-  exact(evidence.catalog, RECOVERY_A_CATALOG_FIELDS, 'Recovery-A catalog evidence');
-  for (const field of RECOVERY_A_CATALOG_FIELDS) {
-    if (typeof evidence.catalog[field] !== 'boolean') throw new Error(`Invalid Recovery-A catalog ${field}`);
+  requireNonEmpty(evidence.snapshot_identifier, 'evidence snapshot_identifier');
+  requireNonEmpty(evidence.maintenance_window_id, 'evidence maintenance_window_id');
+  if (typeof evidence.captured_at !== 'string' || !Number.isFinite(Date.parse(evidence.captured_at))
+    || new Date(evidence.captured_at).toISOString() !== evidence.captured_at) {
+    throw new Error('Invalid Recovery-A evidence captured_at');
   }
-  exact(evidence.counts, RECOVERY_A_COUNTS_FIELDS, 'Recovery-A count evidence');
-  for (const field of RECOVERY_A_COUNTS_FIELDS) integer(evidence.counts[field], `Recovery-A count ${field}`, 0);
+  if (release && (evidence.service_commit !== release.serviceCommit || evidence.image_digest !== release.imageDigest)) {
+    refuse('Recovery-A evidence was produced by a different Service artifact than the reviewed candidate identity');
+  }
+  if (inputs && (evidence.snapshot_identifier !== inputs.snapshot_identifier
+    || evidence.maintenance_window_id !== inputs.maintenance_window_id)) {
+    refuse('Recovery-A evidence names a different snapshot or maintenance window than the explicit dispatch inputs');
+  }
+  if (evidence.schema_version !== 35 || evidence.journal_rows !== 42 || evidence.local_journal_length !== 41) {
+    refuse(`Recovery-A evidence must be schema 35 / journal 42 with the 41-entry candidate journal; observed schema ${String(evidence.schema_version)} rows ${String(evidence.journal_rows)} local_journal_length ${String(evidence.local_journal_length)}`);
+  }
+  exact(evidence.journal_row_0041, RECOVERY_A_JOURNAL_ROW_FIELDS, 'reverse_0041_evidence journal_row_0041');
+  integer(evidence.journal_row_0041.id, 'Recovery-A evidence journal_row_0041.id', 1);
+  matches(evidence.journal_row_0041.hash, HASH, 'Recovery-A evidence journal_row_0041.hash');
+  integer(evidence.journal_row_0041.created_at, 'Recovery-A evidence journal_row_0041.created_at', 0);
+  if (evidence.journal_row_0041.hash !== RECOVERY_A_RETIRED_MIGRATION.hash
+    || evidence.journal_row_0041.created_at !== RECOVERY_A_RETIRED_MIGRATION.created_at) {
+    refuse('Recovery-A evidence journal_row_0041 is not the exact 0041_service_actions hash and created_at');
+  }
+  exact(evidence.catalog, RECOVERY_A_CATALOG_FIELDS, 'reverse_0041_evidence catalog');
+  if (evidence.catalog.table !== RECOVERY_A_CATALOG_EXPECTATION.table
+    || evidence.catalog.columns !== RECOVERY_A_CATALOG_EXPECTATION.columns
+    || evidence.catalog.constraints !== RECOVERY_A_CATALOG_EXPECTATION.constraints
+    || evidence.catalog.indexes !== RECOVERY_A_CATALOG_EXPECTATION.indexes) {
+    refuse('Recovery-A evidence catalog does not name the exact 0041 additions: table service_actions, 31 columns, 8 constraints, 10 indexes');
+  }
+  for (const [name, minimum] of [['columns_total', 31], ['constraints_total', 8],
+    ['indexes_total', 10], ['tables_total', 1]]) {
+    integer(evidence.catalog[name], `Recovery-A evidence catalog.${name}`, minimum);
+  }
+  for (const name of ['columns_digest', 'constraints_digest', 'indexes_digest', 'tables_digest']) {
+    matches(evidence.catalog[name], HASH, `Recovery-A evidence catalog.${name}`);
+  }
+  exact(evidence.counts, RECOVERY_A_COUNT_FIELDS, 'reverse_0041_evidence counts');
+  for (const field of RECOVERY_A_COUNT_FIELDS) integer(evidence.counts[field], `Recovery-A evidence counts.${field}`, 0);
+  const nonzero = RECOVERY_A_COUNT_FIELDS.filter((field) => evidence.counts[field] !== 0);
+  if (nonzero.length) {
+    refuse(`Recovery-A evidence reports nonzero ${nonzero.map((field) => `${field}=${evidence.counts[field]}`).join(', ')}; Recovery-A requires exactly zero service_actions rows in any status, zero non-null service_action_id links and zero legacy action-shaped residue`);
+  }
+  exact(evidence.active_work, RECOVERY_A_ACTIVE_WORK_FIELDS, 'reverse_0041_evidence active_work');
+  for (const field of RECOVERY_A_ACTIVE_WORK_FIELDS) integer(evidence.active_work[field], `Recovery-A evidence active_work.${field}`, 0);
+  matches(evidence.preservation_digest, HASH, 'Recovery-A evidence preservation_digest');
+  if (reverse0041PreservationDigest(evidence.preservation) !== evidence.preservation_digest) {
+    refuse('Recovery-A evidence preservation map does not hash to preservation_digest');
+  }
   return evidence;
 }
 
-function assertAppliedJournalRowsMatchAsset(applied, asset, from, count) {
-  for (let index = 0; index < count; index++) {
-    const row = applied[index];
+/**
+ * Parse the Service one-shot's stdout. Every non-empty line must be one JSON
+ * object. Allowed shapes: optional evidence then exactly one result, or a single
+ * result-only line for gates that refuse before the evidence is printed. Two
+ * evidence lines, a result before evidence, extra lines or anything else refuse.
+ */
+export function parseReverse0041Stdout(stdout) {
+  let lines;
+  if (typeof stdout === 'string') lines = stdout.split(/\r?\n/);
+  else if (Array.isArray(stdout)) lines = stdout;
+  else throw new Error('Recovery-A stdout is not a string or line array');
+  const records = [];
+  for (const [index, line] of lines.entries()) {
+    if (typeof line !== 'string') throw new Error(`Recovery-A stdout line ${index + 1} is not a string`);
+    if (line.trim() === '') continue;
+    let value;
+    try { value = parseJson(line); } catch (error) { throw new Error(`Recovery-A stdout line ${index + 1} is not one canonical JSON line: ${error?.message ?? error}`); }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Recovery-A stdout line ${index + 1} is not a JSON object`);
+    records.push(value);
+  }
+  if (records.length === 0) throw new Error('Recovery-A stdout carried no result line');
+  if (records.length > 2) throw new Error(`Recovery-A stdout carried ${records.length} lines; only one evidence and one result are allowed`);
+  let evidence = null;
+  let result;
+  if (records.length === 2) {
+    if (records[0].result !== RECOVERY_A_EVIDENCE_RESULT) {
+      throw new Error('Recovery-A stdout must print reverse_0041_evidence before its single result line');
+    }
+    evidence = records[0];
+    result = records[1];
+  } else {
+    result = records[0];
+    if (result.result === RECOVERY_A_EVIDENCE_RESULT) throw new Error('Recovery-A stdout carried reverse_0041_evidence with no result line');
+  }
+  return { evidence, result };
+}
+
+/**
+ * Validate the one result line against the process exit code and, for a
+ * completed result, against the already-validated evidence line.
+ */
+export function validateReverse0041Result(result, { exitCode, release, inputs, evidence } = {}) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Recovery-A result is not an object');
+  if (typeof result.code !== 'string' || result.code.length === 0) throw new Error('Invalid Recovery-A result code');
+  if (result.result === RECOVERY_A_COMPLETED_RESULT) {
+    exact(result, RECOVERY_A_COMPLETED_FIELDS, 'reverse_0041_completed');
+    if (result.code !== RECOVERY_A_OK) throw new Error(`reverse_0041_completed code ${result.code} is not ${RECOVERY_A_OK}`);
+    if (!evidence) throw new Error('reverse_0041_completed requires the preceding reverse_0041_evidence line');
+    validateReverse0041Evidence(evidence, { release, inputs });
+    if (result.service_commit !== evidence.service_commit || result.image_digest !== evidence.image_digest
+      || result.snapshot_identifier !== evidence.snapshot_identifier
+      || result.maintenance_window_id !== evidence.maintenance_window_id) {
+      refuse('reverse_0041_completed does not name the same Service artifact, snapshot and maintenance window as its evidence line');
+    }
+    if (release && (result.service_commit !== release.serviceCommit || result.image_digest !== release.imageDigest)) {
+      refuse('reverse_0041_completed names a different Service artifact than the reviewed candidate identity');
+    }
+    if (inputs && (result.snapshot_identifier !== inputs.snapshot_identifier
+      || result.maintenance_window_id !== inputs.maintenance_window_id)) {
+      refuse('reverse_0041_completed names a different snapshot or maintenance window than the explicit dispatch inputs');
+    }
+    if (result.from_schema_version !== 35 || result.to_schema_version !== 34
+      || result.journal_rows_before !== 42 || result.journal_rows_after !== 41) {
+      refuse('reverse_0041_completed does not report the exact 35/42 → 34/41 transition');
+    }
+    integer(result.deleted_journal_id, 'reverse_0041_completed deleted_journal_id', 1);
+    if (result.deleted_journal_id !== evidence.journal_row_0041.id) {
+      refuse('reverse_0041_completed deleted_journal_id does not equal the evidence journal_row_0041.id');
+    }
+    matches(result.preservation_digest, HASH, 'reverse_0041_completed preservation_digest');
+    if (result.preservation_digest !== evidence.preservation_digest) {
+      refuse('reverse_0041_completed preservation_digest differs from the pre-change evidence');
+    }
+    if (exitCode !== RECOVERY_A_EXIT.completed) throw new Error(`reverse_0041_completed requires exit 0, observed ${String(exitCode)}`);
+    return 'completed';
+  }
+  if (result.result === RECOVERY_A_REFUSED_RESULT || result.result === RECOVERY_A_INDETERMINATE_RESULT) {
+    if (typeof result.reason !== 'string') throw new Error('Invalid Recovery-A result reason');
+    if (result.changed !== false) throw new Error('Recovery-A result changed must be false');
+    if (result.result === RECOVERY_A_REFUSED_RESULT) {
+      if (result.committed !== false) throw new Error('reverse_0041_refused committed must be false');
+      if (exitCode !== RECOVERY_A_EXIT.refused) throw new Error(`reverse_0041_refused requires exit 2, observed ${String(exitCode)}`);
+      return 'refused';
+    }
+    if (result.committed !== true) throw new Error('reverse_0041_indeterminate committed must be true');
+    if (exitCode !== RECOVERY_A_EXIT.indeterminate) throw new Error(`reverse_0041_indeterminate requires exit 3, observed ${String(exitCode)}`);
+    return 'indeterminate';
+  }
+  throw new Error(`Unknown Recovery-A result ${String(result.result)}`);
+}
+
+/**
+ * Validate the post-state `anywear_applied_schema` record read through the
+ * candidate Service image's existing read-only verify command: schema 34,
+ * journal 41, local journal 41, and each applied row equal to the sealed
+ * candidate migration (tag/hash/created_at). The first-41 preservation is the
+ * Service transaction's own post-commit verification; this is Infra's read-only
+ * confirmation that the committed state is exactly the schema-34 candidate.
+ */
+export function assertRecoveryAPostSchema(record, { asset }) {
+  validateSchemaAsset(asset);
+  validateAppliedSchemaRecord(record);
+  if (record.journal_table_present !== true || record.applied_schema_version !== 34
+    || record.applied.length !== 41 || record.local_journal_length !== 41) {
+    refuse(`Recovery-A post-state must be the read-only applied schema record schema 34/journal 41: table ${String(record.journal_table_present)} version ${String(record.applied_schema_version)} rows ${record.applied.length} local_journal ${record.local_journal_length}`);
+  }
+  for (let index = 0; index < 41; index++) {
+    const row = record.applied[index];
     const migration = asset.migrations[index];
     if (row?.tag !== migration.id || row.hash !== migration.sha256 || row.created_at !== migration.created_at) {
-      throw new Error(`Recovery-A applied journal row ${index} does not match the sealed candidate migration ${migration.id}`);
+      refuse(`Recovery-A post-state applied journal row ${index} does not match the sealed candidate migration ${migration.id}`);
     }
   }
-}
-
-/**
- * Validate the fresh pre-change evidence: candidate image identity, schema
- * 35 / journal 42, the exact 0041 tail (hash/created_at, tag null beyond the
- * 41-entry candidate journal), the 0041 catalog present, and EXACTLY zero
- * service_actions rows in any status plus zero non-null link values. Any
- * nonzero count, mismatch or unreadable evidence refuses before any launch.
- */
-export function assertRecoveryAPreState(evidence, { asset, release }) {
-  validateRecoveryAEvidence(evidence);
-  assertRecoveryACandidateAsset(asset);
-  if (evidence.service_commit !== release.serviceCommit || evidence.image_digest !== release.imageDigest) {
-    refuse('Recovery-A evidence was read by a different Service artifact than the reviewed candidate identity');
-  }
-  const journal = evidence.journal;
-  if (journal.journal_table_present !== true
-    || journal.applied_schema_version !== 35
-    || journal.applied.length !== 42
-    || journal.local_journal_length !== 41) {
-    refuse(`Recovery-A pre-state must be schema 35/journal 42 observed by the 41-entry candidate: `
-      + `table ${String(journal.journal_table_present)} version ${String(journal.applied_schema_version)} `
-      + `rows ${journal.applied.length} local_journal ${journal.local_journal_length}`);
-  }
-  assertAppliedJournalRowsMatchAsset(journal.applied, asset, 0, 41);
-  const tail = journal.applied[41];
-  if (tail.hash !== RECOVERY_A_RETIRED_MIGRATION.hash
-    || tail.created_at !== RECOVERY_A_RETIRED_MIGRATION.created_at
-    || tail.tag !== null) {
-    refuse('Recovery-A pre-state requires the 42nd applied row to be the exact 0041_service_actions row '
-      + `(hash ${RECOVERY_A_RETIRED_MIGRATION.hash}, created_at ${RECOVERY_A_RETIRED_MIGRATION.created_at}, tag null against the 41-entry candidate journal); `
-      + `observed hash ${tail.hash} created_at ${tail.created_at} tag ${String(tail.tag)}`);
-  }
-  if (!evidence.catalog.service_actions_table
-    || !evidence.catalog.async_tasks_service_action_id
-    || !evidence.catalog.outfit_generations_service_action_id) {
-    refuse('Recovery-A pre-state requires the complete 0041 catalog: service_actions table, async_tasks.service_action_id and outfit_generations.service_action_id');
-  }
-  if (evidence.counts.service_actions_rows !== 0
-    || evidence.counts.async_tasks_service_action_id_non_null !== 0
-    || evidence.counts.outfit_generations_service_action_id_non_null !== 0) {
-    refuse('Recovery-A pre-state requires exactly zero service_actions rows in ANY status and zero non-null service_action_id links; '
-      + `observed rows ${evidence.counts.service_actions_rows}, async_tasks links ${evidence.counts.async_tasks_service_action_id_non_null}, `
-      + `outfit_generations links ${evidence.counts.outfit_generations_service_action_id_non_null}. Anything nonzero stops with zero DDL for a separately reviewed disposition`);
-  }
-  return evidence;
-}
-
-/**
- * Validate the committed post-state: schema 34 / journal 41, the first 41
- * applied rows byte-identical to the pre-change baseline, the 0041 table and
- * both link columns gone, and zero rows/links. Leaving schema 35 is not compliant.
- */
-export function assertRecoveryAPostState(evidence, { asset, release, before }) {
-  validateRecoveryAEvidence(evidence);
-  assertRecoveryACandidateAsset(asset);
-  if (evidence.service_commit !== release.serviceCommit || evidence.image_digest !== release.imageDigest) {
-    refuse('Recovery-A post-state evidence was read by a different Service artifact than the reviewed candidate identity');
-  }
-  const journal = evidence.journal;
-  if (journal.journal_table_present !== true
-    || journal.applied_schema_version !== 34
-    || journal.applied.length !== 41
-    || journal.local_journal_length !== 41) {
-    refuse(`Recovery-A post-state must be schema 34/journal 41: table ${String(journal.journal_table_present)} `
-      + `version ${String(journal.applied_schema_version)} rows ${journal.applied.length} local_journal ${journal.local_journal_length}`);
-  }
-  assertAppliedJournalRowsMatchAsset(journal.applied, asset, 0, 41);
-  if (canonicalJson(journal.applied) !== canonicalJson(before.journal.applied.slice(0, 41))) {
-    refuse('Recovery-A post-state: the first 41 applied journal rows are not identical to the verified pre-change baseline');
-  }
-  if (evidence.catalog.service_actions_table
-    || evidence.catalog.async_tasks_service_action_id
-    || evidence.catalog.outfit_generations_service_action_id) {
-    refuse('Recovery-A post-state still reports a 0041 object (service_actions table or a service_action_id column)');
-  }
-  if (evidence.counts.service_actions_rows !== 0
-    || evidence.counts.async_tasks_service_action_id_non_null !== 0
-    || evidence.counts.outfit_generations_service_action_id_non_null !== 0) {
-    refuse('Recovery-A post-state requires zero service_actions rows and zero non-null service_action_id links');
-  }
-  return evidence;
+  return record;
 }
 
 /**
@@ -610,7 +739,7 @@ export async function verifyRecoveryASnapshot(io, inputs, { nowMs } = {}) {
   };
 }
 
-/** A non-zero one-shot exit whose post-state evidence shows 34/41: never a success. */
+/** A non-zero one-shot exit whose Service result is indeterminate (commit outcome unknown), never a success. */
 export class RecoveryAIndeterminateError extends Error {
   constructor(message, options = {}) {
     super(message, options);
@@ -632,13 +761,19 @@ function recoveryRevision(release) {
 /**
  * The candidate Recovery-A operation. Requires the separate operation name, the
  * explicit authorization flag + maintenance window + snapshot, the sealed
- * schema-34/journal-41 candidate asset, quiescence, a verified snapshot, fresh
- * pre-state evidence, exactly one launch through the caller-supplied Service
- * interface (no command is invented here), and exact post-state verification.
+ * schema-34/journal-41 candidate asset, quiescence and a verified snapshot, then
+ * launches the Service-owned `node dist/reverse-0041.js` one-shot exactly once
+ * through the caller-supplied `launch` boundary (there is no dispatch wiring).
+ *
+ * `launch(io, { revision, inputs, asset, command })` must resolve to
+ * `{ exitCode, stdout }` for that one process. `readPostState` resolves the
+ * read-only `anywear_applied_schema` record for a completed result; without it a
+ * completed result is never reported as success. The Service result's refused and
+ * indeterminate classes never become success here.
  */
 export async function runRecoveryACandidate({
   io, env, release, asset,
-  readEvidence, launch,
+  launch, readPostState,
   assertQuiescence = assertRecoveryAQuiescence,
   verifySnapshot = verifyRecoveryASnapshot,
   nowMs,
@@ -646,40 +781,40 @@ export async function runRecoveryACandidate({
   const inputs = recoveryAAuthorization(env);
   const revision = recoveryRevision(release);
   assertRecoveryACandidateAsset(asset);
-  if (typeof readEvidence !== 'function' || typeof launch !== 'function') {
-    throw new Error('Recovery-A requires the Service-owned read-only evidence reader and exact one-shot launch interface; refusing with nothing launched');
+  if (typeof launch !== 'function') {
+    throw new Error('Recovery-A requires the Service-owned one-shot launch returning {exitCode, stdout}; refusing with nothing launched');
   }
   const quiescence = await assertQuiescence(io);
   const snapshot = await verifySnapshot(io, inputs, { nowMs });
-  const before = await readEvidence({ io, revision, asset, phase: 'before' });
-  assertRecoveryAPreState(before, { asset, release });
-  let launched;
+  let outcome;
   try {
-    launched = await launch(io, { revision, inputs, asset, before });
+    outcome = await launch(io, { revision, inputs, asset, command: RECOVERY_A_CANDIDATE.service_command });
   } catch (error) {
-    let after;
-    try { after = await readEvidence({ io, revision, asset, phase: 'after-launch-error' }); }
-    catch { throw error; }
-    try { assertRecoveryAPostState(after, { asset, release, before }); }
-    catch {
-      // The database still matches the verified pre-change baseline: the
-      // Service transaction rolled back; surface the original launch failure.
-      throw new Error(`Recovery-A one-shot failed and the post-state is still the schema-35/journal-42 baseline (transaction rolled back): ${error?.message ?? error}`, { cause: error });
-    }
-    throw new RecoveryAIndeterminateError('Recovery-A one-shot exited non-zero but the post-state evidence is already schema 34/journal 41; the transaction committed or partially committed. Do NOT automatically re-run; operator review is required', { cause: error });
+    throw new Error(`Recovery-A one-shot launch threw before returning stdout/exit evidence; no success is claimed and the run must not be retried blindly: ${error?.message ?? error}`, { cause: error });
   }
-  const after = await readEvidence({ io, revision, asset, phase: 'after' });
-  assertRecoveryAPostState(after, { asset, release, before });
+  const exitCode = outcome?.exitCode;
+  if (!Number.isSafeInteger(exitCode)) throw new Error('Recovery-A one-shot returned no integer exit code');
+  const { evidence, result } = parseReverse0041Stdout(outcome?.stdout);
+  if (evidence) validateReverse0041Evidence(evidence, { release, inputs });
+  const kind = validateReverse0041Result(result, { exitCode, release, inputs, evidence });
+  if (kind === 'refused') {
+    throw new Error(`Recovery-A refused before any change (exit 2, ${result.code}): ${result.reason}; changed=false committed=false; zero DDL ran`);
+  }
+  if (kind === 'indeterminate') {
+    throw new RecoveryAIndeterminateError(`Recovery-A indeterminate (exit 3, ${result.code}): ${result.reason}; committed=true changed=false. Do NOT retry blindly; operator review is required`);
+  }
+  if (typeof readPostState !== 'function') {
+    throw new Error('Recovery-A result is reverse_0041_completed but Infra has no read-only post-state schema verification; refusing to report success without it');
+  }
+  const post = await readPostState({ io, revision, asset, evidence, result });
+  assertRecoveryAPostSchema(post, { asset });
   return {
     operation: RECOVERY_A_CANDIDATE.operation,
     maintenance_window_id: inputs.maintenance_window_id,
     snapshot_identifier: inputs.snapshot_identifier,
     release: { tag: release.releaseTag, serviceCommit: release.serviceCommit, imageDigest: release.imageDigest },
-    quiescence,
-    snapshot,
-    before, after, one_shot: launched ?? null,
-    schema: { from: 35, to: 34 },
-    journal: { from: 42, to: 41 },
+    quiescence, snapshot, evidence, result, exit_code: exitCode, post_state: post,
+    schema: { from: 35, to: 34 }, journal: { from: 42, to: 41 },
   };
 }
 

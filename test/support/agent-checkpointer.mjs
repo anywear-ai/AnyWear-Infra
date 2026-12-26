@@ -1,4 +1,3 @@
-import assert from 'node:assert/strict';
 import {
   AGENT_CHECKPOINTER_LOCK_KEY, AGENT_CHECKPOINTER_MIGRATION_ROWS, AGENT_CHECKPOINTER_PACKAGE,
   AGENT_CHECKPOINTER_PROTOCOL, AGENT_CHECKPOINTER_READINESS_CHECKS,
@@ -30,19 +29,4 @@ export function agentCheckpointer(overrides = {}) {
     },
     ...overrides,
   };
-}
-
-/** A hypothetical distinct-role declaration: used only to prove the role gate can pass. */
-export function distinctRoleCheckpointer() {
-  const declaration = agentCheckpointer();
-  declaration.roles = {
-    runtime: { ...declaration.roles.runtime, login: 'anywear_agent_runtime',
-      schema_privileges: 'hypothetical_runtime_dml_only_login' },
-    migrate: { ...declaration.roles.migrate, login: 'anywear_agent_migrate' },
-  };
-  return declaration;
-}
-
-export function assertShippedRoles() {
-  assert.deepEqual(agentCheckpointer().roles, AGENT_CHECKPOINTER_ROLES);
 }

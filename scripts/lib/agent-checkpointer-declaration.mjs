@@ -31,10 +31,11 @@ export const AGENT_CHECKPOINTER_READINESS_FAILURE_REASONS = Object.freeze([
 export const AGENT_CHECKPOINTER_LOCK_KEY = 559005590001;
 // The Agent owner's exact role declaration. It is deliberately honest: both task
 // families share the single database-owner login, so `ddl`/`calls_setup` describe
-// the task/code path and NOT PostgreSQL grants. Infra does not upgrade this into a
-// database-grant claim; `assertCheckpointDatabaseRoleSeparation` in
-// checkpoint-memory.mjs refuses the shared login where the approved gate asks for
-// a runtime role limited to DML at the grant layer.
+// the task/code path and NOT PostgreSQL grants. User decision Option A (Beta
+// deviation) approves that limitation and waives the contract's "runtime role
+// DML-only tests" item; runtime is NOT DML-only at the PostgreSQL grant layer.
+// `assertCheckpointDatabaseRoleSeparation` in checkpoint-memory.mjs records the
+// waiver and refuses any other role claim (including a false DB-grant DML-only word).
 export const AGENT_CHECKPOINTER_ROLES = Object.freeze({
   runtime: Object.freeze({
     login: 'anywear_agent', ddl: false, calls_setup: false,

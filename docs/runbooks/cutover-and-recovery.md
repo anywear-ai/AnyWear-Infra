@@ -407,16 +407,28 @@ are forward-only through a new reviewed Agent setup.
   `CHECKPOINT_SETUP_AUTHORIZED=true` flag, a recorded maintenance window, the valid
   declaration, proven quiescence and a read-only pre/post probe.
 - `recover-service-0041` is the separately authorized candidate operation for
-  Recovery-A. It requires `RECOVERY_A_AUTHORIZED=true`, a maintenance window, the
-  recorded snapshot identifier, the sealed schema-34/journal-41 Service candidate
-  artifact, quiescence, a fresh snapshot attestation, schema-35/journal-42 evidence
-  with the exact `0041_service_actions` tail, the complete 0041 catalog, **exactly
-  zero** `service_actions` rows in any status and **zero** non-null
-  `service_action_id` links, exactly one launch of the Service-owned one-shot, and
-  exact post-state verification (schema 34/journal 41, first 41 journal rows
-  preserved, 0041 objects gone). Leaving schema 35 is not compliant. Service owns
-  the transaction and its existing migration advisory lock (`2031001`); Infra does
-  not define a Service entry point until the Service owner confirms it.
+  Recovery-A. It requires `RECOVERY_A_AUTHORIZED=true`, the Service's two
+  confirmation variables `RECOVERY_A_MAINTENANCE_WINDOW_ID` and
+  `RECOVERY_A_SNAPSHOT_IDENTIFIER` (both trimmed, non-empty), the sealed
+  schema-34/journal-41 Service candidate artifact, quiescence and a verified
+  snapshot, then launches the Service-owned `node dist/reverse-0041.js` one-shot
+  (Service PR #218 head `aaef3ff8c7984b489a93ac2e1a4b262e5c762ebc`) exactly once.
+  It consumes the real stdout JSON lines: one optional `reverse_0041_evidence`
+  line (schema 35 / journal 42 / 41-entry local journal, exact 0041
+  `journal_row_0041` hash+created_at, catalog 31 columns / 8 constraints / 10
+  indexes with digests, **zero** `service_actions_rows`, **zero**
+  `outfit_generations_service_action_links` / `async_tasks_service_action_links`,
+  **zero** `legacy_action_tasks` / `legacy_action_generations`, recorded
+  `active_work`, and a self-consistent preservation digest) then exactly one
+  `reverse_0041_completed` | `reverse_0041_refused` | `reverse_0041_indeterminate`
+  line with exit 0 / 2 / 3. A refusal is never success; indeterminate is a
+  committed-outcome-unknown error and is never retried blindly. A completed result
+  requires `REVERSE_0041_OK`, the exact 35/42 → 34/41 fields, the actual deleted
+  journal id and the same preservation digest, followed by a read-only
+  `anywear_applied_schema` post-state record showing schema 34 / journal 41 and
+  all 41 rows equal to the candidate journal. Leaving schema 35 is not compliant.
+  Service owns the transaction under migration advisory lock `2031001`; Infra
+  never sends SQL.
 
 Neither operation name appears in `workflowOperations`, `operationRoles`,
 `mutate.yml` or a `runtime-operation.mjs` branch. The gates live in
@@ -437,16 +449,15 @@ least 27 and the deployed `/chat/health` to carry the new protocol/schema/floor;
 `publish-client` requires the bundle's `client_version` at least 28. Nothing has
 been published, deployed or accepted, and no old #554 artifact is reused.
 
-### Open premise / deviation
+### Approved Beta deviation (Option A)
 
-The approved validation gate calls for a runtime database role limited to DML.
-The Agent's shipped artifact declares the honest existing state: one database-owner
-login, `anywear_agent`, is shared by the runtime and migrate task families; `ddl`
-and `calls_setup` describe the task/code path, not PostgreSQL grants. The
-`assertCheckpointDatabaseRoleSeparation` gate **fails closed** for that declaration
-and names the deviation, so the setup candidate cannot pass until the worker/user
-either records this as an accepted limitation or adds a distinct DML-only runtime
-role. This runbook makes no claim that the approved runtime-grant separation is
-met. Recovery-A's Service-side entry point/evidence record naming is also awaiting
-the Service owner's confirmed contract; the Infra definition has no invented
-command.
+User decision Option A accepts the single existing `anywear_agent` database-owner
+login/secret for both the runtime and migrate task families; no second DML-only
+PostgreSQL runtime role is built. The approved separation is only the distinct ECS
+task roles and code paths (`roles.runtime` `ddl:false`, `calls_setup:false`;
+`roles.migrate` `ddl:true`, `calls_setup:true`). Runtime is **not** DML-only at the
+PostgreSQL grant layer, and the contract validation item "runtime role DML-only
+tests" is waived as an approved Beta limitation — no database-grant claim is made.
+`assertCheckpointDatabaseRoleSeparation` records the waiver (decision
+`anywear-issue-559-option-a-beta-deviation`), accepts only the exact shipped honest
+`roles` object, and refuses a different login or a false DB-grant DML-only wording.
