@@ -440,12 +440,20 @@ authorization input remains a later, separately reviewed change. The existing
 ### Candidate tuple and caps
 
 The candidate tuple is Client compiled **28**, Agent chat floor **28** and Service
-global compiled floor **27**. `GET /chat/capabilities` must advertise
+global compiled floor **27**. `GET /chat/capabilities` advertises
 `chat_protocol: "durable-checkpoint-v1"`, `durable_checkpoint` v1 and
-`checkpoint_memory` v1 at `min_client_version: 28`; `/chat/health` must carry the
-protocol and Agent schema 8. Gates refuse Client compiled 26, Agent schema 7 and
-Service schema 35. `deploy-agent` now requires the live Service floor to be at
-least 27 and the deployed `/chat/health` to carry the new protocol/schema/floor;
+`checkpoint_memory` v1 at `min_client_version: 28` (and top-level
+`min_client_version: 28`). `/chat/health.minimum_client_version` keeps its approved
+existing meaning: the **Service global floor** (27, equal to the sealed
+`service_contract.client_version`) — it is **not** the Agent chat floor. Infra
+replays the actual chat-floor source at the immutable Agent commit
+(`src/chat/types.ts`: `CHAT_MIN_CLIENT_VERSION` and the capability declarations) to
+require chat floor 28; `/chat/health` must also carry `chat_protocol` and Agent
+schema 8. Gates refuse Client compiled 26, Agent schema 7 and Service schema 35.
+`deploy-agent` requires the live Service floor to be at least 27 (health
+`minimum_client_version` >= 27 equal to the sealed contract floor) and the
+deployed `/chat/health` to carry the new protocol and schema; the credential-free
+verify job refuses an Agent whose replayed chat floor is below 28.
 `publish-client` requires the bundle's `client_version` at least 28. Nothing has
 been published, deployed or accepted, and no old #554 artifact is reused.
 

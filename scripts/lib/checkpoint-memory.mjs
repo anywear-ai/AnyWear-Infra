@@ -134,23 +134,81 @@ export function assertCheckpointMemoryCapabilities(capabilities) {
       refuse(`${name} must be version ${expected.version} at min_client_version ${expected.min_client_version}`);
     }
   }
-  if (capabilities.min_client_version !== undefined) {
-    integer(capabilities.min_client_version, 'checkpoint-memory capabilities min_client_version', 0);
-    if (capabilities.min_client_version < 28) refuse('capabilities min_client_version is below 28');
-  }
+  integer(capabilities.min_client_version, 'checkpoint-memory capabilities min_client_version', 0);
+  if (capabilities.min_client_version < 28) refuse('capabilities min_client_version is below 28');
   return capabilities;
 }
 
-/** `/chat/health` must expose the #559 protocol and Agent schema version. */
+/**
+ * `/chat/health.minimum_client_version` is the Service global floor (the sealed
+ * `service_contract.client_version`), NOT the Agent chat floor. The approved
+ * contract keeps that field's existing meaning; the Agent chat floor 28 lives in
+ * `/chat/capabilities` and in the sealed Agent source replayed below. The deploy
+ * gate therefore requires the Service global floor >= 27 (refusing old 26), the
+ * #559 chat protocol and Agent schema 8, and that the health floor equals the
+ * sealed Service contract floor it carries.
+ */
 export function assertAgentChatHealth(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid agent chat health response');
   if (body.status !== 'ok') refuse(`agent chat health status is ${String(body.status)}`);
-  assertAgentChatFloor(body.minimum_client_version);
+  if (!body.service_contract || typeof body.service_contract !== 'object' || Array.isArray(body.service_contract)) {
+    throw new Error('Invalid /chat/health service_contract');
+  }
+  integer(body.service_contract.client_version, '/chat/health service_contract.client_version', 0);
+  assertServiceGlobalFloor(body.minimum_client_version);
+  if (body.minimum_client_version !== body.service_contract.client_version) {
+    refuse(`/chat/health minimum_client_version ${body.minimum_client_version} is not the sealed service_contract.client_version ${body.service_contract.client_version}; health reports the Service global floor, not the Agent chat floor 28 (see /chat/capabilities)`);
+  }
   if (body.chat_protocol !== CHECKPOINT_MEMORY_TUPLE.agent.chat_protocol) {
     refuse(`/chat/health chat_protocol ${String(body.chat_protocol)} is not durable-checkpoint-v1`);
   }
   assertAgentSchemaVersion(body.schema_version);
   return body;
+}
+
+export const AGENT_CHAT_TYPES_PATH = 'src/chat/types.ts';
+const AGENT_CHAT_PROTOCOL_LINE = "export const CHAT_PROTOCOL = 'durable-checkpoint-v1' as const;";
+const AGENT_CHAT_DURABLE_CAPABILITY_LINE = 'export const DURABLE_CHECKPOINT_CAPABILITY = Object.freeze({ version: 1, min_client_version: CHAT_MIN_CLIENT_VERSION });';
+const AGENT_CHAT_CHECKPOINT_CAPABILITY_LINE = 'export const CHECKPOINT_MEMORY_CAPABILITY = Object.freeze({ version: 1, min_client_version: CHAT_MIN_CLIENT_VERSION });';
+const AGENT_CHAT_FLOOR_LINE = /^export const CHAT_MIN_CLIENT_VERSION = (0|[1-9][0-9]*) as const;$/;
+
+/**
+ * Replay the Agent-owned compiled chat floor from the actual source the sealed
+ * image was built from (`src/chat/types.ts` at the immutable agent commit). This
+ * is the chat-floor source; `/chat/health.minimum_client_version` is only the
+ * Service global floor. A missing/shifted declaration, a chat floor below 28,
+ * a wrong protocol, or capability declarations that do not use the floor refuse.
+ */
+export function assertAgentChatContractSource(source) {
+  if (typeof source !== 'string' || source.length === 0 || source.length > 1024 * 1024) {
+    throw new Error('The Agent src/chat/types.ts source is missing or unreadable');
+  }
+  const lines = source.split(/\r?\n/);
+  const count = (line) => lines.filter((entry) => entry === line).length;
+  for (const [label, line] of [
+    ['CHAT_PROTOCOL', AGENT_CHAT_PROTOCOL_LINE],
+    ['DURABLE_CHECKPOINT_CAPABILITY', AGENT_CHAT_DURABLE_CAPABILITY_LINE],
+    ['CHECKPOINT_MEMORY_CAPABILITY', AGENT_CHAT_CHECKPOINT_CAPABILITY_LINE],
+  ]) {
+    const observed = count(line);
+    if (observed !== 1) {
+      throw new Error(`The Agent src/chat/types.ts must carry exactly one anchored ${label} declaration; found ${observed}`);
+    }
+  }
+  const floorLines = lines.filter((line) => AGENT_CHAT_FLOOR_LINE.test(line));
+  if (floorLines.length !== 1) {
+    throw new Error(`The Agent src/chat/types.ts must carry exactly one anchored CHAT_MIN_CLIENT_VERSION declaration; found ${floorLines.length}`);
+  }
+  const floor = Number(AGENT_CHAT_FLOOR_LINE.exec(floorLines[0])[1]);
+  assertAgentChatFloor(floor);
+  const capabilities = {
+    chat_protocol: CHECKPOINT_MEMORY_TUPLE.agent.chat_protocol,
+    min_client_version: floor,
+    durable_checkpoint: { version: 1, min_client_version: floor },
+    checkpoint_memory: { version: 1, min_client_version: floor },
+  };
+  assertCheckpointMemoryCapabilities(capabilities);
+  return { chat_protocol: capabilities.chat_protocol, chat_min_client_version: floor, capabilities };
 }
 
 // ---------------------------------------------------------------------------

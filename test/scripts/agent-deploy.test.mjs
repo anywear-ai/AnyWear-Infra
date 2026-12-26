@@ -390,7 +390,7 @@ const settledService = () => ({
   baselineDeploymentIds: ['ecs-svc/1'],
 });
 const chatHealthBody = () => ({ status: 'ok', agent_commit: AGENT_COMMIT, agent_image_digest: IMAGE_DIGEST,
-  service_contract: { api_commit: API_COMMIT, client_version: 27 }, minimum_client_version: 28,
+  service_contract: { api_commit: API_COMMIT, client_version: 27 }, minimum_client_version: 27,
   chat_protocol: 'durable-checkpoint-v1', schema_version: 8 });
 
 test('a passing deploy prints probe_path on the bake gate line after the health line', async () => {
@@ -432,7 +432,7 @@ test('a passing deploy prints probe_path on the bake gate line after the health 
     agent_commit: AGENT_COMMIT,
     agent_image_digest: IMAGE_DIGEST,
     service_commit: SERVICE_COMMIT,
-    minimum_client_version: 28,
+    minimum_client_version: 27,
     template_parameters: {
       AgentImageDigest: IMAGE_DIGEST,
       AgentCommitSha: AGENT_COMMIT,
@@ -467,11 +467,21 @@ test('the settle-time identity proof reads /chat/health and names each mismatche
         return { ok: true, status: 200, json: async () => altered };
       } }), new RegExp(`/chat/health identity differs: ${escapeRegExp(field)} `), field);
   }
-  // Issue #559: an old v7 Agent response (floor 26, durable-messages protocol,
-  // schema 7) is refused immediately, never polled as a transient unavailability.
+  // Issue #559: `/chat/health.minimum_client_version` is the Service global floor
+  // (27), equal to the sealed service_contract.client_version. Health is NOT the
+  // chat-floor channel. Old responses (Service floor 26, durable-messages
+  // protocol, schema 7) refuse immediately, never polled as unavailability.
+  const { chat_protocol: _noProtocol, ...healthWithoutProtocol } = chatHealthBody();
+  const { schema_version: _noSchema, ...healthWithoutSchema } = chatHealthBody();
   for (const [label, altered, pattern] of [
-    ['old v7 floor', { ...chatHealthBody(), minimum_client_version: 26 }, /old v7 callers are refused/],
+    ['old Service floor', { ...chatHealthBody(), minimum_client_version: 26,
+      service_contract: { api_commit: API_COMMIT, client_version: 26 } },
+      /Service global compiled floor 26 is refused: the checkpoint-memory candidate requires 27/],
+    ['health claiming 28 over a sealed Service floor 27', { ...chatHealthBody(), minimum_client_version: 28 },
+      /health reports the Service global floor, not the Agent chat floor 28/],
+    ['missing chat protocol', healthWithoutProtocol, /chat_protocol undefined is not durable-checkpoint-v1/],
     ['old chat protocol', { ...chatHealthBody(), chat_protocol: 'durable-messages-v1' }, /not durable-checkpoint-v1/],
+    ['missing Agent schema', healthWithoutSchema, /Invalid Agent schema version|requires schema 8/],
     ['old Agent schema', { ...chatHealthBody(), schema_version: 7 }, /requires schema 8/],
   ]) {
     await assert.rejects(readChatHealth(API_BASE_URL, expected, { timeoutMs: 1,

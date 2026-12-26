@@ -15,8 +15,8 @@ import {
   RECOVERY_A_BASELINE_TAIL, RECOVERY_A_CANDIDATE, RECOVERY_A_CATALOG_EXPECTATION,
   RECOVERY_A_COMPLETED_RESULT, RECOVERY_A_EVIDENCE_RESULT,
   RECOVERY_A_EXIT, RECOVERY_A_INDETERMINATE_RESULT, RECOVERY_A_OK, RECOVERY_A_REFUSED_RESULT,
-  RECOVERY_A_RETIRED_MIGRATION, RecoveryAIndeterminateError,
-  assertAgentChatFloor, assertAgentChatHealth, assertAgentSchemaVersion,
+  RECOVERY_A_RETIRED_MIGRATION, RecoveryAIndeterminateError, AGENT_CHAT_TYPES_PATH,
+  assertAgentChatContractSource, assertAgentChatFloor, assertAgentChatHealth, assertAgentSchemaVersion,
   assertCheckpointDatabaseRoleSeparation, assertCheckpointMemoryCapabilities,
   assertCheckpointMaintenanceQuiescence, assertCheckpointSetupDeclaration,
   assertCheckpointSetupQuiescence, assertClientCompiledVersion,
@@ -233,6 +233,8 @@ test('capabilities require durable-checkpoint-v1, durable_checkpoint v1 and chec
     (value) => { value.checkpoint_memory.version = 2; },
     (value) => { value.durable_checkpoint.min_client_version = 27; },
     (value) => { value.min_client_version = 26; },
+    (value) => { value.min_client_version = 27; },
+    (value) => { delete value.min_client_version; },
     (value) => { value.durable_checkpoint.extra = true; },
   ]) {
     const altered = structuredClone(capabilities);
@@ -242,15 +244,86 @@ test('capabilities require durable-checkpoint-v1, durable_checkpoint v1 and chec
   assert.throws(() => assertCheckpointMemoryCapabilities(null), /Invalid checkpoint-memory capabilities/);
 });
 
-test('/chat/health must prove the Agent chat floor, chat protocol and schema 8', () => {
-  const body = { status: 'ok', minimum_client_version: 28, chat_protocol: 'durable-checkpoint-v1', schema_version: 8 };
-  assert.deepEqual(assertAgentChatHealth(body), body);
-  assert.throws(() => assertAgentChatHealth({ ...body, minimum_client_version: 26 }),
-    /requires 28; old v7 callers are refused/);
-  assert.throws(() => assertAgentChatHealth({ ...body, chat_protocol: 'durable-messages-v1' }),
+test('/chat/health keeps the Service global floor (27) and protocol/schema; chat floor 28 comes from capabilities', () => {
+  const health = {
+    status: 'ok', minimum_client_version: 27,
+    service_contract: { api_commit: 'c'.repeat(40), client_version: 27 },
+    chat_protocol: 'durable-checkpoint-v1', schema_version: 8,
+  };
+  assert.deepEqual(assertAgentChatHealth(health), health);
+
+  // Health reports the Service global floor, equal to the sealed service contract
+  // floor. It is not the chat-floor channel: 28 in health (while the sealed
+  // contract says 27) is not accepted as the Agent chat floor.
+  assert.throws(() => assertAgentChatHealth({ ...health, minimum_client_version: 28 }),
+    /is not the sealed service_contract\.client_version 27; health reports the Service global floor, not the Agent chat floor 28/);
+  assert.throws(() => assertAgentChatHealth({
+    ...health, minimum_client_version: 26, service_contract: { ...health.service_contract, client_version: 26 },
+  }), /Service global compiled floor 26 is refused: the checkpoint-memory candidate requires 27/);
+  assert.throws(() => assertAgentChatHealth({ ...health, chat_protocol: 'durable-messages-v1' }),
     /chat_protocol durable-messages-v1 is not durable-checkpoint-v1/);
-  assert.throws(() => assertAgentChatHealth({ ...body, schema_version: 7 }), /requires schema 8/);
-  assert.throws(() => assertAgentChatHealth({ ...body, status: 'unavailable' }), /agent chat health status/);
+  assert.throws(() => assertAgentChatHealth({ ...health, schema_version: 7 }), /requires schema 8/);
+  assert.throws(() => assertAgentChatHealth({ ...health, status: 'unavailable' }), /agent chat health status/);
+  const { chat_protocol: _noProtocol, ...withoutProtocol } = health;
+  assert.throws(() => assertAgentChatHealth(withoutProtocol), /chat_protocol undefined is not durable-checkpoint-v1/);
+  const { schema_version: _noSchema, ...withoutSchema } = health;
+  assert.throws(() => assertAgentChatHealth(withoutSchema), /Invalid Agent schema version|requires schema 8/);
+  const { service_contract: _noContract, ...withoutContract } = health;
+  assert.throws(() => assertAgentChatHealth(withoutContract), /Invalid \/chat\/health service_contract/);
+
+  // Correct pairing: health health.minimum_client_version 27 (Service global floor)
+  // plus capabilities chat floor 28 passes.
+  const capabilities = {
+    chat_protocol: 'durable-checkpoint-v1', min_client_version: 28,
+    durable_checkpoint: { version: 1, min_client_version: 28 },
+    checkpoint_memory: { version: 1, min_client_version: 28 },
+  };
+  assert.deepEqual(assertCheckpointMemoryCapabilities(capabilities), capabilities);
+  // Health 27 without capabilities chat floor 28 refuses (each lowered floor).
+  for (const lowered of [
+    { ...capabilities, min_client_version: 27 },
+    { ...capabilities, durable_checkpoint: { version: 1, min_client_version: 27 } },
+    { ...capabilities, checkpoint_memory: { version: 1, min_client_version: 27 } },
+    { ...capabilities, durable_checkpoint: undefined },
+    { ...capabilities, checkpoint_memory: undefined },
+  ]) {
+    assert.throws(() => assertCheckpointMemoryCapabilities(lowered), /capabilit|min_client_version|chat_protocol|fields/);
+  }
+});
+
+const agentChatTypesSource = (floor = 28) => [
+  "export const CHAT_PROTOCOL = 'durable-checkpoint-v1' as const;",
+  `export const CHAT_MIN_CLIENT_VERSION = ${floor} as const;`,
+  'export const DURABLE_CHECKPOINT_CAPABILITY = Object.freeze({ version: 1, min_client_version: CHAT_MIN_CLIENT_VERSION });',
+  'export const CHECKPOINT_MEMORY_CAPABILITY = Object.freeze({ version: 1, min_client_version: CHAT_MIN_CLIENT_VERSION });',
+].join('\n');
+
+test('the Agent chat floor 28 is replayed from the sealed Agent commit source (src/chat/types.ts), not /chat/health', () => {
+  const parsed = assertAgentChatContractSource(agentChatTypesSource());
+  assert.equal(AGENT_CHAT_TYPES_PATH, 'src/chat/types.ts');
+  assert.equal(parsed.chat_min_client_version, 28);
+  assert.equal(parsed.chat_protocol, 'durable-checkpoint-v1');
+  assert.equal(parsed.capabilities.min_client_version, 28);
+  assert.equal(parsed.capabilities.durable_checkpoint.min_client_version, 28);
+  assert.equal(parsed.capabilities.checkpoint_memory.min_client_version, 28);
+  assert.throws(() => assertAgentChatContractSource(agentChatTypesSource(27)),
+    /Agent chat floor 27 is refused: the checkpoint-memory candidate requires 28/);
+  assert.throws(() => assertAgentChatContractSource(agentChatTypesSource(0)), /Agent chat floor 0 is refused/);
+  assert.throws(() => assertAgentChatContractSource(''), /missing or unreadable/);
+  assert.throws(() => assertAgentChatContractSource(agentChatTypesSource().replace('durable-checkpoint-v1', 'durable-messages-v1')),
+    /exactly one anchored CHAT_PROTOCOL declaration; found 0/);
+  assert.throws(() => assertAgentChatContractSource(agentChatTypesSource()
+    .replace('export const CHAT_MIN_CLIENT_VERSION = 28 as const;\n', '')),
+  /exactly one anchored CHAT_MIN_CLIENT_VERSION declaration; found 0/);
+  assert.throws(() => assertAgentChatContractSource(agentChatTypesSource()
+    .replace('version: 1, min_client_version: CHAT_MIN_CLIENT_VERSION });\n', 'version: 1, min_client_version: 24 });\n')),
+  /exactly one anchored DURABLE_CHECKPOINT_CAPABILITY declaration; found 0/);
+  assert.throws(() => assertAgentChatContractSource(
+    `${agentChatTypesSource()}\nexport const CHAT_MIN_CLIENT_VERSION = 28 as const;`),
+  /exactly one anchored CHAT_MIN_CLIENT_VERSION declaration; found 2/);
+  // The actual source shape also tolerates CRLF files.
+  const crlf = assertAgentChatContractSource(agentChatTypesSource().replace(/\n/g, '\r\n'));
+  assert.equal(crlf.chat_min_client_version, 28);
 });
 
 // ---------------------------------------------------------------------------
