@@ -412,7 +412,7 @@ are forward-only through a new reviewed Agent setup.
   `RECOVERY_A_SNAPSHOT_IDENTIFIER` (both trimmed, non-empty), the sealed
   schema-34/journal-41 Service candidate artifact, quiescence and a verified
   snapshot, then launches the Service-owned `node dist/reverse-0041.js` one-shot
-  (Service PR #218 head `aaef3ff8c7984b489a93ac2e1a4b262e5c762ebc`) exactly once.
+  (Service PR #218 head `4eaf35b86e9d7a607ad4a598d78feed7cee45261`) exactly once.
   It consumes the real stdout JSON lines: one optional `reverse_0041_evidence`
   line (schema 35 / journal 42 / 41-entry local journal, exact 0041
   `journal_row_0041` hash+created_at, catalog 31 columns / 8 constraints / 10

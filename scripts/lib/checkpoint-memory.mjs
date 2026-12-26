@@ -4,7 +4,8 @@ import { validateAppliedSchemaRecord } from './schema-gate.mjs';
 import { validateSchemaAsset } from './schema-asset.mjs';
 import {
   AGENT_CHECKPOINTER_MIGRATION_ROWS, AGENT_CHECKPOINTER_READINESS_ROUTES,
-  AGENT_CHECKPOINTER_ROLES, AGENT_CHECKPOINTER_SETUP_ENTRYPOINT, AGENT_CHECKPOINTER_TABLES,
+  AGENT_CHECKPOINTER_ROLE_SEPARATION_WAIVER,
+  AGENT_CHECKPOINTER_SETUP_ENTRYPOINT, AGENT_CHECKPOINTER_TABLES,
   validateAgentCheckpointerDeclaration,
 } from './agent-checkpointer-declaration.mjs';
 
@@ -165,33 +166,22 @@ export function assertAgentChatHealth(body) {
  *
  * This is an explicit APPROVED Beta limitation. Runtime is NOT DML-only at the
  * PostgreSQL grant layer and no such claim is made; the contract validation item
- * "runtime role DML-only tests" is waived. The declaration must match the exact
- * honest roles object the Agent ships and must not claim a DB-grant separation.
+ * "runtime role DML-only tests" is waived. The waiver is defined beside the exact
+ * roles in `agent-checkpointer-declaration.mjs`, whose shared sealed-artifact
+ * validator enforces it on every accepting path.
  */
-export const CHECKPOINT_ROLE_SEPARATION_WAIVER = Object.freeze({
-  decision: 'anywear-issue-559-option-a-beta-deviation',
-  issue: 'anywear-ai/AnyWear#559',
-  approved: true,
-  waived_verification_item: 'runtime role DML-only tests',
-  limitation: 'one database-owner login anywear_agent is shared by the runtime and agent-migrate task families; only separate ECS task roles and code paths split DDL/setup. Runtime is NOT DML-only at the PostgreSQL grant layer.',
-});
+export const CHECKPOINT_ROLE_SEPARATION_WAIVER = AGENT_CHECKPOINTER_ROLE_SEPARATION_WAIVER;
 
 /**
- * Assert the approved honest role declaration and record the waiver. The exact
- * shipped `roles` object is required: the shared `anywear_agent` login with
- * runtime `ddl:false`/`calls_setup:false` and migrate `ddl:true`/`calls_setup:true`.
- * A declaration that invents another login or a DB-grant DML-only privilege
- * wording does not match the shipped artifact and refuses.
+ * Assert the approved honest role declaration and record the waiver. The shared
+ * sealed-artifact validator already requires the exact shipped `roles` object
+ * (the shared `anywear_agent` login, runtime `ddl:false`/`calls_setup:false`,
+ * migrate `ddl:true`/`calls_setup:true`, exact privilege wording and notes); a
+ * false DB-grant DML-only claim or any alternate login refuses there first.
  */
 export function assertCheckpointDatabaseRoleSeparation(checkpointer) {
   validateAgentCheckpointerDeclaration(checkpointer);
   const { runtime, migrate } = checkpointer.roles;
-  if (runtime.login !== migrate.login) {
-    refuse(`checkpoint-memory roles declare distinct PostgreSQL logins (${runtime.login} / ${migrate.login}); the approved Option-A Beta deviation is the shipped single database-owner login anywear_agent. A different DB-grant DML-only identity is not approved and refuses`);
-  }
-  if (canonicalJson(checkpointer.roles) !== canonicalJson(AGENT_CHECKPOINTER_ROLES)) {
-    refuse('checkpoint-memory role declaration does not match the shipped exact roles object; a false DB-grant DML-only claim or any changed login/privilege wording refuses');
-  }
   return {
     ...CHECKPOINT_ROLE_SEPARATION_WAIVER,
     runtime_login: runtime.login,
@@ -240,7 +230,7 @@ export const RECOVERY_A_CANDIDATE = Object.freeze({
   family: 'migrate',
   automatic: false,
   dispatch: null,
-  // Fixed by AnyWear-Service PR #218 (head aaef3ff8c7984b489a93ac2e1a4b262e5c762ebc):
+  // Fixed by AnyWear-Service PR #218 (head 4eaf35b86e9d7a607ad4a598d78feed7cee45261):
   // the Service-owned CLI, no argv. It reads the two confirmation variables as
   // environment and acquires the existing Service migration advisory lock itself.
   service_command: Object.freeze(['node', 'dist/reverse-0041.js']),
@@ -415,7 +405,7 @@ export async function runCheckpointSetupCandidate({
 // ---------------------------------------------------------------------------
 // Recovery-A (reverse 0041) candidate.
 //
-// Service PR #218 (head aaef3ff8c7984b489a93ac2e1a4b262e5c762ebc) fixes the
+// Service PR #218 (head 4eaf35b86e9d7a607ad4a598d78feed7cee45261) fixes the
 // interface this candidate consumes: the Service-owned `node dist/reverse-0041.js`
 // one-shot, environment RECOVERY_A_SNAPSHOT_IDENTIFIER and
 // RECOVERY_A_MAINTENANCE_WINDOW_ID, stdout containing only canonical JSON lines —
@@ -479,14 +469,39 @@ const RECOVERY_A_COMPLETED_FIELDS = Object.freeze(['result', 'code', 'service_co
   'snapshot_identifier', 'maintenance_window_id', 'from_schema_version', 'to_schema_version',
   'journal_rows_before', 'journal_rows_after', 'deleted_journal_id', 'preservation_digest']);
 
-/** The `preservation_digest` the Service prints: sha256 of sorted `table:digest` lines. */
+/**
+ * The Service `reverse-0041` preservation map value is `<rowcount>:<md5hex>`
+ * (`computePreservationDigest` in Service `src/ops/reverse-0041.ts`: count(*)::text
+ * plus md5(string_agg(h, '' ORDER BY h)), with an empty suffix for a zero-row
+ * table). It is a counted digest, never a bare hash.
+ */
+const PRESERVATION_VALUE = /^(0|[1-9][0-9]*):([0-9a-f]{32})?$/;
+export function assertRecoveryAPreservationValue(value, label) {
+  if (typeof value !== 'string') throw new Error(`Invalid Recovery-A preservation value for ${label}`);
+  const match = PRESERVATION_VALUE.exec(value);
+  if (!match) {
+    throw new Error(`Invalid Recovery-A preservation value for ${label}; expected the Service counted digest <rowcount>:<md5hex>, not a bare hash`);
+  }
+  const count = Number(match[1]);
+  const digest = match[2] ?? '';
+  if (!Number.isSafeInteger(count)) throw new Error(`Invalid Recovery-A preservation row count for ${label}`);
+  if (count === 0 && digest !== '') {
+    throw new Error(`Invalid Recovery-A preservation value for ${label}; a zero-row table has an empty digest suffix`);
+  }
+  if (count > 0 && digest.length !== 32) {
+    throw new Error(`Invalid Recovery-A preservation value for ${label}; a non-empty table needs its 32-hex md5 suffix`);
+  }
+  return value;
+}
+
+/** The `preservation_digest` the Service prints: sha256 of sorted `table:value` lines. */
 export function reverse0041PreservationDigest(preservation) {
   if (!preservation || typeof preservation !== 'object' || Array.isArray(preservation)
     || Object.keys(preservation).length === 0) {
     throw new Error('Recovery-A evidence preservation map is missing or empty');
   }
   const keys = Object.keys(preservation).sort();
-  for (const table of keys) matches(preservation[table], HASH, `Recovery-A preservation digest for ${table}`);
+  for (const table of keys) assertRecoveryAPreservationValue(preservation[table], table);
   return sha256(keys.map((table) => `${table}:${preservation[table]}`).join('\n'));
 }
 

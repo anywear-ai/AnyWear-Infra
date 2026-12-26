@@ -49,6 +49,19 @@ export const AGENT_CHECKPOINTER_ROLES = Object.freeze({
   }),
 });
 
+/**
+ * The user-approved Option A Beta waiver that makes the single database-owner
+ * login declaration acceptable at all. This module is the shared sealed-artifact
+ * validator, so the exact waiver is enforced here for every accepting path.
+ */
+export const AGENT_CHECKPOINTER_ROLE_SEPARATION_WAIVER = Object.freeze({
+  decision: 'anywear-issue-559-option-a-beta-deviation',
+  issue: 'anywear-ai/AnyWear#559',
+  approved: true,
+  waived_verification_item: 'runtime role DML-only tests',
+  limitation: 'one database-owner login anywear_agent is shared by the runtime and agent-migrate task families; only separate ECS task roles and code paths split DDL/setup. Runtime is NOT DML-only at the PostgreSQL grant layer.',
+});
+
 export const AGENT_CHECKPOINTER_FIELDS = Object.freeze([
   'protocol', 'package', 'version', 'schema', 'tables', 'migration_rows',
   'setup_entrypoint', 'setup_lock', 'roles', 'readiness']);
@@ -62,33 +75,37 @@ const stringArray = (value, expected, label) => {
   }
   return value;
 };
-// The login, privilege wording and note are Agent-owned descriptions of the
-// deployed identity: they are read from the artifact (non-empty strings) and the
-// shipped values are exported above for tests and reports. The booleans are the
-// reviewed behavioral declaration and are checked exactly per role.
-const nonEmptyText = (value, label) => {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 512) {
-    throw new Error(`Invalid agent checkpointer ${label}`);
-  }
-  return value;
-};
+// The approved Option A Beta waiver permits exactly ONE role declaration: the
+// honest shared single database-owner login. Every field (login, booleans,
+// schema_privileges wording and note) is compared with the shipped exact object,
+// so an alternate login, a false DB-grant "runtime DML-only" claim or any changed
+// wording refuses in this shared validator and therefore in every accepting path
+// that loads the sealed `agent-schema.json`.
 const validateRole = (role, expected, label) => {
   exact(role, ROLE_FIELDS, `agent checkpointer ${label}`);
-  nonEmptyText(role.login, `${label}.login`);
-  nonEmptyText(role.schema_privileges, `${label}.schema_privileges`);
-  nonEmptyText(role.note, `${label}.note`);
+  if (role.login !== expected.login) {
+    throw new Error(`Invalid agent checkpointer ${label}.login; the approved Option-A Beta waiver fixes the single database-owner login anywear_agent for runtime and migrate (no alternate or DB-grant DML-only runtime login)`);
+  }
   if (role.ddl !== expected.ddl) throw new Error(`Invalid agent checkpointer ${label}.ddl`);
   if (role.calls_setup !== expected.calls_setup) throw new Error(`Invalid agent checkpointer ${label}.calls_setup`);
+  if (role.schema_privileges !== expected.schema_privileges) {
+    throw new Error(`Invalid agent checkpointer ${label}.schema_privileges; runtime is NOT DB-grant DML-only and only the approved Option-A wording ${expected.schema_privileges} is accepted`);
+  }
+  if (role.note !== expected.note) {
+    throw new Error(`Invalid agent checkpointer ${label}.note; it does not match the approved Option-A honest role declaration`);
+  }
   return role;
 };
 
 /**
  * Strictly validate the `checkpointer` member of `agent-schema.json`.
  *
- * Values the Agent owns are read from the declaration and only shape-checked:
- * `setup_lock.key` is a positive safe integer and the two `roles` are non-empty
- * names. The protocol, package, version, schema, table set, migration rows, setup
- * vector and readiness routes are the reviewed contract and are compared exactly.
+ * The advisory-lock key, the protocol, package, version, schema, table set,
+ * migration rows, setup vector, readiness routes and the approved Option-A
+ * single-login role declaration are the reviewed contract and are compared
+ * exactly. Anything missing, extra, reordered or different refuses, so this
+ * shared validator enforces the role waiver wherever `agent-schema.json` is
+ * accepted.
  */
 export function validateAgentCheckpointerDeclaration(checkpointer) {
   exact(checkpointer, AGENT_CHECKPOINTER_FIELDS, 'agent checkpointer declaration');

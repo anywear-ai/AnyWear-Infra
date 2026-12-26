@@ -1,25 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
-  AGENT_CHECKPOINTER_LOCK_KEY, AGENT_CHECKPOINTER_ROLES,
-  validateAgentCheckpointerDeclaration,
+  AGENT_CHECKPOINTER_LOCK_KEY, AGENT_CHECKPOINTER_ROLE_SEPARATION_WAIVER,
+  AGENT_CHECKPOINTER_ROLES, validateAgentCheckpointerDeclaration,
 } from '../../scripts/lib/agent-checkpointer-declaration.mjs';
-import { validateAgentSchemaAsset } from '../../scripts/lib/schema-asset.mjs';
+import { loadAgentSchemaAsset, validateAgentSchemaAsset } from '../../scripts/lib/schema-asset.mjs';
+import { runAgentSchemaGate } from '../../scripts/lib/agent-schema-gate.mjs';
 import {
   CHECKPOINT_MEMORY_TUPLE, CHECKPOINT_ROLE_SEPARATION_WAIVER, CHECKPOINT_SETUP_CANDIDATE,
-  RECOVERY_A_CANDIDATE, RECOVERY_A_COMPLETED_RESULT, RECOVERY_A_EVIDENCE_RESULT,
+  RECOVERY_A_BASELINE_TAIL, RECOVERY_A_CANDIDATE, RECOVERY_A_CATALOG_EXPECTATION,
+  RECOVERY_A_COMPLETED_RESULT, RECOVERY_A_EVIDENCE_RESULT,
   RECOVERY_A_EXIT, RECOVERY_A_INDETERMINATE_RESULT, RECOVERY_A_OK, RECOVERY_A_REFUSED_RESULT,
   RECOVERY_A_RETIRED_MIGRATION, RecoveryAIndeterminateError,
   assertAgentChatFloor, assertAgentChatHealth, assertAgentSchemaVersion,
   assertCheckpointDatabaseRoleSeparation, assertCheckpointMemoryCapabilities,
-  assertCheckpointMaintenanceQuiescence, assertClientCompiledVersion,
-  assertRecoveryACandidateAsset, assertRecoveryAPostSchema,
-  assertServiceGlobalFloor, assertServiceRecoveredSchema,
+  assertCheckpointMaintenanceQuiescence, assertCheckpointSetupDeclaration,
+  assertCheckpointSetupQuiescence, assertClientCompiledVersion,
+  assertRecoveryACandidateAsset, assertRecoveryAPostSchema, assertRecoveryAPreservationValue,
+  assertRecoveryAQuiescence, assertServiceGlobalFloor, assertServiceRecoveredSchema,
   checkpointMemoryTupleDeclaration, checkpointSetupAuthorization, parseReverse0041Stdout,
   recoveryAAuthorization, reverse0041PreservationDigest,
-  runCheckpointSetupCandidate, runRecoveryACandidate, validateReverse0041Evidence,
-  validateReverse0041Result, verifyRecoveryASnapshot,
+  runCheckpointSetupCandidate, runRecoveryACandidate, validateCheckpointMemoryDeclaration,
+  validateReverse0041Evidence, validateReverse0041Result, verifyRecoveryASnapshot,
 } from '../../scripts/lib/checkpoint-memory.mjs';
 import { workflowOperations, operationRoles } from '../../scripts/lib/operation-boundaries.mjs';
 import { agentCheckpointer } from '../support/agent-checkpointer.mjs';
@@ -69,6 +75,9 @@ test('the exact Agent checkpointer declaration is accepted and every field is re
     ['lock key', (declaration) => { declaration.setup_lock.key = 559001; }],
     ['missing role behavior', (declaration) => { delete declaration.roles.runtime.ddl; }],
     ['runtime ddl true', (declaration) => { declaration.roles.runtime.ddl = true; }],
+    ['alternate runtime login', (declaration) => { declaration.roles.runtime.login = 'anywear_agent_runtime'; }],
+    ['false DB-grant DML-only wording', (declaration) => { declaration.roles.runtime.schema_privileges = 'runtime_dml_only_login'; }],
+    ['changed honest note', (declaration) => { declaration.roles.runtime.note = 'runtime DML-only DB role'; }],
     ['migrate calls_setup false', (declaration) => { declaration.roles.migrate.calls_setup = false; }],
     ['readiness fail_closed false', (declaration) => { declaration.readiness.fail_closed = false; }],
     ['missing readiness reason', (declaration) => { declaration.readiness.failure_reasons = ['checkpoint-schema-missing']; }],
@@ -115,21 +124,72 @@ test('the approved Option-A Beta deviation is recorded: shipped single-login rol
   assert.deepEqual(verdict.runtime, { ddl: false, calls_setup: false });
   assert.deepEqual(verdict.migrate, { ddl: true, calls_setup: true });
   assert.equal(CHECKPOINT_ROLE_SEPARATION_WAIVER.approved, true);
+  assert.equal(CHECKPOINT_ROLE_SEPARATION_WAIVER, AGENT_CHECKPOINTER_ROLE_SEPARATION_WAIVER);
 
   // A declaration that claims a DB-grant DML-only identity, invents another login
-  // or changes the honest wording does not match the shipped artifact and refuses.
+  // or changes the honest wording does not match the shipped artifact and refuses
+  // in the shared validator itself.
   const claimed = agentCheckpointer();
   claimed.roles.runtime.schema_privileges = 'runtime_dml_only_login';
-  assert.throws(() => assertCheckpointDatabaseRoleSeparation(claimed), /does not match the shipped exact roles object/);
+  assert.throws(() => assertCheckpointDatabaseRoleSeparation(claimed), /Invalid agent checkpointer roles\.runtime\.schema_privileges; runtime is NOT DB-grant DML-only/);
   const distinct = agentCheckpointer();
   distinct.roles.runtime.login = 'anywear_agent_runtime';
-  assert.throws(() => assertCheckpointDatabaseRoleSeparation(distinct), /declare distinct PostgreSQL logins/);
+  assert.throws(() => assertCheckpointDatabaseRoleSeparation(distinct), /Invalid agent checkpointer roles\.runtime\.login; the approved Option-A Beta waiver fixes the single database-owner login anywear_agent/);
   const grantClaim = agentCheckpointer();
   grantClaim.roles.runtime.note += ' (DML-only DB role)';
-  assert.throws(() => assertCheckpointDatabaseRoleSeparation(grantClaim), /does not match the shipped exact roles object/);
+  assert.throws(() => assertCheckpointDatabaseRoleSeparation(grantClaim), /Invalid agent checkpointer roles\.runtime\.note/);
   const flipped = agentCheckpointer();
   flipped.roles.runtime.ddl = true;
   assert.throws(() => assertCheckpointDatabaseRoleSeparation(flipped), /Invalid agent checkpointer roles\.runtime\.ddl/);
+});
+
+test('the approved single-login waiver is enforced by the shared sealed-artifact validator in every accepting path', async () => {
+  const schemaAsset = (checkpointer) => ({
+    schema_version: 1, record_type: 'anywear_agent_schema', current_version: 8, minimum_version: 8,
+    minimum_migration_count: 1,
+    journal: { version: '7', dialect: 'postgresql',
+      entries: [{ idx: 0, version: '7', when: 1000, tag: '0000_agent_baseline', breakpoints: true }] },
+    migrations: [{ id: '0000_agent_baseline', idx: 0, created_at: 1000, sha256: 'a'.repeat(64) }],
+    checkpointer,
+  });
+  const alternateLogin = agentCheckpointer();
+  alternateLogin.roles.runtime.login = 'anywear_agent_runtime';
+  const falseDml = agentCheckpointer();
+  falseDml.roles.runtime.schema_privileges = 'runtime_dml_only_login';
+  const changedNote = agentCheckpointer();
+  changedNote.roles.runtime.note = 'runtime DML-only DB role, separate from migrate';
+  const changedMigrate = agentCheckpointer();
+  changedMigrate.roles.migrate.schema_privileges = 'single_database_owner_login_runtime_code_dml_only';
+  const cases = [
+    ['alternate login', alternateLogin, /Invalid agent checkpointer roles\.runtime\.login/],
+    ['false DB-grant DML-only wording', falseDml, /Invalid agent checkpointer roles\.runtime\.schema_privileges; runtime is NOT DB-grant DML-only/],
+    ['changed honest note', changedNote, /Invalid agent checkpointer roles\.runtime\.note/],
+    ['migrate privilege wording', changedMigrate, /Invalid agent checkpointer roles\.migrate\.schema_privileges/],
+  ];
+  for (const [label, declaration, pattern] of cases) {
+    // 1. The shared sealed-artifact validator used by schema-asset consumers.
+    assert.throws(() => validateAgentSchemaAsset(schemaAsset(declaration)), pattern, `${label}: validateAgentSchemaAsset`);
+    // 2. The real file loader shared by agent-verify, prove-release-bytes and the
+    //    deploy schema gate.
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'checkpointer-waiver-'));
+    try {
+      await writeFile(path.join(directory, 'agent-schema.json'), `${JSON.stringify(schemaAsset(declaration))}\n`);
+      await assert.rejects(loadAgentSchemaAsset(directory), pattern, `${label}: loadAgentSchemaAsset`);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+    // 3. The agent schema admission gate run by deploy-agent: refused as
+    //    asset-invalid before any AWS probe is launched.
+    let probes = 0;
+    await assert.rejects(runAgentSchemaGate({
+      io: { oneShotProbe: async () => { probes += 1; return {}; } },
+      release: { agentCommit: 'c'.repeat(40), imageDigest: `sha256:${'d'.repeat(64)}` },
+      loadAsset: async () => ({ asset: schemaAsset(declaration), sha256: 'e'.repeat(64) }),
+    }), (error) => error.reason === 'asset-invalid' && pattern.test(error.message), `${label}: runAgentSchemaGate`);
+    assert.equal(probes, 0, `${label}: the gate refused before any AWS call`);
+  }
+  // The exact shipped honest declaration is accepted by the shared validator.
+  assert.deepEqual(validateAgentSchemaAsset(schemaAsset(agentCheckpointer())), schemaAsset(agentCheckpointer()));
 });
 
 // ---------------------------------------------------------------------------
@@ -400,7 +460,17 @@ const appliedRows = (asset, count) => asset.migrations.slice(0, count).map((migr
   id: migration.idx + 1, hash: migration.sha256, created_at: migration.created_at, tag: migration.id,
 }));
 
-const preservation = { users: '1'.repeat(64), outfit_generations: '2'.repeat(64), async_tasks: '3'.repeat(64) };
+const md5 = (value) => createHash('md5').update(value).digest('hex');
+// Service `computePreservationDigest` emits `${count(*)}:${md5(string_agg(h, ''))}`
+// — a counted digest, never a bare hash — and an empty table is the literal `0:`
+// (md5 of the empty aggregate is NULL, coalesced to the empty suffix).
+const preservation = {
+  users: `12:${md5('users-preserved-rows')}`,
+  outfit_generations: `3:${md5('outfit-generations-preserved-rows')}`,
+  async_tasks: '0:',
+};
+const serviceEvidenceDigest = (map) => createHash('sha256')
+  .update(Object.keys(map).sort().map((table) => `${table}:${map[table]}`).join('\n')).digest('hex');
 const preservationDigest = reverse0041PreservationDigest(preservation);
 
 // Exact field names of the Service-owned `reverse_0041_evidence` record.
@@ -426,7 +496,7 @@ const evidenceRecord = (overrides = {}) => ({
   counts: { service_actions_rows: 0, outfit_generations_service_action_links: 0,
     async_tasks_service_action_links: 0, legacy_action_tasks: 0, legacy_action_generations: 0 },
   active_work: { non_terminal_tasks: 2, active_generations: 1, reserved_upload_reservations: 1 },
-  preservation,
+  preservation: { ...preservation },
   preservation_digest: preservationDigest,
   ...overrides,
 });
@@ -512,6 +582,35 @@ test('reverse_0041_evidence is accepted only with the exact Service PR #218 fiel
     assert.throws(() => validateReverse0041Evidence(value, { release: SERVICE_RELEASE,
       inputs: { snapshot_identifier: 'anywear-beta-559-pre-recovery', maintenance_window_id: '559-window-1' } }), pattern, label);
   }
+});
+
+test('the Service preservation map is accepted only in its real counted-digest form count:md5', () => {
+  // Fixture is Service-shaped: counted md5 digests, with the zero-row literal `0:`.
+  assert.match(preservation.users, /^12:[0-9a-f]{32}$/);
+  assert.equal(preservation.async_tasks, '0:');
+  assert.equal(reverse0041PreservationDigest(preservation), serviceEvidenceDigest(preservation));
+  assert.equal(assertRecoveryAPreservationValue('0:', 'empty'), '0:');
+  for (const [label, value, pattern] of [
+    ['bare 64-hex hash', '1'.repeat(64), /expected the Service counted digest <rowcount>:<md5hex>, not a bare hash/],
+    ['bare md5', '2'.repeat(32), /counted digest/],
+    ['zero rows with digest', `0:${'3'.repeat(32)}`, /zero-row table has an empty digest suffix/],
+    ['rows without digest', '4:', /non-empty table needs its 32-hex md5 suffix/],
+    ['short digest', '4:abcd', /counted digest|non-empty table needs its 32-hex md5 suffix/],
+    ['uppercase digest', `4:${'A'.repeat(32)}`, /counted digest/],
+    ['negative count', `-1:${'a'.repeat(32)}`, /counted digest/],
+    ['not a string', 12, /Invalid Recovery-A preservation value/],
+  ]) {
+    assert.throws(() => assertRecoveryAPreservationValue(value, label), pattern, label);
+  }
+  // The real counted:md5 map passes the evidence validator end to end.
+  assert.deepEqual(validateReverse0041Evidence(evidenceRecord()), evidenceRecord());
+  // A bare-hash fixture (the earlier invented shape) refuses.
+  const bare = evidenceRecord({ preservation: { users: '1'.repeat(64) } });
+  assert.throws(() => validateReverse0041Evidence(bare), /Invalid Recovery-A preservation value for users/);
+  // Changing a counted digest without changing preservation_digest refuses.
+  const changed = evidenceRecord();
+  changed.preservation.users = `13:${md5('users-preserved-rows')}`;
+  assert.throws(() => validateReverse0041Evidence(changed), /preservation map does not hash to preservation_digest/);
 });
 
 test('stdout parsing allows evidence + one result or a lone refusal, and refuses every other shape', () => {
@@ -761,4 +860,28 @@ test('a Service refusal is not success and an indeterminate result is never repo
     launch: mismatch.launch, readPostState: mismatch.readPostState, verifySnapshot: mismatch.verifySnapshot,
   }), /reverse_0041_completed requires exit 0, observed 2/);
   assert.equal(mismatch.state.postReads, 0);
+});
+
+test('the remaining candidate helpers are directly covered: declaration re-check, setup declaration, quiescence aliases and constants', async () => {
+  assert.deepEqual(validateCheckpointMemoryDeclaration(agentCheckpointer()), agentCheckpointer());
+  const wrongRole = agentCheckpointer();
+  wrongRole.roles.runtime.login = 'anywear_agent_runtime';
+  assert.throws(() => validateCheckpointMemoryDeclaration(wrongRole), /Invalid agent checkpointer roles\.runtime\.login/);
+
+  assert.deepEqual(assertCheckpointSetupDeclaration(agentCheckpointer()), agentCheckpointer());
+  const wrongSetup = agentCheckpointer();
+  wrongSetup.setup_entrypoint = ['node', 'dist/agent-checkpoint-setup.js'];
+  assert.throws(() => assertCheckpointSetupDeclaration(wrongSetup), /Invalid agent checkpointer setup_entrypoint/);
+  assert.throws(() => assertCheckpointSetupDeclaration(wrongRole), /Invalid agent checkpointer roles\.runtime\.login/);
+
+  assert.equal(assertCheckpointSetupQuiescence, assertCheckpointMaintenanceQuiescence);
+  assert.equal(assertRecoveryAQuiescence, assertCheckpointMaintenanceQuiescence);
+  const setupWorld = quiescenceWorld();
+  assert.equal((await assertCheckpointSetupQuiescence(setupWorld.io)).running_tasks, 0);
+  const recoveryWorld = quiescenceWorld();
+  assert.equal((await assertRecoveryAQuiescence(recoveryWorld.io)).running_tasks, 0);
+
+  assert.equal(RECOVERY_A_BASELINE_TAIL, '0040_weather_snapshot_cache_leases');
+  assert.deepEqual({ ...RECOVERY_A_CATALOG_EXPECTATION },
+    { table: 'service_actions', columns: 31, constraints: 8, indexes: 10 });
 });
