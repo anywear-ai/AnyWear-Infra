@@ -371,3 +371,101 @@ terminal Platform stack and a terminal Runtime stack when Runtime exists; the
 postcondition is exactly that observed state, not a `BetaActive` output. A Platform
 mutation fails closed while Runtime is non-terminal (one writer). Preserve actual
 stack statuses and Runtime existence on failure.
+
+## #559 checkpoint-memory candidate: declarations and gates only
+
+Issue #559 brings durable LangGraph checkpoint memory to the Stylist chat. The
+approved design is ADR-0059 and its companion contract (merged Meta PR #423); this
+repository's Development change delivers **candidate declarations and gates only**.
+No setup, reverse-0041, migration, deployment or qualification has been run, and no
+workflow dispatch can reach the two candidate operations described here.
+
+### What Infra consumes from the Agent artifact
+
+The existing sealed `agent-schema.json` (the same three-asset `agent-artifacts-<commit>`
+release, no fourth asset) gains one required top-level member, `checkpointer`. Infra
+refuses an Agent artifact that lacks it or differs from the reviewed declaration:
+the official saver is `@langchain/langgraph-checkpoint-postgres@1.2.0` in schema
+`agent_checkpoints`, with tables `checkpoint_migrations`, `checkpoints`,
+`checkpoint_blobs` and `checkpoint_writes` and official migration rows `0..5`. The
+setup entry point is the existing `node dist/agent-migrate.js` one-shot (never a new
+parallel setup command); its Agent-owned process holds PostgreSQL session advisory
+lock `559005590001` around official `setup()` and verification. Runtime replicas
+never call setup: Agent `/readyz` and `/chat/readyz` must fail closed on missing,
+extra, gapped or divergent official migration rows or unreadable tables. Upgrades
+are forward-only through a new reviewed Agent setup.
+
+`agent-verify-operation.mjs` strictly loads this declaration before any credential;
+`prove-release-bytes.mjs` and the deploy schema gate load the same validator. A
+#554/v7 artifact without the declaration is refused.
+
+### Candidate operations (not registered, not dispatchable)
+
+- `setup-agent-checkpoints` is the separately authorized candidate operation that
+  invokes the existing `agent-migrate` family vector once under the Agent artifact
+  identity. It requires the separate operation name, the explicit
+  `CHECKPOINT_SETUP_AUTHORIZED=true` flag, a recorded maintenance window, the valid
+  declaration, proven quiescence and a read-only pre/post probe.
+- `recover-service-0041` is the separately authorized candidate operation for
+  Recovery-A. It requires `RECOVERY_A_AUTHORIZED=true`, the Service's two
+  confirmation variables `RECOVERY_A_MAINTENANCE_WINDOW_ID` and
+  `RECOVERY_A_SNAPSHOT_IDENTIFIER` (both trimmed, non-empty), the sealed
+  schema-34/journal-41 Service candidate artifact, quiescence and a verified
+  snapshot, then launches the Service-owned `node dist/reverse-0041.js` one-shot
+  (Service PR #218 head `359d28039bf8a730098be1490329a3de9378c350`) exactly once.
+  It consumes the real stdout JSON lines: one optional `reverse_0041_evidence`
+  line (schema 35 / journal 42 / 41-entry local journal, exact 0041
+  `journal_row_0041` hash+created_at, catalog 31 columns / 8 constraints / 10
+  indexes with digests, **zero** `service_actions_rows`, **zero**
+  `outfit_generations_service_action_links` / `async_tasks_service_action_links`,
+  **zero** `legacy_action_tasks` / `legacy_action_generations`, recorded
+  `active_work`, and a self-consistent preservation digest) then exactly one
+  `reverse_0041_completed` | `reverse_0041_refused` | `reverse_0041_indeterminate`
+  line with exit 0 / 2 / 3. A refusal is never success; indeterminate is a
+  committed-outcome-unknown error and is never retried blindly. A completed result
+  requires `REVERSE_0041_OK`, the exact 35/42 → 34/41 fields, the actual deleted
+  journal id and the same preservation digest, followed by a read-only
+  `anywear_applied_schema` post-state record showing schema 34 / journal 41 and
+  all 41 rows equal to the candidate journal. Leaving schema 35 is not compliant.
+  Service owns the transaction under migration advisory lock `2031001`; Infra
+  never sends SQL.
+
+Neither operation name appears in `workflowOperations`, `operationRoles`,
+`mutate.yml` or a `runtime-operation.mjs` branch. The gates live in
+`scripts/lib/checkpoint-memory.mjs` with dependency-injected AWS/GitHub boundaries
+and tests that mock them; registering a manual dispatch with an explicit
+authorization input remains a later, separately reviewed change. The existing
+`deploy-agent` and `migrate` vectors were not widened.
+
+### Candidate tuple and caps
+
+The candidate tuple is Client compiled **28**, Agent chat floor **28** and Service
+global compiled floor **27**. `GET /chat/capabilities` advertises
+`chat_protocol: "durable-checkpoint-v1"`, `durable_checkpoint` v1 and
+`checkpoint_memory` v1 at `min_client_version: 28` (and top-level
+`min_client_version: 28`). `/chat/health.minimum_client_version` keeps its approved
+existing meaning: the **Service global floor** (27, equal to the sealed
+`service_contract.client_version`) — it is **not** the Agent chat floor. Infra
+replays the actual chat-floor source at the immutable Agent commit
+(`src/chat/types.ts`: `CHAT_MIN_CLIENT_VERSION` and the capability declarations) to
+require chat floor 28; `/chat/health` must also carry `chat_protocol` and Agent
+schema 8. Gates refuse Client compiled 26, Agent schema 7 and Service schema 35.
+`deploy-agent` requires the live Service floor to be at least 27 (health
+`minimum_client_version` >= 27 equal to the sealed contract floor) and the
+deployed `/chat/health` to carry the new protocol and schema; the credential-free
+verify job refuses an Agent whose replayed chat floor is below 28.
+`publish-client` requires the bundle's `client_version` at least 28. Nothing has
+been published, deployed or accepted, and no old #554 artifact is reused.
+
+### Approved Beta deviation (Option A)
+
+User decision Option A accepts the single existing `anywear_agent` database-owner
+login/secret for both the runtime and migrate task families; no second DML-only
+PostgreSQL runtime role is built. The approved separation is only the distinct ECS
+task roles and code paths (`roles.runtime` `ddl:false`, `calls_setup:false`;
+`roles.migrate` `ddl:true`, `calls_setup:true`). Runtime is **not** DML-only at the
+PostgreSQL grant layer, and the contract validation item "runtime role DML-only
+tests" is waived as an approved Beta limitation — no database-grant claim is made.
+`assertCheckpointDatabaseRoleSeparation` records the waiver (decision
+`anywear-issue-559-option-a-beta-deviation`), accepts only the exact shipped honest
+`roles` object, and refuses a different login or a false DB-grant DML-only wording.

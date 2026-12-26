@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { sha256 } from '../../scripts/lib/json-contract.mjs';
 import { STAGE_BASE_ASSETS } from '../../scripts/lib/release-inputs.mjs';
+import { agentCheckpointer } from '../support/agent-checkpointer.mjs';
 
 // The deploy job's pre-credential byte and identity proof (#207). It runs as its
 // own step, before `runtime-operation.mjs`, so these tests execute the real script
@@ -197,6 +198,7 @@ test('deploy-agent proves the travelled agent release and no Service release', a
     journal: { version: '7', dialect: 'postgresql',
       entries: [{ idx: 0, version: '7', when: 1000, tag: '0000_agent_baseline', breakpoints: true }] },
     migrations: [{ id: '0000_agent_baseline', idx: 0, created_at: 1000, sha256: 'a'.repeat(64) }],
+    checkpointer: agentCheckpointer(),
   };
   const bytes = { 'agent-image.json': Buffer.from(JSON.stringify(image)),
     'agent-schema.json': Buffer.from(JSON.stringify(schema)) };
@@ -223,5 +225,26 @@ test('deploy-agent proves the travelled agent release and no Service release', a
   const tampered = await run(agentRun);
   assert.notEqual(tampered.code, 0);
   assert.match(tampered.stderr, /Travelled agent release asset agent-schema\.json differs from its published digest/);
+
+  // Issue #559 review r1: the deploy job's own pre-credential proof must refuse a
+  // sealed artifact that changes the approved single-login role declaration. The
+  // digest is recomputed so only the exact-role validator can stop it.
+  for (const [label, mutate, pattern] of [
+    ['alternate runtime login', (declaration) => { declaration.roles.runtime.login = 'anywear_agent_runtime'; },
+      /Invalid agent checkpointer roles\.runtime\.login/],
+    ['false DB-grant DML-only wording', (declaration) => { declaration.roles.runtime.schema_privileges = 'runtime_dml_only_login'; },
+      /Invalid agent checkpointer roles\.runtime\.schema_privileges/],
+    ['changed honest note', (declaration) => { declaration.roles.runtime.note = 'runtime DML-only DB role'; },
+      /Invalid agent checkpointer roles\.runtime\.note/],
+  ]) {
+    const changed = structuredClone(schema);
+    mutate(changed.checkpointer);
+    const changedBytes = Buffer.from(JSON.stringify(changed));
+    const changedAssets = { ...assets, 'agent-schema.json': `sha256:${sha256(changedBytes)}` };
+    await writeFile(path.join(home, 'agent-schema.json'), changedBytes);
+    const refused = await run({ ...agentRun, VERIFIED_AGENT_ASSETS: JSON.stringify(changedAssets) });
+    assert.notEqual(refused.code, 0, label);
+    assert.match(refused.stderr, pattern, label);
+  }
   await rm(home, { recursive: true, force: true });
 });

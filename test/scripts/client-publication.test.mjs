@@ -30,7 +30,7 @@ const interfaceValues = {
   cognito_client_id: 'client-id-value',
 };
 const buildMetadata = JSON.stringify({ schema_version: 3, component: 'AnyWear-Client',
-  source_commit: clientSource, client_version: 7, interface: interfaceValues });
+  source_commit: clientSource, client_version: 28, interface: interfaceValues });
 const manifest = JSON.stringify({ files: ['index.html'] });
 const digest = sha256(Buffer.from(manifest));
 
@@ -306,7 +306,7 @@ test('verify refuses a digest that is not the dispatched one, or a bundle from a
     await assert.rejects(verifyClientBundle({ env: envFor(), run: fakeGh().run,
       request: downloadResponse(zipBytes({ 'bundle-manifest.json': manifest,
         'build-metadata.json': JSON.stringify({ schema_version: 3, component: 'AnyWear-Client',
-          source_commit: 'e'.repeat(40), interface: interfaceValues }) })), directory, tree, out: sink().out }),
+          source_commit: 'e'.repeat(40), client_version: 28, interface: interfaceValues }) })), directory, tree, out: sink().out }),
     /was built from e{40}, not the publisher run's source c{40}/);
     // A failed download is a refusal.
     await assert.rejects(verifyClientBundle({ env: envFor(), run: fakeGh().run,
@@ -641,7 +641,7 @@ test('the resolution and the record builders are unit-checkable', async () => {
   await withTemporary(async ({ tree }) => {
     await prepareTree(tree);
     assert.deepEqual(await readBuildMetadata(tree),
-      { source_commit: clientSource, build_metadata_schema_version: 3, interface: interfaceValues });
+      { source_commit: clientSource, build_metadata_schema_version: 3, client_version: 28, interface: interfaceValues });
     assert.equal(await bundleManifestDigest(tree), digest);
     await assert.rejects(readBuildMetadata(path.join(tree, 'missing')), /ENOENT/);
     assert.equal(CLIENT_DIST_DIRECTORY.endsWith(path.join('.client-artifacts', 'dist')), true);
@@ -650,9 +650,17 @@ test('the resolution and the record builders are unit-checkable', async () => {
       component: 'AnyWear-Other', source_commit: clientSource, interface: interfaceValues }));
     await assert.rejects(readBuildMetadata(tree), /names component AnyWear-Other/);
     await writeFile(path.join(tree, 'build-metadata.json'), JSON.stringify({ schema_version: 3,
-      component: 'AnyWear-Client', source_commit: clientSource,
+      component: 'AnyWear-Client', source_commit: clientSource, client_version: 28,
       interface: { api_base_url: interfaceValues.api_base_url } }));
     await assert.rejects(readBuildMetadata(tree), /carries no interface\.cognito_user_pool_id/);
+    // Issue #559: a bundle without the Client version identity or still on the old
+    // compiled 26 is refused before publication.
+    await writeFile(path.join(tree, 'build-metadata.json'), JSON.stringify({ schema_version: 3,
+      component: 'AnyWear-Client', source_commit: clientSource, interface: interfaceValues }));
+    await assert.rejects(readBuildMetadata(tree), /carries no integer client_version/);
+    await writeFile(path.join(tree, 'build-metadata.json'), JSON.stringify({ schema_version: 3,
+      component: 'AnyWear-Client', source_commit: clientSource, client_version: 26, interface: interfaceValues }));
+    await assert.rejects(readBuildMetadata(tree), /Client compiled version 26 is refused/);
     // A build-metadata record with no usable schema version cannot be pinned in the
     // publication record.
     await writeFile(path.join(tree, 'build-metadata.json'), JSON.stringify({ component: 'AnyWear-Client',

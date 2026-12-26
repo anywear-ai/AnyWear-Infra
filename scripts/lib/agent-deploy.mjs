@@ -7,6 +7,7 @@ import { describeStack, terminalStackStatuses, runtimeStack } from './one-writer
 import { classifyChangeSet, deployStackRead } from './runtime-deploy.mjs';
 import { loadAgentImage, AGENT_IMAGE_REPOSITORY } from './agent-release.mjs';
 import { runAgentSchemaGate } from './agent-schema-gate.mjs';
+import { assertAgentChatHealth, assertServiceGlobalFloor } from './checkpoint-memory.mjs';
 import {
   AGENT_SERVICE_NAME, agentBakeFailureLines, agentBakeFailureSummary, runAgentBakeGate,
 } from './agent-bake.mjs';
@@ -679,7 +680,13 @@ async function settleAgentService(io, { windowSeconds = DEPLOYMENT_SETTLE_SECOND
   throw new Error('The agent ECS settle proof ended without a verdict');
 }
 
-/** `GET /chat/health` and the three identity fields it must prove. */
+/**
+ * `GET /chat/health`: the three identity fields and the #559 health contract.
+ * `minimum_client_version` is the Service global floor (>= 27, equal to the
+ * sealed service_contract.client_version), NOT the Agent chat floor 28 — that
+ * floor is the sealed Agent source / `/chat/capabilities` contract replayed by
+ * the verify job. The health must also carry chat_protocol and schema 8.
+ */
 export async function readChatHealth(apiBaseUrl, expected, { fetchImpl = fetch, sleep,
   timeoutMs = CHAT_HEALTH_TIMEOUT_MS } = {}) {
   if (typeof fetchImpl !== 'function') throw new Error('A fetch implementation is required');
@@ -708,10 +715,14 @@ export async function readChatHealth(apiBaseUrl, expected, { fetchImpl = fetch, 
         if (!Number.isSafeInteger(body.service_contract?.client_version)) {
           throw new Error('The deployed /chat/health service_contract.client_version is not an integer');
         }
+        // Issue #559 candidate tuple: the Service global floor >= 27 (health
+        // minimum_client_version, not the Agent chat floor), chat_protocol
+        // durable-checkpoint-v1 and Agent schema 8. An old v7 response refuses.
+        assertAgentChatHealth(body);
         return body;
       }
     } catch (error) {
-      if (/differs: |not a non-negative safe integer|not an integer/.test(error.message)) throw error;
+      if (/differs: |not a non-negative safe integer|not an integer|checkpoint-memory candidate|durable-checkpoint-v1|agent chat health status|\/chat\/health minimum_client_version|Invalid agent chat health response|Invalid \/chat\/health service_contract|Invalid Agent schema version/.test(error.message)) throw error;
       unavailability = error.message;
     }
     if (Date.now() + 10_000 > deadline) break;
@@ -791,6 +802,9 @@ export async function deployAgent({ io, env, inputs,
   // is the read-back's expected value.
   const expectedCognito = await readAgentCognitoParameters(io);
   const liveFloor = await serviceFloor(apiBaseUrl, { sleep: io.sleep });
+  // Issue #559 candidate tuple: Service global compiled floor 27 refuses a live
+  // Service still on the old 26 floor before any mutation.
+  assertServiceGlobalFloor(liveFloor);
   const pair = assertAgentPair({ image, liveApiCommit, liveServiceCommit, liveFloor });
 
   // The ECR tag→digest resolution and cross-check.

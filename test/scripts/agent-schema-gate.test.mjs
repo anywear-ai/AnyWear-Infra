@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compareAgentSchemaBoundary, runAgentSchemaGate, AGENT_SCHEMA_VERIFY_COMMAND, AGENT_SCHEMA_VERIFY_FAMILY } from '../../scripts/lib/agent-schema-gate.mjs';
 import { readAppliedSchemaLog } from '../../scripts/lib/schema-gate.mjs';
+import { agentCheckpointer } from '../support/agent-checkpointer.mjs';
 
 // Issue #415: the agent schema admission. The four cases the design names are the
 // whole predicate: a missing database or applied-journal table is zero applied and
@@ -25,6 +26,7 @@ const asset = () => ({
       tag: migration.id, breakpoints: true })),
   },
   migrations: MIGRATIONS.map((migration) => ({ ...migration })),
+  checkpointer: agentCheckpointer(),
 });
 const applied = (rows, { tablePresent = true, version = null } = {}) => ({
   schema_version: 1,

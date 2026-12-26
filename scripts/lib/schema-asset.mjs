@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseJson, sha256, exact, matches, integer, HASH } from './json-contract.mjs';
+import { validateAgentCheckpointerDeclaration } from './agent-checkpointer-declaration.mjs';
 
 // The consumer side of the sealed schema release assets.
 //
@@ -28,6 +29,11 @@ export const SCHEMA_MIGRATION_TAG = /^\d{4}_[a-z0-9_]+$/;
 
 const SCHEMA_ASSET_FIELDS = Object.freeze(['schema_version', 'record_type', 'current_version',
   'minimum_version', 'minimum_migration_count', 'journal', 'migrations']);
+// Issue #559: the Agent schema asset carries one extra required member — the
+// Agent-owned saver/setup/readiness declaration. It is not a new sealed asset;
+// the same three-asset release keeps publishing this document. The Service asset
+// is unchanged because Service owns no checkpointer.
+const AGENT_SCHEMA_ASSET_FIELDS = Object.freeze([...SCHEMA_ASSET_FIELDS, 'checkpointer']);
 const SCHEMA_JOURNAL_FIELDS = Object.freeze(['version', 'dialect', 'entries']);
 const SCHEMA_JOURNAL_ENTRY_FIELDS = Object.freeze(['idx', 'version', 'when', 'tag', 'breakpoints']);
 const SCHEMA_MIGRATION_FIELDS = Object.freeze(['id', 'idx', 'created_at', 'sha256']);
@@ -54,7 +60,7 @@ const AGENT_SCHEMA_IDENTITY = Object.freeze({
 function validateSchemaAssetIdentity(asset, identity) {
   const { assetName, recordType, owner } = identity;
   const Owner = owner === 'service' ? 'Service' : 'Agent';
-  exact(asset, SCHEMA_ASSET_FIELDS, `${owner} schema asset`);
+  exact(asset, owner === 'agent' ? AGENT_SCHEMA_ASSET_FIELDS : SCHEMA_ASSET_FIELDS, `${owner} schema asset`);
   if (asset.schema_version !== SCHEMA_ASSET_SCHEMA_VERSION
     || asset.record_type !== recordType) {
     throw new Error(`Unknown ${assetName} schema; an unknown asset version is never guessed`);
@@ -104,6 +110,7 @@ function validateSchemaAssetIdentity(asset, identity) {
     }
     matches(migration.sha256, HASH, `${owner} schema migration SQL hash`);
   }
+  if (owner === 'agent') validateAgentCheckpointerDeclaration(asset.checkpointer);
   return asset;
 }
 

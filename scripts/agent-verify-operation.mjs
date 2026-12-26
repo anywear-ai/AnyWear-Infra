@@ -8,6 +8,10 @@ import {
 import { loadAgentSchemaAsset } from './lib/schema-asset.mjs';
 import { parseJson } from './lib/json-contract.mjs';
 import { SERVICE_REPOSITORY } from './lib/deployment-contract.mjs';
+import { AGENT_REPOSITORY } from '../lib/contracts.mjs';
+import {
+  AGENT_CHAT_TYPES_PATH, assertAgentChatContractSource, assertAgentSchemaVersion, assertServiceGlobalFloor,
+} from './lib/checkpoint-memory.mjs';
 
 // The `verify` job's half of `deploy-agent` (Issue #415).
 //
@@ -54,7 +58,7 @@ async function github(endpoint, token) {
 /** Decode one `contents` API file entry; a blob is base64 wrapped at 60 columns. */
 function decodeContents(entry, label) {
   if (entry?.type !== 'file' || entry.encoding !== 'base64' || typeof entry.content !== 'string') {
-    throw new Error(`The Service ${label} is not a readable text file at the declared revision`);
+    throw new Error(`The ${label} is not a readable text file at the declared revision`);
   }
   return Buffer.from(entry.content.replace(/\s+/g, ''), 'base64').toString('utf8');
 }
@@ -63,7 +67,21 @@ const { assets } = await downloadAgentRelease({ ...inputs, token: env.GH_TOKEN, 
 // Strict content: the image declaration and the schema boundary, before the bytes
 // travel to the deploy job. A malformed document refuses here, without a credential.
 const image = (await loadAgentImage(AGENT_SELECTED_DIRECTORY)).asset;
-await loadAgentSchemaAsset(AGENT_SELECTED_DIRECTORY);
+// Issue #559: this strictly validates the Agent-owned `checkpointer` declaration
+// too (saver package/version, schema, official tables/rows, setup entrypoint,
+// lock, roles and readiness). A #554/v7 artifact without it refuses here, before
+// any credential or AWS call.
+const agentSchema = (await loadAgentSchemaAsset(AGENT_SELECTED_DIRECTORY)).asset;
+assertAgentSchemaVersion(agentSchema.current_version);
+// Issue #559: `/chat/health.minimum_client_version` is the Service global floor
+// (the sealed service_contract.client_version; 27), not the Agent chat floor.
+// Replay the actual compiled chat floor and capability declarations from the
+// Agent source at the immutable agent commit: `src/chat/types.ts` is the chat
+// floor source (`/chat/capabilities` advertises it to authenticated callers).
+const agentChatTypes = decodeContents(
+  await github(`repos/${AGENT_REPOSITORY}/contents/${AGENT_CHAT_TYPES_PATH}?ref=${inputs.agentCommit}`, env.GH_TOKEN),
+  `AnyWear-Agent ${AGENT_CHAT_TYPES_PATH}`);
+const agentChatContract = assertAgentChatContractSource(agentChatTypes);
 if (image.tag !== inputs.agentArtifactTag) {
   throw new Error(`agent-image.json names tag ${image.tag}, not the dispatched ${inputs.agentArtifactTag}`);
 }
@@ -77,12 +95,14 @@ if (apiEntry?.type !== 'submodule' || typeof apiEntry.sha !== 'string') {
 }
 const versions = decodeContents(
   await github(`repos/${SERVICE_REPOSITORY}/contents/src/compatibility/client-versions.ts?ref=${inputs.serviceCommit}`, env.GH_TOKEN),
-  'src/compatibility/client-versions.ts');
+  'Service src/compatibility/client-versions.ts');
 const match = MINIMUM_CLIENT_VERSION.exec(versions);
 if (!match) {
   throw new Error(`The Service revision ${inputs.serviceCommit} carries no anchored MINIMUM_CLIENT_VERSION line`);
 }
 const replayedVersion = Number(match[1]);
+// Issue #559 candidate tuple: Service global compiled floor 27 refuses the old 26.
+assertServiceGlobalFloor(replayedVersion);
 if (image.service_contract.api_commit !== apiEntry.sha) {
   throw new Error(`agent-image.json declares api_commit ${image.service_contract.api_commit}, `
     + `but Service ${inputs.serviceCommit} pins ${apiEntry.sha}`);
@@ -100,5 +120,5 @@ if (Buffer.byteLength(encoded, 'utf8') > MAX_RELEASE_ASSETS_BYTES) {
 }
 if (env.GITHUB_OUTPUT) await appendFile(env.GITHUB_OUTPUT, `agent_assets=${encoded}\n`);
 process.stdout.write(`Verified ${inputs.agentArtifactTag}@${inputs.agentCommit} against Service ${inputs.serviceCommit}: `
-  + `api ${apiEntry.sha}, client_version ${replayedVersion}; published agent-image.json ${assets['agent-image.json']}, `
-  + `agent-schema.json ${assets['agent-schema.json']}\n`);
+  + `api ${apiEntry.sha}, Service global floor ${replayedVersion}, Agent chat floor ${agentChatContract.chat_min_client_version} (from ${AGENT_CHAT_TYPES_PATH}); `
+  + `published agent-image.json ${assets['agent-image.json']}, agent-schema.json ${assets['agent-schema.json']}\n`);
