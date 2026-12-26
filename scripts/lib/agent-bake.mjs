@@ -9,9 +9,10 @@
 // The six-signal `DEPLOYMENT_GATE_*` surface is untouched: `alb_p95_latency` still
 // reads only the Service API target group, and AC28's diff stays empty.
 //
-// The probes are the gate's own: `/chat/readyz` is public through listener rule 1,
-// and no caller exists before P5, so a bake that relied on live traffic would never
-// fill the request floor. The probe path is the agent's readiness route, which reads
+// The probes are the gate's own: `/chat/readyz` is public through the verified-origin
+// Agent chat rule (priority 2), and no caller exists before P5, so a bake that relied
+// on live traffic would never fill the request floor. The probe path is the agent's
+// readiness route, which reads
 // the database — the ten `chat` tables and the `checkpoint_migrations v=5` seed —
 // so the gate's own answers decide whether the deployment it qualified can serve.
 // An answered status other than 200 makes `agent_target_5xx_rate` breaching; a probe

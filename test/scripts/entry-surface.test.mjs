@@ -145,22 +145,14 @@ test('[c1] mutate.yml keeps one preflight → verify → deploy → e2e-gate cha
   }
   assert.equal(mutate.env.AGENT_ARTIFACT_TAG, '${{ inputs.agent_artifact_tag }}');
   assert.equal(mutate.env.AGENT_COMMIT, '${{ inputs.agent_commit }}');
-  // Issue #481: the read operation's action and cursor, optional strings whose
-  // per-operation scope is enforced in the credential-free preflight. The empty
-  // action is the delivered `run-evidence` default, so every other operation can
-  // leave both empty.
-  const readAction = mutate.on.workflow_dispatch.inputs.read_action;
-  assert.equal(readAction.type, 'string');
-  assert.equal(readAction.default, '');
-  assert.match(readAction.description, /read-agent-run action/);
-  assert.match(readAction.description, /run-evidence/);
-  assert.match(readAction.description, /run-children/);
-  const chatRunCursor = mutate.on.workflow_dispatch.inputs.chat_run_cursor;
-  assert.equal(chatRunCursor.type, 'string');
-  assert.equal(chatRunCursor.default, '');
-  assert.match(chatRunCursor.description, /run-children/);
-  assert.equal(mutate.env.READ_ACTION, '${{ inputs.read_action }}');
-  assert.equal(mutate.env.CHAT_RUN_CURSOR, '${{ inputs.chat_run_cursor }}');
+  // The retired run-diagnostic inputs are gone from the dispatch surface and its
+  // environment mapping; an old sender cannot carry one into a live operation.
+  for (const name of ['chat_run_id', 'read_action', 'chat_run_cursor']) {
+    assert.equal(Object.hasOwn(mutate.on.workflow_dispatch.inputs, name), false, name);
+  }
+  for (const name of ['CHAT_RUN_ID', 'READ_ACTION', 'CHAT_RUN_CURSOR']) {
+    assert.equal(Object.hasOwn(mutate.env, name), false, name);
+  }
   // Issue #344: the Client publication identity, three optional strings whose
   // per-operation scope is enforced in the credential-free preflight.
   for (const [name, description] of [
@@ -539,8 +531,7 @@ test('[c1] a protected mutating run publishes only its transport bytes and the C
   assert.equal(downloads[1].with.path, '.client-artifacts/dist');
   assert.equal(downloads[1].if, "env.INFRA_OPERATION == 'publish-client'");
   assert.equal(downloads[2].with.path, '.agent-artifacts/selected');
-  assert.equal(downloads[2].if,
-    "env.INFRA_OPERATION == 'deploy-agent' || env.INFRA_OPERATION == 'read-agent-run'");
+  assert.equal(downloads[2].if, "env.INFRA_OPERATION == 'deploy-agent'");
   // The publication's own uploads: the transport is workflow-owned (not a
   // composite), retains one day, and the record artifact retains ninety.
   const clientUpload = mutate.jobs.verify.steps
@@ -553,8 +544,7 @@ test('[c1] a protected mutating run publishes only its transport bytes and the C
     .find(step => step.with?.name === 'agent-release-bytes-${{ github.run_id }}-${{ github.run_attempt }}');
   assert.equal(agentUpload.with.path, '.agent-artifacts/selected');
   assert.equal(agentUpload.with['retention-days'], 1);
-  assert.equal(agentUpload.if,
-    "env.INFRA_OPERATION == 'deploy-agent' || env.INFRA_OPERATION == 'read-agent-run'");
+  assert.equal(agentUpload.if, "env.INFRA_OPERATION == 'deploy-agent'");
   // #385: the same retention / empty-upload pair on the Client transport is removed with
   // the risk above; the record artifact's ninety-day retention below stays.
   assert.equal(clientUpload.if, "env.INFRA_OPERATION == 'publish-client'");

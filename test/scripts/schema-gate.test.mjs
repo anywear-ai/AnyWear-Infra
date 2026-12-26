@@ -1125,15 +1125,15 @@ test('the Beta runbook records the schema carry-forward and the non-reader actio
     return lines.slice(start, end).join('\n');
   };
 
-  // Entry points: the mutate menu is sixteen operations because #463 added
-  // `read-agent-run`, in the prose census and in the row's dispatch list.
-  assert.match(markdown, /the sixteen mutation\s+operations/);
-  assert.equal(/the fifteen mutation\s+operations/.test(markdown), false,
-    'the stale fifteen-operation census is gone');
+  // Entry points: after retiring the run diagnostic the mutate menu is fifteen
+  // operations in the prose census and in the row's dispatch list.
+  assert.match(markdown, /the fifteen mutation\s+operations/);
+  assert.equal(/the sixteen mutation\s+operations/.test(markdown), false,
+    'the stale sixteen-operation census is gone');
   const mutateRow = lines.find((line) => line.startsWith('| [mutate.yml]'));
   assert.ok(mutateRow, 'the mutate.yml entry row');
   assert.ok(mutateRow.includes('`deploy-agent`'), 'the mutate.yml row lists deploy-agent');
-  assert.ok(mutateRow.includes('`read-agent-run`'), 'the mutate.yml row lists read-agent-run');
+  assert.equal(mutateRow.includes('`read-agent-run`'), false, 'the mutate.yml row omits read-agent-run');
 
   // The migrate row states the merged pipeline document's order: publication, then
   // the carry-forward (chain or hand dispatch), then the deployment.
@@ -1183,47 +1183,19 @@ test('the Beta runbook records the schema carry-forward and the non-reader actio
   }
 });
 
-// Issue #481: the runbook row is the operator's contract for the second action of
-// `read-agent-run`. The row must name both actions, both new inputs, the child
-// record and its summary, and the refusal table must carry the child action's
-// exits — including the fact that 4 and 5 are the residual failed read there.
-test('the Beta runbook records the read-agent-run actions and the child evidence refusals', () => {
+test('the Beta runbook no longer documents the retired read-agent-run operation', () => {
   const markdown = readFileSync(new URL('../../docs/runbooks/beta-infrastructure.md', import.meta.url), 'utf8');
-  const row = markdown.split('\n').find((line) => line.startsWith('| `read-agent-run` |'));
-  assert.ok(row, 'the read-agent-run operation row');
-  for (const needle of ['`run-evidence`', '`run-children`', '`read_action`', 'chat_run_cursor',
-    '`anywear_agent_child_evidence`', 'Child evidence', '`result_truncated`', '`next_cursor`']) {
-    assert.ok(row.includes(needle), `the read-agent-run row names ${needle}`);
-  }
-  // Both registered vectors, with and without the cursor, are stated in the row.
-  assert.ok(row.includes('["node","dist/agent-verify.js","run-children","<chat_run_id>"]'));
-  assert.ok(row.includes('["node","dist/agent-verify.js","run-evidence","<chat_run_id>"]'));
-  assert.match(row, /appended when a cursor was dispatched/);
-  // The row links the renamed, action-keyed refusal table.
-  assert.ok(row.includes('#the-read-agent-run-refusal-table-463-481'));
-  assert.ok(markdown.includes('### The read-agent-run refusal table (#463, #481)'));
-  // The child action's exits are listed, with 4 and 5 recorded as the residual
-  // failed read rather than a named over-bound refusal.
-  for (const exit of ['1', '2', '3']) {
-    assert.ok(markdown.includes(`| \`run-children\` | ${exit} |`), `the run-children exit ${exit} row`);
-  }
-  const unexpected = markdown.split('\n').find((line) => line.includes('| `run-children` | 4 or 5 |'));
-  assert.ok(unexpected, 'the run-children unexpected-exit row');
-  assert.match(unexpected, /`reader-failed`/);
-  assert.match(unexpected, /bounds cut instead/);
-  // No operation row other than `read-agent-run` gained the new action.
   const lines = markdown.split('\n');
+  assert.equal(lines.some((line) => line.startsWith('| `read-agent-run` |')), false,
+    'the retired operation row is gone');
+  for (const needle of ['read-agent-run', 'run-evidence', 'run-children', 'read_action', 'chat_run_cursor',
+    'anywear_agent_run_evidence', 'anywear_agent_child_evidence']) {
+    assert.equal(markdown.includes(needle), false, `the retired operation detail ${needle} is gone`);
+  }
   const operationHeader = lines.findIndex((line) => line === '| Operation | Behavior |');
   assert.ok(operationHeader >= 0, 'the operation table header');
-  const operationRows = [];
-  for (let index = operationHeader + 2; index < lines.length && lines[index].startsWith('|'); index += 1) {
-    operationRows.push(lines[index]);
-  }
-  assert.ok(operationRows.length > 10, 'the operation table was read');
-  for (const line of operationRows) {
-    if (line.startsWith('| `read-agent-run` |')) continue;
-    assert.equal(line.includes('`run-children`'), false, 'only read-agent-run names run-children');
-  }
+  assert.ok(lines.slice(operationHeader + 2).some((line) => line.startsWith('| `deploy-agent` |')),
+    'the deploy-agent operation row remains');
 });
 
 // Issue #421 review B-1: three older statements presented the read-only refusal as

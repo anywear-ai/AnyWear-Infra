@@ -66,9 +66,7 @@ export function validateReleaseInput(env = process.env, operation = env.INFRA_OP
   // artifact is the agent release; the Service commit is the build-target
   // provenance the sealed artifact declares, replayed in the verify job and never
   // compared with the live Service commit. A `service_artifact_tag` stays refused.
-  // Issue #463: `read-agent-run` consumes the same sealed agent release, so the
-  // same provenance is admitted under the same rule and no release tag is.
-  if (operation === 'deploy-agent' || operation === 'read-agent-run') {
+  if (operation === 'deploy-agent') {
     if (releaseTag) {
       throw new Error(`${operation} accepts no service_artifact_tag: its service_commit is build-target provenance, not a Service release identity`);
     }
