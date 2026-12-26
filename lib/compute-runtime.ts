@@ -134,11 +134,11 @@ export class ComputeRuntime extends Construct {
       }),
     });
     // Issue #415: the second sealed-artifact identity's load-balancer half. The
-    // agent target group is Runtime-owned because rule 1 must point at something the
-    // moment `deploy-runtime` lands, and it must outlive the agent stack's deletion,
-    // which reads this ARN. It registers no target here: only the agent service in
-    // `AnyWearAgentRuntimeStack-<stage>` registers into it, so between the two
-    // deploys `/chat` is the ALB's own 503 rather than a Service 404.
+    // agent target group is Runtime-owned because the chat rule must point at
+    // something the moment `deploy-runtime` lands, and it must outlive the agent
+    // stack's deletion, which reads this ARN. It registers no target here: only the
+    // agent service in `AnyWearAgentRuntimeStack-<stage>` registers into it, so
+    // between the two deploys `/chat` is the ALB's own 503 rather than a Service 404.
     const agentTargetGroup = new elasticloadbalancingv2.ApplicationTargetGroup(this, 'AgentTargetGroup', {
       targetGroupName: `${props.stage}-anywear-agent`,
       vpc: props.vpc,
@@ -164,12 +164,27 @@ export class ComputeRuntime extends Construct {
       stringValue: this.loadBalancer.loadBalancerArn,
       description: 'The API load balancer ARN the agent stack reads for its ALB metric dimensions',
     });
-    // Rule 1 keeps its construct id, its logical id and priority 1: only its
-    // condition and action change, which CloudFormation applies as a `Modify` with
-    // no interruption. Priority is matching order, so moving it would open a window
-    // where a header-only rule wins; the design makes 1 the chat rule for good.
-    listener.addAction('CloudFrontVerifiedOrigin', {
+    // The API and Agent share one CloudFront-verified ALB listener. Service owns
+    // `/chat/actions` and every action subpath, while Agent owns the rest of
+    // `/chat`. ALB evaluates the lowest numeric priority first, so the specific
+    // Service action rule must sit above the broader Agent chat rule. All three
+    // rules require the same CloudFront origin-verification header, and the fixed
+    // 403 default action below is unchanged.
+    listener.addAction('ChatActionsVerifiedOrigin', {
       priority: 1,
+      conditions: [
+        elasticloadbalancingv2.ListenerCondition.httpHeader(
+          'X-AnyWear-Origin-Verify',
+          [originHeaderValue],
+        ),
+        elasticloadbalancingv2.ListenerCondition.pathPatterns(['/chat/actions', '/chat/actions/*']),
+      ],
+      action: elasticloadbalancingv2.ListenerAction.forward([targetGroup]),
+    });
+    // The existing Agent chat rule keeps its construct id and conditions, moving
+    // below the Service action rule to priority 2.
+    listener.addAction('CloudFrontVerifiedOrigin', {
+      priority: 2,
       conditions: [
         elasticloadbalancingv2.ListenerCondition.httpHeader(
           'X-AnyWear-Origin-Verify',
@@ -179,17 +194,26 @@ export class ComputeRuntime extends Construct {
       ],
       action: elasticloadbalancingv2.ListenerAction.forward([agentTargetGroup]),
     });
-    // Rule 2 is the same verified-origin condition without a path: every other
-    // verified request still goes to the Service API target group, whose logical id
-    // and name are unchanged.
+    // The existing catch-all Service rule is still last: every other verified
+    // request (no path condition) goes to the Service API target group, whose logical
+    // id and name are unchanged.
     listener.addAction('ServiceApiVerifiedOrigin', {
-      priority: 2,
+      priority: 3,
       conditions: [elasticloadbalancingv2.ListenerCondition.httpHeader(
         'X-AnyWear-Origin-Verify',
         [originHeaderValue],
       )],
       action: elasticloadbalancingv2.ListenerAction.forward([targetGroup]),
     });
+    // ELB refuses a rule priority that is already in use, and CloudFormation may
+    // update independent rules concurrently. Make the handoff explicit: the
+    // fallback frees priority 2, the chat rule then frees priority 1, and only then
+    // is the new actions rule created at priority 1.
+    const chatActionsRule = listener.node.findChild('ChatActionsVerifiedOriginRule') as Construct;
+    const chatRule = listener.node.findChild('CloudFrontVerifiedOriginRule') as Construct;
+    const serviceRule = listener.node.findChild('ServiceApiVerifiedOriginRule') as Construct;
+    chatRule.node.addDependency(serviceRule);
+    chatActionsRule.node.addDependency(chatRule);
 
     const image = ecs.ContainerImage.fromRegistry(
       `${props.repository.repositoryUri}@${imageDigest.valueAsString}`,

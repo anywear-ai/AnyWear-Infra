@@ -54,6 +54,147 @@ function synthesize(variant: (typeof VARIANTS)[number]) {
   }
 }
 
+type RuntimeListenerRule = {
+  logicalId: string;
+  priority: number;
+  targetGroup: string;
+  pathPatterns: string[] | undefined;
+  conditionFields: string[];
+  originHeaderValue: string;
+  dependsOn: string[];
+};
+
+/**
+ * Read the ALB listener rules in evaluation order. The listener's route contract
+ * is the rule set itself: the lowest priority number is matched first, and a rule
+ * without a path condition is the catch-all after the header gate.
+ */
+function runtimeListenerRules(template: Record<string, any>): RuntimeListenerRule[] {
+  const rules = Object.entries(template.Resources as Record<string, any>)
+    .filter(([, resource]) => resource.Type === 'AWS::ElasticLoadBalancingV2::ListenerRule')
+    .map(([logicalId, resource]) => {
+      const properties = resource.Properties;
+      const conditions = properties.Conditions as any[];
+      const [action] = properties.Actions as any[];
+      expect(conditions.map((condition) => condition.Field)).toEqual(
+        conditions.length === 1 ? ['http-header'] : ['http-header', 'path-pattern']);
+      const header = conditions.find((condition) => condition.Field === 'http-header');
+      expect(header.HttpHeaderConfig.HttpHeaderName).toBe('X-AnyWear-Origin-Verify');
+      expect(header.HttpHeaderConfig.Values).toHaveLength(1);
+      const path = conditions.find((condition) => condition.Field === 'path-pattern');
+      expect(properties.Actions).toHaveLength(1);
+      expect(action.Type).toBe('forward');
+      expect(typeof action.TargetGroupArn?.Ref).toBe('string');
+      return {
+        logicalId,
+        priority: properties.Priority,
+        targetGroup: template.Resources[action.TargetGroupArn.Ref].Properties.Name,
+        pathPatterns: path?.PathPatternConfig?.Values,
+        conditionFields: conditions.map((condition) => condition.Field),
+        originHeaderValue: header.HttpHeaderConfig.Values[0],
+        dependsOn: resource.DependsOn === undefined
+          ? [] : [resource.DependsOn].flat(),
+      };
+    })
+    .sort((left, right) => left.priority - right.priority);
+  return rules;
+}
+
+/**
+ * Match the two ALB path-pattern forms this stack uses: an exact path, or a
+ * trailing `/*` prefix. Query strings are not part of the listener path.
+ */
+function listenerPathMatches(pathname: string, pattern: string): boolean {
+  const wildcard = pattern.indexOf('*');
+  if (wildcard < 0) return pathname === pattern;
+  expect(wildcard).toBe(pattern.length - 1);
+  return pathname.startsWith(pattern.slice(0, -1));
+}
+
+function listenerTarget(rules: RuntimeListenerRule[], pathname: string): string {
+  const rule = rules.find((candidate) => candidate.pathPatterns === undefined
+    || candidate.pathPatterns.some((pattern) => listenerPathMatches(pathname, pattern)));
+  return rule?.targetGroup ?? 'default-403';
+}
+
+test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
+  '%s routes /chat/actions to Service above the Agent chat rule',
+  (name, variant) => {
+    const { template } = synthesize(variant);
+    const rules = runtimeListenerRules(template);
+    const service = `${variant.stage}-anywear-api`;
+    const agent = `${variant.stage}-anywear-agent`;
+    expect(rules.map(({ priority, targetGroup, pathPatterns, conditionFields }) => ({
+      priority, targetGroup, pathPatterns, conditionFields,
+    }))).toEqual([
+      { priority: 1, targetGroup: service, pathPatterns: ['/chat/actions', '/chat/actions/*'],
+        conditionFields: ['http-header', 'path-pattern'] },
+      { priority: 2, targetGroup: agent, pathPatterns: ['/chat', '/chat/*'],
+        conditionFields: ['http-header', 'path-pattern'] },
+      { priority: 3, targetGroup: service, pathPatterns: undefined, conditionFields: ['http-header'] },
+    ]);
+
+    // The verified-origin condition is the same CloudFormation secret header on
+    // all three rules; requests without it match no rule and keep the default 403.
+    const expectedOriginHeader = `{{resolve:secretsmanager:arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/${variant.stage}/cloudfront_origin_header:SecretString:::}}`;
+    expect(new Set(rules.map((rule) => rule.originHeaderValue))).toEqual(new Set([expectedOriginHeader]));
+    const listener = Object.values(template.Resources as Record<string, any>)
+      .find((resource) => resource.Type === 'AWS::ElasticLoadBalancingV2::Listener');
+    expect(listener.Properties.DefaultActions).toEqual([{
+      FixedResponseConfig: {
+        ContentType: 'application/json',
+        MessageBody: '{"error":"forbidden_origin"}',
+        StatusCode: '403',
+      },
+      Type: 'fixed-response',
+    }]);
+
+    // The two existing rules keep their logical ids. CloudFormation moves the
+    // fallback first, then chat, then creates the new action rule so no update
+    // ever asks ELB for a priority already in use.
+    const [actionsRule, chatRule, serviceRule] = rules;
+    expect(chatRule.logicalId).toBe('ComputeRuntimeLoadBalancerHttpListenerCloudFrontVerifiedOriginRule5CA288B3');
+    expect(serviceRule.logicalId).toBe('ComputeRuntimeLoadBalancerHttpListenerServiceApiVerifiedOriginRuleFBDE0DC2');
+    expect(chatRule.dependsOn).toEqual([serviceRule.logicalId]);
+    expect(actionsRule.dependsOn).toEqual([chatRule.logicalId]);
+    expect(serviceRule.dependsOn).toEqual([]);
+
+    const routes: Array<[string, string]> = [
+      // Service-owned action routes: exact collection plus the seven-route family
+      // and descendants.
+      ['/chat/actions', service],
+      ['/chat/actions/', service],
+      ['/chat/actions/action-id', service],
+      ['/chat/actions/action-id/activate', service],
+      ['/chat/actions/action-id/decision', service],
+      ['/chat/actions/action-id/cancel', service],
+      ['/chat/actions/retire-conversation', service],
+      ['/chat/actions/open-summaries', service],
+      // Every other Agent chat route stays with the Agent, including near-misses
+      // that do not have the `/chat/actions/` prefix.
+      ['/chat', agent],
+      ['/chat/', agent],
+      ['/chat/health', agent],
+      ['/chat/readyz', agent],
+      ['/chat/capabilities', agent],
+      ['/chat/threads', agent],
+      ['/chat/threads/thread-id/messages', agent],
+      ['/chat/replies/reply-id/stream', agent],
+      ['/chat/action', agent],
+      ['/chat/actionsx', agent],
+      ['/chat/actions-legacy/status', agent],
+      // Non-chat API traffic keeps the catch-all Service route.
+      ['/health', service],
+      ['/readyz', service],
+      ['/wardrobe', service],
+      ['/vto/generations', service],
+    ];
+    for (const [pathname, expectedTarget] of routes) {
+      expect(listenerTarget(rules, pathname)).toBe(expectedTarget);
+    }
+  },
+);
+
 test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
   '%s maps a JSON metric value with a JSON filter pattern',
   (name, variant) => {

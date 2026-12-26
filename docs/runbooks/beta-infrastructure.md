@@ -691,13 +691,16 @@ load balancer's DNS name. The load balancer is `internet-facing`, so reachabilit
 not the obstacle — admission is. Its security group admits port 80 only from
 CloudFront's origin-facing prefix list (`pl-14b2577d`), and a private-subnet task
 reaches it through the NAT gateway, whose address is not on that list, so the
-connection is dropped before any listener runs. Both listener rules also require the
-`X-AnyWear-Origin-Verify` header that only the distribution injects, and the default
-rule answers a fixed `403 {"error":"forbidden_origin"}`. Calling the load balancer
-directly would cost a Runtime-stack ingress rule plus that shared header in the
-agent's task environment; the published base costs the public edge instead — NAT and
-CloudFront before the load balancer — and adds no rule, no secret and no second
-base.
+connection is dropped before any listener runs. All three listener rules also require
+the `X-AnyWear-Origin-Verify` header that only the distribution injects, and the
+default rule answers a fixed `403 {"error":"forbidden_origin"}`. In priority order,
+the verified-origin rules send `/chat/actions` and `/chat/actions/*` to the Service
+API target group, the remaining `/chat` and `/chat/*` routes to the Agent target
+group, and every other path to the Service API target group. Calling the load
+balancer directly would cost a Runtime-stack ingress rule plus that shared header in
+the agent's task environment; the published base costs the public edge instead —
+NAT and CloudFront before the load balancer — and adds no rule, no secret and no
+second base.
 
 #### What the deploy already proves, and what it does not
 
