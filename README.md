@@ -131,7 +131,7 @@ says when to use each, including the hand stop and start of Beta.
 | --- | --- | --- |
 | [check.yml](.github/workflows/check.yml) | `pull_request` / `merge_group` | CDK build and tests, contract/workflow tests, live-Foundation comparison and both source matrices; no dispatch surface |
 | [runtime.yml](.github/workflows/runtime.yml) | manual dispatch | `state`: fixed AWS read-only state/SSM status, usable with the stage switch closed, no tasks, no mutation and no artifact |
-| [mutate.yml](.github/workflows/mutate.yml) | manual `operation` (15 options) | `deploy-foundation`, `deploy-billing`, `deploy-platform`, `deploy-egress`, `delete-egress`, `deploy-runtime`, `stop-runtime`, `deploy-agent`, `restore-release`, `migrate`, `admission-status`, `add-testers`, `set-testers`, `rearm-object-deletion`, `publish-client`. Every run is one `preflight` → `verify` → `deploy` chain, and a `deploy-runtime` or `publish-client` run adds `e2e-gate` after a successful `deploy`; the release bytes travel as `service-release-bytes-<run_id>-<run_attempt>` and the published digests as the `verify` output, while a Client publication travels as `client-publish-bytes-<run_id>-<run_attempt>` and its recomputed digest as `verify`'s `client_bundle_digest` output. `delivery_trigger` and `dispatched_by` are accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client` (`publish`/`manual`), and the gate job dispatches the E2E gate run and, for `delivery_trigger=deploy` or `publish`, reads it to a terminal state under a 55-minute ceiling, recording exactly one `passed`, `failed` or `unobserved` outcome (`manual` dispatches a `smoke` and does not wait); `unobserved` means the dispatched run could not be read, so no verdict was formed and the step fails. The run's job and step conclusions are the verdict |
+| [mutate.yml](.github/workflows/mutate.yml) | manual `operation` (16 options) | `deploy-foundation`, `deploy-billing`, `deploy-platform`, `deploy-egress`, `delete-egress`, `deploy-runtime`, `stop-runtime`, `deploy-agent`, `restore-release`, `migrate`, `reverse-0041`, `admission-status`, `add-testers`, `set-testers`, `rearm-object-deletion`, `publish-client`. Every run is one `preflight` → `verify` → `deploy` chain, and a `deploy-runtime` or `publish-client` run adds `e2e-gate` after a successful `deploy`; the release bytes travel as `service-release-bytes-<run_id>-<run_attempt>` and the published digests as the `verify` output, while a Client publication travels as `client-publish-bytes-<run_id>-<run_attempt>` and its recomputed digest as `verify`'s `client_bundle_digest` output. `delivery_trigger` and `dispatched_by` are accepted only by `deploy-runtime` (`deploy`/`manual`) and `publish-client` (`publish`/`manual`), and the gate job dispatches the E2E gate run and, for `delivery_trigger=deploy` or `publish`, reads it to a terminal state under a 55-minute ceiling, recording exactly one `passed`, `failed` or `unobserved` outcome (`manual` dispatches a `smoke` and does not wait); `unobserved` means the dispatched run could not be read, so no verdict was formed and the step fails. The run's job and step conclusions are the verdict |
 | [schedule.yml](.github/workflows/schedule.yml) | daily `03:17 UTC` / manual `operation` (`reconcile`, `smoke`, `full`) | The scheduled entry: dispatches AnyWear-E2E `beta-e2e.yml` — `reconcile` as `trigger=scheduled` and `smoke` as `deploy-smoke`, which accept no expected commit or agent inputs, and `full` as `release-gate`, which requires a 40-hex `expected_service_commit`, may carry an optional `expected_client_commit` and may carry the optional agent triple `expected_agent_commit`, `expected_agent_image_digest` and `agent_url` only when all three are given together — and holds the created run under the same 55-minute ceiling and three-outcome recorder, recording one `passed`, `failed` or `unobserved` outcome. It shares `anywear-infra-runtime`, declares no `environment`, no `id-token` and no AWS credential, and mints exactly one `AnyWear-E2E` `actions: write` App token |
 | [production.yml](.github/workflows/production.yml) | `workflow_call` only | Future Production scaffold with its tested pre-AWS blocker; not a dispatch entry until a separately reviewed onboarding PR completes its contract |
 | [bin/infra.ts](bin/infra.ts), `deployScope=foundation` | CLI | Separate Foundation-only initial role bootstrap; no Service artifact input is required |
@@ -153,7 +153,7 @@ protection; every other operation runs the `true` context. The identity phase is
 not an input: `mutate.yml` declares no `identity_phase`, and a value an old
 sender still exports fails in the credential-free preflight before any credential
 (#382). Only `add-testers` and `set-testers` accept a tester payload. Only
-`deploy-platform`, `deploy-runtime`, `restore-release` and `migrate` take a
+`deploy-platform`, `deploy-runtime`, `restore-release`, `migrate` and `reverse-0041` take a
 Service artifact identity. Only `rearm-object-deletion` accepts `object_deletion_manifest_id` and
 `object_deletion_expected_generation` — the values the worker's
 `Object deletion manifest standing state` line reports for the oldest abandoned
@@ -165,7 +165,7 @@ a Client `main` push sends `delivery_trigger=publish` with the same shape, a hum
 sends the `manual` default with no run URL. No value names the release chain: a
 version tag asserts the sealed artifact and changes nothing in Beta, so the chain
 has no dispatch value and a tag-shaped dispatch is rejected at the dispatch layer.
-The other thirteen operations refuse a trigger that names an entry event. `publish-client`
+The other fourteen operations refuse a trigger that names an entry event. `publish-client`
 alone requires `client_run_id`, `client_run_attempt` and `client_bundle_digest` —
 the Client publisher run it proves and the SHA-256 of that run's
 `dist/bundle-manifest.json` — and every other operation refuses them. The sealed
@@ -205,6 +205,29 @@ id and the three interface values; retained 90 days as
 `client-publication-record-<run_id>-<run_attempt>`). The role ARN is a reviewed
 workflow literal, not a repository variable, and the role's grants are unchanged —
 only its trust moved to the Infra environment.
+
+`reverse-0041` is the separate **manual, one-shot** reverse of the delivered
+Service schema-35 (`0041_service_actions`) change described by the issue-local
+#554 recovery plan. It is candidate code only until freshly reviewed and
+explicitly approved (fresh independent review, the user's exact-diff approval and
+named Service/Infra operator approval); no deploy, normal migration or automatic
+chain invokes it. It takes the sealed **schema-34/journal-41 no-DDL Service
+candidate** identity plus the required `reverse_0041_snapshot_identifier` and
+`reverse_0041_maintenance_window_id` attestations (both refused on every other
+operation). After proving the candidate boundary, writer quiescence, the snapshot
+and the exact schema-35/42 journal baseline, it registers one
+`beta-anywear-migrate` one-shot running the Service command
+`node dist/reverse-0041.js` under the existing migration task role and lock, then
+verifies the committed schema-34/41 postconditions. A Service
+`reverse_0041_indeterminate` / `committed:true` result (post-commit read-back
+failed) is reported distinctly as an indeterminate committed outcome — the
+database may be schema 34 — and is never automatically re-run; operator review is
+required. See [the Beta
+runbook](docs/runbooks/beta-infrastructure.md#manual-reverse-0041-recovery-and-artifact-quarantine-554).
+The strict schema-asset loader quarantines any asset carrying the retired 0041
+migration for every reader, so a schema-35 artifact cannot be redeployed through
+`deploy-runtime` or `migrate` after recovery; the Service deploy chain must also
+be paused by its operator. No schema-35 artifact is edited.
 
 `mutate.yml` is one credential-timing chain: `preflight` (no environment, no
 `id-token`, no App token; rejects a forbidden operation, an unexpected artifact

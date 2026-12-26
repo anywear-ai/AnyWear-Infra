@@ -88,6 +88,21 @@ elif [[ "$role" == agent-* ]]; then
     [[ -z "$lifecycle_payload" ]] || { echo "Agent one-shots take no payload" >&2; exit 2; }
     [[ -z "$verify_api_url" ]] || { echo "$role takes no action argument" >&2; exit 2; }
   fi
+elif [[ "$role" == "migrate" ]]; then
+  # Issue #554: the migrate family carries the ordinary forward migration with no
+  # action argument and the manual reverse-0041 with exactly the action word
+  # `reverse-0041` (which selects dist/reverse-0041.js, no argv to the command).
+  # Neither takes a payload. The reverse action additionally requires the two
+  # operator attestations the Service command reads from its environment.
+  [[ -z "$lifecycle_payload" ]] || { echo "Migrate takes no payload" >&2; exit 2; }
+  [[ -z "$verify_api_url" || "$verify_api_url" == "reverse-0041" ]] \
+    || { echo "Migrate accepts only the reverse-0041 action argument" >&2; exit 2; }
+  if [[ "$verify_api_url" == "reverse-0041" ]]; then
+    [[ -n "${REVERSE_0041_MAINTENANCE_WINDOW_ID:-}" ]] \
+      || { echo "reverse-0041 requires REVERSE_0041_MAINTENANCE_WINDOW_ID" >&2; exit 2; }
+    [[ -n "${REVERSE_0041_SNAPSHOT_IDENTIFIER:-}" ]] \
+      || { echo "reverse-0041 requires REVERSE_0041_SNAPSHOT_IDENTIFIER" >&2; exit 2; }
+  fi
 elif [[ -n "$lifecycle_payload" ]]; then
   echo "Only lifecycle, tester-cleanup, and task-audit accept a payload" >&2
   exit 2
@@ -182,6 +197,11 @@ else
 fi
 image="${repository_uri}@${image_digest}"
 command="dist/${role}.js"
+if [[ "$role" == "migrate" && "$verify_api_url" == "reverse-0041" ]]; then
+  # The manual one-shot reverse entry point, still under the existing migrate
+  # family, migration task role and one-shot execution role.
+  command="dist/reverse-0041.js"
+fi
 if [[ "$role" == "lifecycle" ]]; then
   # #321: the re-arm registers the Service's own object-deletion entry point;
   # every other lifecycle action keeps the beta-lifecycle entry point.
@@ -222,6 +242,8 @@ environment="$(jq -n \
   --arg masterSecret "${master_secret_arn:-}" \
   --arg actor "${GITHUB_ACTOR:-unknown-actor}" \
   --arg runId "${GITHUB_RUN_ID:-unknown-run}" \
+  --arg reverseWindow "${REVERSE_0041_MAINTENANCE_WINDOW_ID:-}" \
+  --arg reverseSnapshot "${REVERSE_0041_SNAPSHOT_IDENTIFIER:-}" \
   'if ($role | startswith("agent-")) then
     # Issue #415: the agent one-shot configuration surface is exactly these
     # values. The image resolves its own connection fields from the agent secret;
@@ -245,6 +267,7 @@ environment="$(jq -n \
      {name:"SQS_AUTO_TAGGING_QUEUE_URL",value:$tagging},
      {name:"SERVICE_COMMIT_SHA",value:$commit},
      {name:"IMAGE_DIGEST",value:$digest}]
+    + (if $role == "migrate" and $api == "reverse-0041" then [{name:"REVERSE_0041_MAINTENANCE_WINDOW_ID",value:$reverseWindow},{name:"REVERSE_0041_SNAPSHOT_IDENTIFIER",value:$reverseSnapshot}] else [] end)
     + (if $role == "verify" and $api != "" and $api != "schema-journal" then [{name:"VERIFY_API_URL",value:$api}] else [] end)
     + (if $role == "lifecycle" or $role == "tester-cleanup" then [{name:"SQS_VTO_DLQ_URL",value:$vtoDlq},{name:"SQS_AUTO_TAGGING_DLQ_URL",value:$taggingDlq}] else [] end)
     # #321: the re-arm records `last_rearmed_by` from the reviewed dispatch actor

@@ -52,6 +52,11 @@ const operationEnv = (operation, overrides = {}) => {
     ...(operation === 'rearm-object-deletion' ? {
       OBJECT_DELETION_MANIFEST_ID: '5f0c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b',
       OBJECT_DELETION_EXPECTED_GENERATION: '7' } : {}),
+    // Issue #554: the manual reverse-0041 requires its two operator attestations;
+    // they belong to that operation alone (see reverse-0041.test.mjs).
+    ...(operation === 'reverse-0041' ? {
+      REVERSE_0041_SNAPSHOT_IDENTIFIER: 'anywear-schema35-baseline-1',
+      REVERSE_0041_MAINTENANCE_WINDOW_ID: 'window-554-1' } : {}),
     ...overrides,
   });
 };
@@ -151,13 +156,15 @@ test('the Client publication identity is required by publish-client and refused 
   }
 });
 
-test('the other thirteen operations refuse a delivery trigger and a dispatching run', () => {
+test('the other fourteen operations refuse a delivery trigger and a dispatching run', () => {
   const others = mutateOperations.filter(operation => !DELIVERY_TRIGGER_OPERATIONS.includes(operation));
-  assert.equal(others.length, 13);
+  assert.equal(others.length, 14);
   // #454: `deploy-agent` is the operation the old count lost. Keep it named so it
   // cannot leave this loop silently again.
   assert.ok(others.includes('deploy-agent'),
-    'deploy-agent must be in the refused set: thirteen is the menu minus the two delivery-trigger operations');
+    'deploy-agent must be in the refused set: fourteen is the menu minus the two delivery-trigger operations');
+  assert.ok(others.includes('reverse-0041'),
+    'reverse-0041 is manual-only: it is in the refused set with the hand-dispatched operations');
   for (const operation of others) {
     // A manual dispatch of that operation sends the workflow defaults, which are
     // inert here: the operation takes no entry event and no dispatching run.

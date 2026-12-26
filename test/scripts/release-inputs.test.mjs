@@ -29,7 +29,7 @@ import { parseJson, sha256 } from '../../scripts/lib/json-contract.mjs';
 const root = path.resolve(import.meta.dirname, '../..');
 const serviceCommit = '1'.repeat(40);
 const releaseTag = `service-artifacts-${serviceCommit}`;
-const releaseOperations = ['deploy-platform', 'deploy-runtime', 'restore-release', 'migrate'];
+const releaseOperations = ['deploy-platform', 'deploy-runtime', 'restore-release', 'migrate', 'reverse-0041'];
 const selectedDirectory = path.join(root, '.service-artifacts', 'selected');
 const otherOperations = ['deploy-foundation', 'deploy-billing', 'admission-status', 'add-testers',
   'set-testers', 'observe', 'state', 'verify', 'deploy-workload'];
@@ -150,13 +150,14 @@ test('the frozen asset constants are the four published names and the per-operat
   // it.
   assert.deepEqual(releaseAssetsFor('deploy-runtime'), RUNTIME_RELEASE_ASSETS);
   assert.deepEqual(releaseAssetsFor('migrate'), RUNTIME_RELEASE_ASSETS);
+  assert.deepEqual(releaseAssetsFor('reverse-0041'), RUNTIME_RELEASE_ASSETS);
   assert.deepEqual([...releaseAssetsFor('migrate')], ['service-schema.json']);
   assert.deepEqual(releaseAssetsFor('deploy-platform'), STAGE_BASE_ASSETS);
   assert.deepEqual(releaseAssetsFor('restore-release'), STAGE_BASE_ASSETS);
   for (const operation of otherOperations) {
     assert.throws(() => releaseAssetsFor(operation), /consumes no Service release assets/, operation);
   }
-  // One frozen four-operation list is the single source the refusal text, the
+  // One frozen five-operation list is the single source the refusal text, the
   // consumed-set lookup and the workflow `if:` gates agree with.
   assert.deepEqual([...module.RELEASE_IDENTITY_OPERATIONS], releaseOperations);
   assert.deepEqual([...RELEASE_IDENTITY_OPERATIONS], releaseOperations);
@@ -165,9 +166,9 @@ test('the frozen asset constants are the four published names and the per-operat
 });
 
 test('every other operation still rejects a supplied release identity and takes none', () => {
-  // The refusal is derived from the frozen list, so it names all four operations.
+  // The refusal is derived from the frozen list, so it names all five operations.
   assert.equal(releaseIdentityMessage,
-    'Only deploy-platform, deploy-runtime, restore-release, migrate take a Service artifact identity');
+    'Only deploy-platform, deploy-runtime, restore-release, migrate, reverse-0041 take a Service artifact identity');
   for (const operation of releaseOperations) assert.ok(releaseIdentityMessage.includes(operation), operation);
   for (const operation of otherOperations) {
     const rejects = fn => assert.throws(fn, (error) => {

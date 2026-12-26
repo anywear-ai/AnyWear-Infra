@@ -73,8 +73,8 @@ permissions-boundary/bootstrap redesign needs its own accepted scope and diff.
 ## Direct artifact identity
 
 After #158 step C there is no committed selection and no cross-repository native
-asset verification. `deploy-platform`, `deploy-runtime`, `restore-release` and
-`migrate` take one reviewed Service artifact identity (`service_artifact_tag` +
+asset verification. `deploy-platform`, `deploy-runtime`, `restore-release`,
+`migrate` and `reverse-0041` take one reviewed Service artifact identity (`service_artifact_tag` +
 `service_commit`). A source PR
 reviews the tag and the Service commit; the release and its tag ref are then read
 over the REST API with a read-only token (the tag must resolve to that commit,
@@ -83,7 +83,7 @@ present, uploaded and digest-valid; extras such as the retired legacy
 manifest are ignored), and only those files are downloaded: the two Lambda bundles
 and the runtime policy (`pre-sign-up.zip`, `post-confirmation.zip`,
 `runtime-policy.json`) for the stage-base operations, and only
-`service-schema.json` for `deploy-runtime` and `migrate`. The deploy job
+`service-schema.json` for `deploy-runtime`, `migrate` and `reverse-0041`. The deploy job
 re-hashes each travelled byte once against those published digests before any
 credential, then resolves the release tag, Service commit and the ECR digest of the
 immutable `service-artifacts-<service_commit>` tag into the deploy's log and the
@@ -91,9 +91,19 @@ stack's parameters. Every other operation rejects an artifact identity. No opera
 writes a deployment record (#207): the run, the Environment deployment, the
 stack's own events and the release/ECR identities are the audit facts.
 
+Issue #554 adds a reader-side quarantine: a `service-schema.json` carrying the
+retired `0041_service_actions` migration (by tag or SQL hash) is refused by the
+strict loader before any credential, so a schema-35 artifact cannot be redeemed
+through `deploy-runtime` or `migrate` once the database is back at schema
+34/journal 41. The manual `reverse-0041` operation accepts only the sealed
+schema-34/41 no-DDL candidate and is described in the [Beta runbook](beta-infrastructure.md#manual-reverse-0041-recovery-and-artifact-quarantine-554);
+it is candidate code awaiting fresh review, user exact-diff approval and named
+Service/Infra operator approval. Old schema-35 artifacts remain immutable
+evidence, and the Service deploy chain must be paused by its operator.
+
 The protected Beta job first checks exact main/workflow/account/region and
 operation, plus the artifact identity only for `deploy-platform`, `deploy-runtime`,
-`restore-release` and `migrate`,
+`restore-release`, `migrate` and `reverse-0041`,
 with explicit retention protection only for CDK families and fixed protected source
 context for other entries. It then reads the artifact identity and downloads the
 files it consumes, and the deploy job immediately re-hashes each downloaded

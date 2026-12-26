@@ -20,6 +20,7 @@ import { account, region } from './lib/deployment-contract.mjs';
 import { deployRuntime, stopRuntime, deployStackRead, runReleaseMigration, AGENT_STACK } from './lib/runtime-deploy.mjs';
 import { validateAgentInputs } from './lib/agent-release.mjs';
 import { deployAgent } from './lib/agent-deploy.mjs';
+import { REVERSE_0041_OPERATION, reverse0041Inputs, runReverse0041 } from './lib/reverse-0041.mjs';
 
 const execute = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -74,6 +75,10 @@ export function validateOperationInputs(env = process.env) {
   // Issue #344: the Client publication identity belongs to `publish-client` alone,
   // and every other operation refuses a supplied run id, attempt or bundle digest.
   const clientPublication = validateClientInputs(env, operation);
+  // Issue #554: the manual reverse-0041 attestations belong to that operation
+  // alone. Both are required there and refused on every other operation, before
+  // any credential exists.
+  const reverse = reverse0041Inputs(env, operation);
   // Only a deployment or a release recovery may vary retention protection; every
   // other operation runs the protected `true` context.
   if (!contextVariableOperations.includes(operation) && env.INFRA_RETENTION_PROTECTION !== 'true') {
@@ -116,6 +121,7 @@ export function validateOperationInputs(env = process.env) {
   return { source_sha: env.GITHUB_SHA, operation, service_release: release,
     ...(agent ? { agent_release: agent } : {}),
     ...(clientPublication ? { client_publication: clientPublication } : {}),
+    ...(reverse ? { reverse_0041: reverse } : {}),
     ...(rearm ? { object_deletion_rearm: rearm } : {}) };
 }
 const baseStack = 'AnyWearPlatformStack-beta';
@@ -399,7 +405,16 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
         const stderr = String(error.stderr ?? '');
         if (stdout) process.stdout.write(stdout);
         if (stderr) process.stderr.write(stderr);
-        throw new Error('One-shot execution failed; preserve task resources and inspect redacted run evidence');
+        const failure = new Error('One-shot execution failed; preserve task resources and inspect redacted run evidence');
+        // Issue #554: the Service reverse command can exit non-zero after commit
+        // (`reverse_0041_indeterminate`, committed:true). The launcher printed the
+        // task identity before it exited, so keep that identity on the thrown error
+        // for the reverse-0041 caller to read the stopped task's own log outcome.
+        const taskArns = [...new Set([...stdout.matchAll(/^Task ARN: (arn:aws:ecs:[^\s]+)$/gm)].map(match => match[1]))];
+        const definitionArns = [...new Set([...stdout.matchAll(/^Task definition: (arn:aws:ecs:[^\s]+)$/gm)].map(match => match[1]))];
+        if (taskArns.length === 1) failure.taskArn = taskArns[0];
+        if (definitionArns.length === 1) failure.taskDefinitionArn = definitionArns[0];
+        throw failure;
       }
       // Preserve the launch's own output first: the identity, exit-code and digest
       // checks below can still throw, and a failed launch must name its task.
@@ -432,6 +447,20 @@ export async function createRuntimeIo(env = process.env, { run = execute, assume
         const status = await readLifecycleStatus(io, task, definition);
         return status;
       }
+      // Issue #554: the migrate family has exactly two command vectors. The
+      // ordinary forward migration runs from every operation that has the family;
+      // the reviewed reverse entry point is admitted only for `reverse-0041`.
+      if (role === 'migrate') {
+        const expectedCommand = env.INFRA_OPERATION === REVERSE_0041_OPERATION
+          ? ['node', 'dist/reverse-0041.js'] : ['node', 'dist/migrate.js'];
+        if (canonicalJson(container?.command) !== canonicalJson(expectedCommand)) {
+          throw new Error('Actual migrate command differs from the requested action');
+        }
+      }
+      // The launched task/definition are the authenticated identity the caller may
+      // read its own CloudWatch stream with (reverse-0041 reads the Service success
+      // record from the stopped task's log stream).
+      return { task, definition };
     },
     // Issue #194: a non-throwing variant of `oneShot` for the pre-mutation
     // schema-journal probe. It performs the same authorization, launch, unique
@@ -632,6 +661,14 @@ export async function runOperation(env = process.env, {
     // credential-free precondition and delegates the rest.
     if (!serviceRelease) throw new Error('migrate requires the explicit Service release tag');
     await runReleaseMigration({ io, release: serviceRelease });
+  } else if (operation === REVERSE_0041_OPERATION) {
+    // Issue #554: the manual one-shot reverse of Service schema 35→34. It is a
+    // distinct operation from `migrate` and never reachable from a deploy or the
+    // delivery chain: it requires the sealed schema-34/41 no-DDL candidate and
+    // the two operator attestations, and owns its own preflight/refusal gates in
+    // scripts/lib/reverse-0041.mjs.
+    if (!serviceRelease) throw new Error('reverse-0041 requires the explicit Service release tag');
+    await runReverse0041({ io, env, release: serviceRelease });
   } else if (operation === 'deploy-runtime') {
     // Issue #195: one operation deploys a Service release, resolves the image
     // digest, judges the change set and bakes the six signals in this same

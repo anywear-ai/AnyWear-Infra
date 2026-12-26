@@ -31,15 +31,18 @@ export const RUNTIME_RELEASE_ASSETS = Object.freeze([SCHEMA_ASSET_NAME]);
 // consumed set into it and the deploy job re-hashes those bytes before any
 // credential, so both sides name the same bytes.
 export const SELECTED_RELEASE_DIRECTORY = path.join(root, '.service-artifacts', 'selected');
-// Four operations take one reviewed artifact identity. `deploy-platform` and
+// Five operations take one reviewed artifact identity. `deploy-platform` and
 // `restore-release` deploy the stage base, which consumes the Service-built Lambda
 // bundles and runtime policy; `deploy-runtime` and `migrate` consume the sealed
 // release's schema asset (its tag, commit and ECR image are resolved separately
 // from the same identity), and `migrate` runs that release as a one-shot instead
-// of deploying a stack. A release identity supplied to any other operation is
-// rejected instead of silently ignored.
+// of deploying a stack. Issue #554 adds `reverse-0041`: it takes the reviewed
+// schema-34/journal-41 no-DDL candidate identity and consumes only its schema
+// asset, which proves the candidate boundary before the manual one-shot. A
+// release identity supplied to any other operation is rejected instead of
+// silently ignored.
 export const RELEASE_IDENTITY_OPERATIONS = Object.freeze(['deploy-platform', 'deploy-runtime', 'restore-release',
-  'migrate']);
+  'migrate', 'reverse-0041']);
 const GH_TAG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 // An annotated tag names a tag object that names the commit. The bound keeps a
 // malformed or cyclic chain from issuing unbounded REST reads.
@@ -50,7 +53,9 @@ const MAX_TAG_DEPTH = 4;
  * release at all, so an unknown operation is a caller error, never an empty set.
  */
 export function releaseAssetsFor(operation) {
-  if (operation === 'deploy-runtime' || operation === 'migrate') return RUNTIME_RELEASE_ASSETS;
+  if (operation === 'deploy-runtime' || operation === 'migrate' || operation === 'reverse-0041') {
+    return RUNTIME_RELEASE_ASSETS;
+  }
   if (operation === 'deploy-platform' || operation === 'restore-release') return STAGE_BASE_ASSETS;
   throw new Error(`Operation ${operation} consumes no Service release assets`);
 }

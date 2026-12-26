@@ -593,7 +593,7 @@ test('[c1] every workflow gate on the release identity names exactly RELEASE_IDE
   ];
   for (const [label, expression] of gates) {
     assert.ok(typeof expression === 'string' && expression.length, `${label} must gate on the operation`);
-    const named = [...expression.matchAll(/env\.INFRA_OPERATION == '([a-z-]+)'/g)].map(match => match[1]).sort();
+    const named = [...expression.matchAll(/env\.INFRA_OPERATION == '([a-z0-9-]+)'/g)].map(match => match[1]).sort();
     assert.deepEqual(named, [...RELEASE_IDENTITY_OPERATIONS].sort(), label);
   }
   // The only input description that enumerates the operations names each of them.

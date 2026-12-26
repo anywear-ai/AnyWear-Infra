@@ -141,7 +141,7 @@ and must not be relabeled as an Infra-produced deployment.
   event requires the dispatching run's HTTPS URL and `manual` requires no URL.
   No value names the release chain: a version tag asserts the sealed artifact and
   changes nothing in Beta, so the chain has no dispatch value and a tag-shaped
-  dispatch is rejected at the dispatch layer. The other thirteen operations refuse a
+  dispatch is rejected at the dispatch layer. The other fourteen operations refuse a
   trigger that names an entry event.
   `publish-client` additionally takes `client_run_id`, `client_run_attempt` and
   `client_bundle_digest`, and no other operation accepts them; it changes no
@@ -185,6 +185,24 @@ and must not be relabeled as an Infra-produced deployment.
   07:33:47Z belonged to the Service-owned slice and its release chain, which no
   longer exists. Issue #166 renamed that slice to `AnyWearRuntimeStack-beta`;
   older references use its then-name `AnyWearWorkloadStack-beta`.
+- Issue #554 adds the manual-only `reverse-0041` mutate operation as candidate
+  code, not authorization. It takes the sealed schema-34/journal-41 no-DDL Service
+  candidate identity plus `reverse_0041_snapshot_identifier` and
+  `reverse_0041_maintenance_window_id`, proves writer quiescence, the verified
+  Aurora snapshot and the live schema-35/42 journal baseline, launches one
+  `beta-anywear-migrate` one-shot running `node dist/reverse-0041.js` under the
+  existing migration task role and lock 2031001, and verifies the committed
+  schema-34/41 postconditions (first 41 journal rows unchanged). It needs fresh
+  independent review, the user's exact-diff approval and named Service/Infra
+  operator approval before execution. Its only new source grant is the read-only
+  `rds:DescribeDBClusterSnapshots` on the existing runtime-role statement
+  (source-only until a separately authorized `deploy-platform`). The strict
+  schema-asset loader quarantines any asset carrying the retired
+  `0041_service_actions` migration, because every reader must refuse a schema-35
+  artifact; old schema-35 artifacts stay immutable evidence. The obsolete
+  `/chat/actions` Service ALB rule is removed: every `/chat` and `/chat/*` path
+  goes to Agent under the verified-origin chat rule, and all other verified paths
+  go to Service.
 - The Dev/Beta/Prod pipeline roles are outside this synthesis and Foundation never
   constructs or adopts them; issue #382 deleted the `legacyRoleSource` switch, so
   that is one fact rather than a choice, and the reason is recorded at the deleted
