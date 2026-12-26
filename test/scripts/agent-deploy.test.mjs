@@ -42,7 +42,7 @@ const image = () => ({
   repository_uri: '650880818323.dkr.ecr.ap-east-1.amazonaws.com/anywear-agent',
   tag: TAG,
   digest: IMAGE_DIGEST,
-  service_contract: { api_commit: API_COMMIT, client_version: 13 },
+  service_contract: { api_commit: API_COMMIT, client_version: 27 },
   service_source: { service_commit: SERVICE_COMMIT },
 });
 // Issue #436: the deploy resolves the expected model environment from the one
@@ -221,13 +221,13 @@ function fakeIo({ changeSet, definition = deployedTaskDefinition(), template = d
 const common = {
   loadAsset: async () => ({ asset: image() }),
   schemaGate: async () => ({}),
-  serviceFloor: async () => 13,
+  serviceFloor: async () => 27,
 };
 
 test('a pair mismatch creates no change set and starts no task', async () => {
   for (const [label, github, floor, pattern] of [
-    ['api_commit', async () => ({ type: 'submodule', sha: 'f'.repeat(40) }), 13, /pair check refused/],
-    ['client_version', async () => ({ type: 'submodule', sha: API_COMMIT }), 14, /pair check refused/],
+    ['api_commit', async () => ({ type: 'submodule', sha: 'f'.repeat(40) }), 27, /pair check refused/],
+    ['client_version', async () => ({ type: 'submodule', sha: API_COMMIT }), 28, /pair check refused/],
   ]) {
     const { io, calls } = fakeIo();
     await assert.rejects(deployAgent({ ...common, io, env: env(), inputs: inputs(), github,
@@ -243,7 +243,7 @@ test('a declared client_version of 0 is refused as below the live floor, never a
   await assert.rejects(deployAgent({ ...common, io, env: env(), inputs: inputs(),
     github: async () => ({ type: 'submodule', sha: API_COMMIT }),
     loadAsset: async () => ({ asset: { ...image(), service_contract: { api_commit: API_COMMIT, client_version: 0 } } }),
-    serviceFloor: async () => 13 }), /pair check refused/);
+    serviceFloor: async () => 27 }), /pair check refused/);
   assert.equal(calls.some((call) => call[0] === 'change-set'), false, 'no create-change-set');
   assert.equal(calls.some((call) => call[0] === 'oneShot'), false, 'no one-shot');
 });
@@ -390,7 +390,8 @@ const settledService = () => ({
   baselineDeploymentIds: ['ecs-svc/1'],
 });
 const chatHealthBody = () => ({ status: 'ok', agent_commit: AGENT_COMMIT, agent_image_digest: IMAGE_DIGEST,
-  service_contract: { api_commit: API_COMMIT, client_version: 13 }, minimum_client_version: 13 });
+  service_contract: { api_commit: API_COMMIT, client_version: 27 }, minimum_client_version: 28,
+  chat_protocol: 'durable-checkpoint-v1', schema_version: 8 });
 
 test('a passing deploy prints probe_path on the bake gate line after the health line', async () => {
   const { io } = fakeIo();
@@ -431,7 +432,7 @@ test('a passing deploy prints probe_path on the bake gate line after the health 
     agent_commit: AGENT_COMMIT,
     agent_image_digest: IMAGE_DIGEST,
     service_commit: SERVICE_COMMIT,
-    minimum_client_version: 13,
+    minimum_client_version: 28,
     template_parameters: {
       AgentImageDigest: IMAGE_DIGEST,
       AgentCommitSha: AGENT_COMMIT,
@@ -439,7 +440,7 @@ test('a passing deploy prints probe_path on the bake gate line after the health 
       AgentDatabaseSecretArn: SECRET_ARN,
     },
   });
-  assert.deepEqual(JSON.parse(healthLine).service_contract, { api_commit: API_COMMIT, client_version: 13 });
+  assert.deepEqual(JSON.parse(healthLine).service_contract, { api_commit: API_COMMIT, client_version: 27 });
 });
 
 test('the settle-time identity proof reads /chat/health and names each mismatched field', async () => {
@@ -458,7 +459,7 @@ test('the settle-time identity proof reads /chat/health and names each mismatche
     ['agent_commit', { ...chatHealthBody(), agent_commit: 'e'.repeat(40) }],
     ['agent_image_digest', { ...chatHealthBody(), agent_image_digest: `sha256:${'f'.repeat(64)}` }],
     ['service_contract.api_commit', { ...chatHealthBody(),
-      service_contract: { api_commit: 'e'.repeat(40), client_version: 13 } }],
+      service_contract: { api_commit: 'e'.repeat(40), client_version: 27 } }],
   ]) {
     await assert.rejects(readChatHealth(API_BASE_URL, expected, { timeoutMs: 1,
       fetchImpl: async (url) => {
@@ -466,6 +467,25 @@ test('the settle-time identity proof reads /chat/health and names each mismatche
         return { ok: true, status: 200, json: async () => altered };
       } }), new RegExp(`/chat/health identity differs: ${escapeRegExp(field)} `), field);
   }
+  // Issue #559: an old v7 Agent response (floor 26, durable-messages protocol,
+  // schema 7) is refused immediately, never polled as a transient unavailability.
+  for (const [label, altered, pattern] of [
+    ['old v7 floor', { ...chatHealthBody(), minimum_client_version: 26 }, /old v7 callers are refused/],
+    ['old chat protocol', { ...chatHealthBody(), chat_protocol: 'durable-messages-v1' }, /not durable-checkpoint-v1/],
+    ['old Agent schema', { ...chatHealthBody(), schema_version: 7 }, /requires schema 8/],
+  ]) {
+    await assert.rejects(readChatHealth(API_BASE_URL, expected, { timeoutMs: 1,
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => altered }) }), pattern, label);
+  }
+});
+
+test('a live Service on the pre-#559 global floor 26 refuses deploy-agent before any mutation', async () => {
+  const { io, calls } = fakeIo();
+  await assert.rejects(deployAgent({ ...common, io, env: env(), inputs: inputs(),
+    github: async () => ({ type: 'submodule', sha: API_COMMIT }), serviceFloor: async () => 26 }),
+  /Service global compiled floor 26 is refused: the checkpoint-memory candidate requires 27/);
+  assert.equal(calls.some((call) => call[0] === 'oneShot'), false, 'no bootstrap, probe or migration runs');
+  assert.equal(calls.some((call) => call[0] === 'change-set'), false, 'no change set is created');
 });
 
 // --------------------------------------------------------------------------
@@ -686,7 +706,7 @@ test('the Cognito read refuses an absent, empty, whitespace-padded or malformed 
 
 test('a passing deploy reads both identifiers before the mutations and prints the Cognito proof first', async () => {
   const { io, calls } = fakeIo();
-  const floorSpy = async () => { calls.push(['serviceFloor']); return 13; };
+  const floorSpy = async () => { calls.push(['serviceFloor']); return 27; };
   const { lines } = await captureStdout(() => deployAgent({ ...common, io, env: env(), inputs: inputs(),
     github: async () => ({ type: 'submodule', sha: API_COMMIT }),
     serviceFloor: floorSpy,

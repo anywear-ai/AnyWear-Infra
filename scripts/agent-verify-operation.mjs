@@ -8,6 +8,7 @@ import {
 import { loadAgentSchemaAsset } from './lib/schema-asset.mjs';
 import { parseJson } from './lib/json-contract.mjs';
 import { SERVICE_REPOSITORY } from './lib/deployment-contract.mjs';
+import { assertAgentSchemaVersion, assertServiceGlobalFloor } from './lib/checkpoint-memory.mjs';
 
 // The `verify` job's half of `deploy-agent` (Issue #415).
 //
@@ -63,7 +64,12 @@ const { assets } = await downloadAgentRelease({ ...inputs, token: env.GH_TOKEN, 
 // Strict content: the image declaration and the schema boundary, before the bytes
 // travel to the deploy job. A malformed document refuses here, without a credential.
 const image = (await loadAgentImage(AGENT_SELECTED_DIRECTORY)).asset;
-await loadAgentSchemaAsset(AGENT_SELECTED_DIRECTORY);
+// Issue #559: this strictly validates the Agent-owned `checkpointer` declaration
+// too (saver package/version, schema, official tables/rows, setup entrypoint,
+// lock, roles and readiness). A #554/v7 artifact without it refuses here, before
+// any credential or AWS call.
+const agentSchema = (await loadAgentSchemaAsset(AGENT_SELECTED_DIRECTORY)).asset;
+assertAgentSchemaVersion(agentSchema.current_version);
 if (image.tag !== inputs.agentArtifactTag) {
   throw new Error(`agent-image.json names tag ${image.tag}, not the dispatched ${inputs.agentArtifactTag}`);
 }
@@ -83,6 +89,8 @@ if (!match) {
   throw new Error(`The Service revision ${inputs.serviceCommit} carries no anchored MINIMUM_CLIENT_VERSION line`);
 }
 const replayedVersion = Number(match[1]);
+// Issue #559 candidate tuple: Service global compiled floor 27 refuses the old 26.
+assertServiceGlobalFloor(replayedVersion);
 if (image.service_contract.api_commit !== apiEntry.sha) {
   throw new Error(`agent-image.json declares api_commit ${image.service_contract.api_commit}, `
     + `but Service ${inputs.serviceCommit} pins ${apiEntry.sha}`);

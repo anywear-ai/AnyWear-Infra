@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { sha256 } from '../../scripts/lib/json-contract.mjs';
 import { STAGE_BASE_ASSETS } from '../../scripts/lib/release-inputs.mjs';
+import { agentCheckpointer } from '../support/agent-checkpointer.mjs';
 
 // The deploy job's pre-credential byte and identity proof (#207). It runs as its
 // own step, before `runtime-operation.mjs`, so these tests execute the real script
@@ -197,6 +198,7 @@ test('deploy-agent proves the travelled agent release and no Service release', a
     journal: { version: '7', dialect: 'postgresql',
       entries: [{ idx: 0, version: '7', when: 1000, tag: '0000_agent_baseline', breakpoints: true }] },
     migrations: [{ id: '0000_agent_baseline', idx: 0, created_at: 1000, sha256: 'a'.repeat(64) }],
+    checkpointer: agentCheckpointer(),
   };
   const bytes = { 'agent-image.json': Buffer.from(JSON.stringify(image)),
     'agent-schema.json': Buffer.from(JSON.stringify(schema)) };

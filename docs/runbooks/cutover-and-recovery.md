@@ -371,3 +371,82 @@ terminal Platform stack and a terminal Runtime stack when Runtime exists; the
 postcondition is exactly that observed state, not a `BetaActive` output. A Platform
 mutation fails closed while Runtime is non-terminal (one writer). Preserve actual
 stack statuses and Runtime existence on failure.
+
+## #559 checkpoint-memory candidate: declarations and gates only
+
+Issue #559 brings durable LangGraph checkpoint memory to the Stylist chat. The
+approved design is ADR-0059 and its companion contract (merged Meta PR #423); this
+repository's Development change delivers **candidate declarations and gates only**.
+No setup, reverse-0041, migration, deployment or qualification has been run, and no
+workflow dispatch can reach the two candidate operations described here.
+
+### What Infra consumes from the Agent artifact
+
+The existing sealed `agent-schema.json` (the same three-asset `agent-artifacts-<commit>`
+release, no fourth asset) gains one required top-level member, `checkpointer`. Infra
+refuses an Agent artifact that lacks it or differs from the reviewed declaration:
+the official saver is `@langchain/langgraph-checkpoint-postgres@1.2.0` in schema
+`agent_checkpoints`, with tables `checkpoint_migrations`, `checkpoints`,
+`checkpoint_blobs` and `checkpoint_writes` and official migration rows `0..5`. The
+setup entry point is the existing `node dist/agent-migrate.js` one-shot (never a new
+parallel setup command); its Agent-owned process holds PostgreSQL session advisory
+lock `559005590001` around official `setup()` and verification. Runtime replicas
+never call setup: Agent `/readyz` and `/chat/readyz` must fail closed on missing,
+extra, gapped or divergent official migration rows or unreadable tables. Upgrades
+are forward-only through a new reviewed Agent setup.
+
+`agent-verify-operation.mjs` strictly loads this declaration before any credential;
+`prove-release-bytes.mjs` and the deploy schema gate load the same validator. A
+#554/v7 artifact without the declaration is refused.
+
+### Candidate operations (not registered, not dispatchable)
+
+- `setup-agent-checkpoints` is the separately authorized candidate operation that
+  invokes the existing `agent-migrate` family vector once under the Agent artifact
+  identity. It requires the separate operation name, the explicit
+  `CHECKPOINT_SETUP_AUTHORIZED=true` flag, a recorded maintenance window, the valid
+  declaration, proven quiescence and a read-only pre/post probe.
+- `recover-service-0041` is the separately authorized candidate operation for
+  Recovery-A. It requires `RECOVERY_A_AUTHORIZED=true`, a maintenance window, the
+  recorded snapshot identifier, the sealed schema-34/journal-41 Service candidate
+  artifact, quiescence, a fresh snapshot attestation, schema-35/journal-42 evidence
+  with the exact `0041_service_actions` tail, the complete 0041 catalog, **exactly
+  zero** `service_actions` rows in any status and **zero** non-null
+  `service_action_id` links, exactly one launch of the Service-owned one-shot, and
+  exact post-state verification (schema 34/journal 41, first 41 journal rows
+  preserved, 0041 objects gone). Leaving schema 35 is not compliant. Service owns
+  the transaction and its existing migration advisory lock (`2031001`); Infra does
+  not define a Service entry point until the Service owner confirms it.
+
+Neither operation name appears in `workflowOperations`, `operationRoles`,
+`mutate.yml` or a `runtime-operation.mjs` branch. The gates live in
+`scripts/lib/checkpoint-memory.mjs` with dependency-injected AWS/GitHub boundaries
+and tests that mock them; registering a manual dispatch with an explicit
+authorization input remains a later, separately reviewed change. The existing
+`deploy-agent` and `migrate` vectors were not widened.
+
+### Candidate tuple and caps
+
+The candidate tuple is Client compiled **28**, Agent chat floor **28** and Service
+global compiled floor **27**. `GET /chat/capabilities` must advertise
+`chat_protocol: "durable-checkpoint-v1"`, `durable_checkpoint` v1 and
+`checkpoint_memory` v1 at `min_client_version: 28`; `/chat/health` must carry the
+protocol and Agent schema 8. Gates refuse Client compiled 26, Agent schema 7 and
+Service schema 35. `deploy-agent` now requires the live Service floor to be at
+least 27 and the deployed `/chat/health` to carry the new protocol/schema/floor;
+`publish-client` requires the bundle's `client_version` at least 28. Nothing has
+been published, deployed or accepted, and no old #554 artifact is reused.
+
+### Open premise / deviation
+
+The approved validation gate calls for a runtime database role limited to DML.
+The Agent's shipped artifact declares the honest existing state: one database-owner
+login, `anywear_agent`, is shared by the runtime and migrate task families; `ddl`
+and `calls_setup` describe the task/code path, not PostgreSQL grants. The
+`assertCheckpointDatabaseRoleSeparation` gate **fails closed** for that declaration
+and names the deviation, so the setup candidate cannot pass until the worker/user
+either records this as an accepted limitation or adds a distinct DML-only runtime
+role. This runbook makes no claim that the approved runtime-grant separation is
+met. Recovery-A's Service-side entry point/evidence record naming is also awaiting
+the Service owner's confirmed contract; the Infra definition has no invented
+command.

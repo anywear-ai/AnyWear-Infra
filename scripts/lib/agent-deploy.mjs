@@ -7,6 +7,7 @@ import { describeStack, terminalStackStatuses, runtimeStack } from './one-writer
 import { classifyChangeSet, deployStackRead } from './runtime-deploy.mjs';
 import { loadAgentImage, AGENT_IMAGE_REPOSITORY } from './agent-release.mjs';
 import { runAgentSchemaGate } from './agent-schema-gate.mjs';
+import { assertAgentChatHealth, assertServiceGlobalFloor } from './checkpoint-memory.mjs';
 import {
   AGENT_SERVICE_NAME, agentBakeFailureLines, agentBakeFailureSummary, runAgentBakeGate,
 } from './agent-bake.mjs';
@@ -708,10 +709,13 @@ export async function readChatHealth(apiBaseUrl, expected, { fetchImpl = fetch, 
         if (!Number.isSafeInteger(body.service_contract?.client_version)) {
           throw new Error('The deployed /chat/health service_contract.client_version is not an integer');
         }
+        // Issue #559 candidate tuple: Agent chat floor 28, chat_protocol
+        // durable-checkpoint-v1 and Agent schema 8. An old v7 response refuses.
+        assertAgentChatHealth(body);
         return body;
       }
     } catch (error) {
-      if (/differs: |not a non-negative safe integer|not an integer/.test(error.message)) throw error;
+      if (/differs: |not a non-negative safe integer|not an integer|checkpoint-memory candidate|durable-checkpoint-v1|agent chat health status/.test(error.message)) throw error;
       unavailability = error.message;
     }
     if (Date.now() + 10_000 > deadline) break;
@@ -791,6 +795,9 @@ export async function deployAgent({ io, env, inputs,
   // is the read-back's expected value.
   const expectedCognito = await readAgentCognitoParameters(io);
   const liveFloor = await serviceFloor(apiBaseUrl, { sleep: io.sleep });
+  // Issue #559 candidate tuple: Service global compiled floor 27 refuses a live
+  // Service still on the old 26 floor before any mutation.
+  assertServiceGlobalFloor(liveFloor);
   const pair = assertAgentPair({ image, liveApiCommit, liveServiceCommit, liveFloor });
 
   // The ECR tag→digest resolution and cross-check.

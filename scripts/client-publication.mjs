@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { crc32, inflateRawSync } from 'node:zlib';
 import { parseJson, matches, exact, sha256, integer, SHA } from './lib/json-contract.mjs';
 import { account, region } from './lib/deployment-contract.mjs';
+import { assertClientCompiledVersion } from './lib/checkpoint-memory.mjs';
 import { cleanAwsEnvironment, validateOperationInputs } from './runtime-operation.mjs';
 import { assertAwsAllowed, sessionPolicy } from './lib/operation-boundaries.mjs';
 import {
@@ -280,12 +281,20 @@ export async function readBuildMetadata(directory = CLIENT_DIST_DIRECTORY) {
   }
   matches(metadata.source_commit, SHA, 'bundle source commit');
   integer(metadata.schema_version, 'bundle build-metadata schema version');
+  // Issue #559 candidate tuple: Client compiled 28. Build-metadata schema 3
+  // carries `client_version`; a missing value or an old v26 bundle refuses
+  // before the verified tree can be published.
+  if (!Number.isSafeInteger(metadata.client_version)) {
+    throw new Error('The bundle build-metadata.json carries no integer client_version; the checkpoint-memory candidate requires Client compiled 28');
+  }
+  assertClientCompiledVersion(metadata.client_version);
   for (const key of CLIENT_INTERFACE_KEYS) {
     if (typeof metadata.interface?.[key] !== 'string' || metadata.interface[key] === '') {
       throw new Error(`The bundle build-metadata.json carries no interface.${key}`);
     }
   }
   return { source_commit: metadata.source_commit, build_metadata_schema_version: metadata.schema_version,
+    client_version: metadata.client_version,
     interface: Object.fromEntries(CLIENT_INTERFACE_KEYS.map(key => [key, metadata.interface[key]])) };
 }
 
