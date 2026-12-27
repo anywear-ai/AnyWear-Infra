@@ -470,32 +470,52 @@ and a sealed schema asset below 9/9/9. `publish-client` requires the bundle's
 `client_version` at least 28. Nothing has been published, deployed or accepted,
 and no old #554 artifact is reused.
 
-### A2 follow-up: Agent schema 8 → 9 writer-drain cutover (candidate gate)
+### A2 follow-up: Agent schema 8 → 9 writer-drain cutover (candidate gate, not dispatchable)
 
 The approved A2 follow-up adds `cutover-agent-schema9`, a separate, explicitly
 authorized candidate operation requiring `AGENT_SCHEMA9_CUTOVER_AUTHORIZED=true`
 and a recorded `AGENT_SCHEMA9_MAINTENANCE_WINDOW_ID`. It is not registered in
 `workflowOperations`, `operationRoles`, `mutate.yml` or a `runtime-operation.mjs`
-branch. Its gate accepts only the 9/9/9 schema-9 asset over the exact pre-cutover
-schema-8 applied record (8 applied rows matching the candidate's first 8
-migrations, `local_journal_length` 9), and requires:
+branch. Those env flags are authorization only and are never proof.
 
-- **zero pending and zero running `chat.reply_attempts`** in the pre-cutover
-  database, via the candidate `anywear_agent_schema9_drain_evidence` record
-  (`schema_version` 1, `agent_commit`, `image_digest`,
-  `applied_schema_version` 8, `applied_journal_length` 8,
-  `pending_reply_attempts` 0, `running_reply_attempts` 0, `captured_at`). Any
-  nonzero count refuses before any migration; the `agent_commit`/`image_digest`
-  must name the currently deployed old schema-8 binary;
-- **old-writer drain/quiescence**: the existing read-only quiescence gate (all
-  Agent/Runtime services scaled to 0/0/0, zero RUNNING tasks). The drain record
-  field names are a candidate contract and still require confirmation against
-  the Agent A2 implementation;
-- the candidate then runs the existing `agent-migrate` family vector exactly
-  once and requires the read-only post-state applied record to be schema 9 /
-  9 applied rows / local journal 9, every row equal to the sealed candidate
-  journal. Any schema mismatch (including schema 9 at the pre-cutover gate or
-  schema 8 after it) refuses.
+**Infra-owned trusted read-only collector.** `collectAgentSchema9CutoverEvidence`
+performs the checks itself; a caller-supplied `drain` payload is not accepted.
+Inside the same gated cutover operation it:
+
+- observes old-writer quiescence through read-only stack/ECS reads (terminal
+  stacks, all Agent/Runtime services scaled 0/0/0, zero RUNNING tasks) and records
+  the observation time;
+- reads the actually deployed `AgentCommitSha` / `AgentImageDigest` parameters of
+  `AnyWearAgentRuntimeStack-beta` and requires them to equal the expected old
+  schema-8 artifact/commit (which must differ from the schema-9 candidate release);
+- executes its own read-only SQL through the query channel: the
+  `drizzle.__drizzle_migrations` relation probe, `SELECT id, hash, created_at
+  FROM drizzle.__drizzle_migrations ORDER BY id LIMIT 257` — must be exactly 8
+  rows whose hashes/timestamps match the candidate's first 8 migrations (local
+  journal 9) — and `chat.reply_attempts` counts for `pending` and `running`,
+  which must both be 0; any nonzero count refuses before any migration;
+- re-observes quiescence after the reads and requires `captured_at` to be at or
+  after the quiescence observation and before the hold check (pre-drain/stale or
+  post-hold evidence refuses), then builds the
+  `anywear_agent_schema9_drain_evidence` record only from these observed facts;
+- launches the existing `agent-migrate` family vector exactly once, re-reads the
+  applied schema through the collector (must be exactly schema 9 / 9 rows equal
+  to the sealed candidate journal), and requires quiescence to still hold after
+  the migration (admission closed through the migration window). A missing query
+  channel, query failure, malformed rows, deployed-identity mismatch or any
+  non-quiescent observation refuses with no evidence and no launch.
+
+**Query channel and current status.** `createAgentSchema9RdsDataQuery` is the
+Infra-owned read-only adapter: it resolves the Aurora cluster ARN, Agent DB
+secret ARN and database name, then calls `rds-data execute-statement` with the
+fixed SQL and `--format-records-as JSON`; it never returns or logs secret values.
+The current Platform stack source does **not** enable the Aurora Data API HTTP
+endpoint, and this PR adds no workflow dispatch or `rds-data` IAM permission.
+The collector therefore cannot obtain evidence in the deployed environment yet
+and fails closed: this is non-dispatchable scaffolding, not operative gate
+proof. Enabling the Data API (or another reviewed read-only query channel) and
+wiring the operation require a separately authorized change and an authorized
+cutover run; nothing has been executed or deployed.
 
 Ordinary `deploy-agent` refuses an existing-database schema 9 migration (applied
 journal length > 0 and below the 9-entry asset journal) automatically until the

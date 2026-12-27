@@ -1048,17 +1048,258 @@ export function assertAgentSchema9PostState(applied, { asset } = {}) {
   return applied;
 }
 
+// ---------------------------------------------------------------------------
+// Infra-owned read-only collector for the A2 schema 8→9 cutover.
+//
+// The collector itself issues the read-only SQL through a query channel (the
+// Infra-owned Aurora RDS Data API adapter, or an injected read-only source in
+// tests); it does not accept a caller-supplied drain evidence payload. It reads
+// the deployed old Agent commit/image from the deployed Agent stack parameters,
+// observes quiescence before and after the database reads, and only then builds
+// the drain evidence record. Authorization env flags are checked separately and
+// are never proof.
+// ---------------------------------------------------------------------------
+export const AGENT_SCHEMA9_COLLECTOR_SQL = Object.freeze({
+  journalRelation: "SELECT to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS present",
+  journalRows: 'SELECT id, hash, created_at FROM drizzle.__drizzle_migrations ORDER BY id LIMIT 257',
+  replyAttemptCounts: "SELECT count(*) FILTER (WHERE status = 'pending')::int AS pending, count(*) FILTER (WHERE status = 'running')::int AS running FROM chat.reply_attempts",
+});
+
+function collectorInteger(value, label, minimum = 0) {
+  const number = typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) ? Number(value) : value;
+  if (!Number.isSafeInteger(number) || number < minimum) {
+    throw new Error(`Agent schema-9 collector query returned an invalid ${label}`);
+  }
+  return number;
+}
+
+function collectorRows(result, label) {
+  if (!Array.isArray(result)) {
+    throw new Error(`Agent schema-9 collector ${label} query returned no row list`);
+  }
+  return result;
+}
+
 /**
- * Candidate A2 cutover operation. Requires the separate operation name, explicit
- * authorization flag and maintenance window, the schema-9 asset, the drain
- * evidence, read-only applied-schema probes and old-writer quiescence, then
- * launches the existing `agent-migrate` one-shot exactly once. Not wired into
- * any workflow; ordinary deploy-agent refuses an automatic existing-database
- * 8→9 migration.
+ * Execute the collector's own read-only journal queries and build the shared
+ * `anywear_applied_schema` record. It uses the candidate's 9-entry journal to
+ * derive tags and the applied prefix length exactly like the Agent verify probe;
+ * a query error, a non-array/empty-relation result or an over-bound inventory
+ * throws (fail closed, no evidence).
+ */
+export async function readAgentSchema9AppliedSchema(asset, query) {
+  assertAgentSchema9Asset(asset);
+  if (typeof query !== 'function') {
+    throw new Error('Agent schema-9 collector requires the read-only Agent database query channel');
+  }
+  const relation = collectorRows(await query(AGENT_SCHEMA9_COLLECTOR_SQL.journalRelation), 'journal relation');
+  if (relation.length !== 1 || typeof relation[0]?.present !== 'boolean') {
+    throw new Error('Agent schema-9 collector journal relation probe must return exactly one boolean present row');
+  }
+  if (relation[0].present !== true) {
+    return { schema_version: 1, record_type: 'anywear_applied_schema', applied_schema_version: null,
+      journal_table_present: false, applied: [], local_journal_length: asset.migrations.length };
+  }
+  const raw = collectorRows(await query(AGENT_SCHEMA9_COLLECTOR_SQL.journalRows), 'journal rows');
+  if (raw.length > 256) {
+    throw new Error(`Agent schema-9 collector applied journal returned ${raw.length} rows, over the 256-row bound`);
+  }
+  const rows = raw.map((row, index) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      throw new Error(`Agent schema-9 collector journal row ${index} is not an object`);
+    }
+    const id = collectorInteger(row.id, `journal row ${index} id`, 1);
+    matches(row.hash, HASH, `Agent schema-9 collector journal row ${index} hash`);
+    const createdAt = collectorInteger(row.created_at, `journal row ${index} created_at`, 0);
+    const local = asset.migrations.find((migration) => migration.created_at === createdAt
+      && migration.sha256 === row.hash);
+    return { id, hash: row.hash, created_at: createdAt, tag: local?.id ?? null };
+  });
+  let prefix = 0;
+  for (let index = 0; index < Math.min(rows.length, asset.migrations.length); index++) {
+    const migration = asset.migrations[index];
+    if (rows[index].created_at === migration.created_at && rows[index].hash === migration.sha256) prefix += 1;
+    else break;
+  }
+  const record = {
+    schema_version: 1, record_type: 'anywear_applied_schema',
+    applied_schema_version: rows.length === 0 ? null : prefix,
+    journal_table_present: true, applied: rows, local_journal_length: asset.migrations.length,
+  };
+  validateAppliedSchemaRecord(record);
+  return record;
+}
+
+async function readAgentSchema9ReplyCounts(query) {
+  const rows = collectorRows(await query(AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts), 'reply attempt counts');
+  if (rows.length !== 1) {
+    throw new Error('Agent schema-9 collector reply-attempt count query must return exactly one row');
+  }
+  return {
+    pending: collectorInteger(rows[0]?.pending, 'pending reply attempt count'),
+    running: collectorInteger(rows[0]?.running, 'running reply attempt count'),
+  };
+}
+
+async function readDeployedAgentIdentityForCutover(io) {
+  const stack = await describeStack(io, AGENT_STACK);
+  if (stack === undefined || stack.StackName !== AGENT_STACK) {
+    throw new Error(`Agent schema 8→9 collector requires the deployed ${AGENT_STACK} metadata; the stack is absent`);
+  }
+  if (!terminalStackStatuses.has(stack.StackStatus)) {
+    throw new Error(`Agent schema 8→9 collector requires a terminal ${AGENT_STACK}; observed ${String(stack.StackStatus)}`);
+  }
+  const parameter = (key) => (stack.Parameters ?? []).find((entry) => entry?.ParameterKey === key)?.ParameterValue;
+  const agentCommit = matches(parameter('AgentCommitSha'), SHA, 'deployed Agent AgentCommitSha');
+  const imageDigest = matches(parameter('AgentImageDigest'), DIGEST, 'deployed Agent AgentImageDigest');
+  return { agentCommit, imageDigest };
+}
+
+/**
+ * The Infra-owned trusted read-only collector. It performs every check itself:
+ *  1. assert the staged schema-9 asset and the caller's expected old identity;
+ *  2. observe old-writer quiescence (all Agent/Runtime services 0/0/0, zero
+ *     RUNNING tasks, terminal stacks) BEFORE any database evidence is captured;
+ *  3. read the actually deployed Agent commit/image from the Agent stack's
+ *     `AgentCommitSha` / `AgentImageDigest` parameters and require the expected
+ *     old schema-8 identity;
+ *  4. execute the collector's own read-only journal/relation/count SQL through
+ *     the supplied query channel and require the exact 8/8 prefix and zero
+ *     pending/running reply attempts;
+ *  5. re-check quiescence after the reads and require captured_at to be at or
+ *     after the quiescence observation and before the hold check (stale/pre-drain
+ *     or post-hold evidence refuses);
+ *  6. build the drain evidence only from these observed facts and run the gate.
+ *
+ * No credentials or secret values are returned. A query failure, missing row
+ * list, malformed value or a failed quiescence read throws: no evidence exists
+ * for a caller to pass around.
+ */
+export async function collectAgentSchema9CutoverEvidence({
+  io, asset, expectedDeployed, query,
+  now = typeof io?.now === 'function' ? () => io.now() : () => Date.now(),
+  assertQuiescence = assertCheckpointMaintenanceQuiescence,
+} = {}) {
+  assertAgentSchema9Asset(asset);
+  if (typeof query !== 'function') {
+    throw new Error('Agent schema 8→9 collector requires a read-only Agent database query channel (Infra-owned RDS Data API adapter or injected read-only source); refusing without proof');
+  }
+  if (!expectedDeployed || typeof expectedDeployed !== 'object' || Array.isArray(expectedDeployed)) {
+    throw new Error('Agent schema 8→9 collector requires the expected old deployed Agent commit and image digest');
+  }
+  exact(expectedDeployed, ['agentCommit', 'imageDigest'], 'expected deployed schema-8 Agent identity');
+  matches(expectedDeployed.agentCommit, SHA, 'expected deployed schema-8 Agent commit');
+  matches(expectedDeployed.imageDigest, DIGEST, 'expected deployed schema-8 Agent image digest');
+
+  const quiescenceBefore = await assertQuiescence(io);
+  const observedQuiescentMs = Number(now());
+  if (!Number.isSafeInteger(observedQuiescentMs) || observedQuiescentMs <= 0) {
+    throw new Error('Agent schema-9 collector clock returned an invalid quiescence observation time');
+  }
+  const deployed = await readDeployedAgentIdentityForCutover(io);
+  if (deployed.agentCommit !== expectedDeployed.agentCommit || deployed.imageDigest !== expectedDeployed.imageDigest) {
+    refuse(`Agent schema 8→9 collector: the actually deployed old Agent (${deployed.agentCommit} ${deployed.imageDigest}) does not match the expected old schema-8 artifact (${expectedDeployed.agentCommit} ${expectedDeployed.imageDigest})`);
+  }
+  const applied = await readAgentSchema9AppliedSchema(asset, query);
+  const counts = await readAgentSchema9ReplyCounts(query);
+  const capturedMs = Number(now());
+  if (!Number.isSafeInteger(capturedMs) || capturedMs < observedQuiescentMs) {
+    refuse('Agent schema 8→9 collector evidence ordering invalid: database evidence was captured before the quiescence observation (stale/pre-drain evidence refuses)');
+  }
+  const quiescenceAfter = await assertQuiescence(io);
+  const heldMs = Number(now());
+  if (!Number.isSafeInteger(heldMs) || heldMs < capturedMs) {
+    refuse('Agent schema 8→9 collector evidence ordering invalid: the quiescence hold ended before the evidence was captured');
+  }
+  const drain = {
+    schema_version: 1, record_type: AGENT_SCHEMA9_DRAIN_EVIDENCE_RECORD_TYPE,
+    agent_commit: deployed.agentCommit, image_digest: deployed.imageDigest,
+    applied_schema_version: applied.applied_schema_version,
+    applied_journal_length: applied.applied.length,
+    pending_reply_attempts: counts.pending, running_reply_attempts: counts.running,
+    captured_at: new Date(capturedMs).toISOString(),
+  };
+  assertAgentSchema8To9CutoverGate({ asset, applied, drain, quiescence: quiescenceBefore, deployed });
+  return { drain, applied, deployed,
+    quiescence_before: quiescenceBefore, quiescence_after: quiescenceAfter,
+    observed_quiescent_at: new Date(observedQuiescentMs).toISOString(),
+    captured_at: drain.captured_at,
+    quiescence_held_at: new Date(heldMs).toISOString() };
+}
+
+/**
+ * Infra-owned read-only Agent database query channel using the Aurora RDS Data
+ * API. It resolves the cluster ARN, the deployed Agent DB secret ARN and the
+ * database name without ever returning or logging secret values. It is a
+ * candidate data source only: the current Platform stack source does not enable
+ * the cluster's Data API HTTP endpoint, so ExecuteStatement fails closed until a
+ * separately reviewed Platform change enables it. IAM needs rds-data:
+ * ExecuteStatement on the cluster ARN and secretsmanager:GetSecretValue on the
+ * Agent DB secret (no permission is added by this PR; no operation is wired).
+ */
+export async function createAgentSchema9RdsDataQuery(io, { platformStack = PLATFORM_STACK } = {}) {
+  const platform = await describeStack(io, platformStack);
+  if (platform === undefined) throw new Error(`Agent schema-9 collector requires the ${platformStack} outputs`);
+  const host = outputValue(platform, 'DatabaseHost');
+  const secretArn = outputValue(platform, 'AgentDatabaseSecretArn');
+  if (typeof host !== 'string' || host.length === 0) {
+    throw new Error(`Agent schema-9 collector requires the ${platformStack} DatabaseHost output`);
+  }
+  if (typeof secretArn !== 'string' || !/^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$/.test(secretArn)) {
+    throw new Error(`Agent schema-9 collector requires the ${platformStack} AgentDatabaseSecretArn output`);
+  }
+  const clusterResponse = await io.aws(['rds', 'describe-db-clusters']);
+  const clusters = collectorRows(clusterResponse?.DBClusters, 'cluster inventory');
+  const matching = clusters.filter((cluster) => cluster?.Endpoint === host);
+  if (matching.length !== 1) {
+    throw new Error(`Agent schema-9 collector requires exactly one Aurora cluster with endpoint ${host}; observed ${matching.length}`);
+  }
+  const cluster = matching[0];
+  if (typeof cluster.DBClusterArn !== 'string' || cluster.DBClusterArn.length === 0) {
+    throw new Error('Agent schema-9 collector could not read the Aurora cluster ARN');
+  }
+  // Read the deployed Agent DB secret only to resolve the database name; never
+  // return, log or include the secret text/value in any evidence or error.
+  const secretResponse = await io.aws(['secretsmanager', 'get-secret-value', '--secret-id', secretArn]);
+  if (typeof secretResponse?.SecretString !== 'string') {
+    throw new Error('Agent schema-9 collector could not read the Agent database configuration');
+  }
+  let configuration;
+  try { configuration = parseJson(secretResponse.SecretString); }
+  catch { throw new Error('Agent schema-9 collector could not parse the Agent database configuration'); }
+  if (typeof configuration?.dbname !== 'string' || configuration.dbname.length === 0) {
+    throw new Error('Agent schema-9 collector Agent database configuration carries no database name');
+  }
+  const database = configuration.dbname;
+  return async (sql) => {
+    if (typeof sql !== 'string' || sql.length === 0) throw new Error('Agent schema-9 collector SQL must be a non-empty string');
+    const response = await io.aws(['rds-data', 'execute-statement',
+      '--cluster-arn', cluster.DBClusterArn, '--secret-arn', secretArn,
+      '--database', database, '--sql', sql, '--format-records-as', 'JSON']);
+    if (typeof response?.formattedRecords !== 'string') {
+      throw new Error('Agent schema-9 collector RDS Data API query returned no readable formattedRecords (is the cluster Data API HTTP endpoint enabled?)');
+    }
+    const rows = parseJson(response.formattedRecords);
+    if (!Array.isArray(rows)) throw new Error('Agent schema-9 collector RDS Data API rows are not an array');
+    return rows;
+  };
+}
+
+/**
+ * Candidate A2 cutover operation. It requires the separate operation name,
+ * explicit authorization flag and maintenance window, the schema-9 asset, the
+ * expected old deployed schema-8 artifact identity and the trusted read-only
+ * collector data sources (an Infra-owned query channel). The collector obtains
+ * and verifies real evidence inside this same gated operation: quiescence before
+ * capture, deployed-identity match, actual database prefix/counts, quiescence
+ * after capture, the gate, one launch of the existing `agent-migrate` vector,
+ * a post-state 9/9 read and a final quiescence hold check. It never accepts a
+ * caller-supplied drain payload. Not wired into any workflow; ordinary
+ * deploy-agent refuses an automatic existing-database 8→9 migration.
  */
 export async function runAgentSchema9CutoverCandidate({
-  io, env, release, asset, drain, deployed,
-  readApplied, assertQuiescence = assertCheckpointMaintenanceQuiescence,
+  io, env, release, asset, expectedDeployed, query, now,
+  assertQuiescence = assertCheckpointMaintenanceQuiescence,
   launch = async (targetIo, revision) => targetIo.oneShot('agent-migrate', revision),
 } = {}) {
   const authorization = agentSchema9CutoverAuthorization(env);
@@ -1067,20 +1308,37 @@ export async function runAgentSchema9CutoverCandidate({
   matches(release.agentCommit, SHA, 'Agent schema 8→9 cutover agent commit');
   matches(release.imageDigest, DIGEST, 'Agent schema 8→9 cutover agent image digest');
   assertAgentSchema9Asset(asset);
-  if (typeof readApplied !== 'function') {
-    throw new Error('Agent schema 8→9 cutover requires the read-only applied-schema probe; refusing with nothing launched');
+  if (!expectedDeployed || typeof expectedDeployed !== 'object' || Array.isArray(expectedDeployed)) {
+    throw new Error('Agent schema 8→9 cutover requires the expected old deployed schema-8 Agent commit and image digest');
   }
-  const quiescence = await assertQuiescence(io);
-  const before = await readApplied({ io, release, asset, phase: 'before' });
-  assertAgentSchema8To9CutoverGate({ asset, applied: before, drain, quiescence, deployed });
+  if (expectedDeployed.agentCommit === release.agentCommit || expectedDeployed.imageDigest === release.imageDigest) {
+    refuse('Agent schema 8→9 cutover requires the expected old schema-8 artifact to differ from the schema-9 candidate release');
+  }
+  if (typeof query !== 'function') {
+    throw new Error('Agent schema 8→9 cutover requires the Infra-owned trusted read-only Agent database collector (no caller-supplied drain payload is accepted); refusing with nothing launched');
+  }
+  const collected = await collectAgentSchema9CutoverEvidence({
+    io, asset, expectedDeployed, query, now, assertQuiescence,
+  });
+  assertAgentSchema8To9CutoverGate({ asset, applied: collected.applied, drain: collected.drain,
+    quiescence: collected.quiescence_before, deployed: collected.deployed });
   const revision = { digest: release.imageDigest, commit: release.agentCommit };
   const launched = await launch(io, revision);
-  const after = await readApplied({ io, release, asset, phase: 'after' });
+  const after = await readAgentSchema9AppliedSchema(asset, query);
   assertAgentSchema9PostState(after, { asset });
+  // Admission stayed closed/quiesced through the migration window: the same
+  // read-only quiescence observation is taken again after the one-shot.
+  const quiescenceHeldAfterMigration = await assertQuiescence(io);
+  if (quiescenceHeldAfterMigration.running_tasks !== 0
+    || quiescenceHeldAfterMigration.services?.scaled_to_zero !== true) {
+    refuse('Agent schema 8→9 cutover lost quiescence during the migration window; the run is failed and must be reviewed');
+  }
   return { operation: AGENT_SCHEMA9_CUTOVER_CANDIDATE.operation,
     maintenance_window_id: authorization.maintenance_window_id,
     release: { tag: release.releaseTag, agentCommit: release.agentCommit, imageDigest: release.imageDigest },
-    quiescence, drain, before, after, one_shot: launched ?? null,
+    evidence: collected, post_state: after,
+    quiescence_held_after_migration: quiescenceHeldAfterMigration,
+    one_shot: launched ?? null,
     schema: { from: 8, to: 9 }, journal: { from: 8, to: 9 } };
 }
 

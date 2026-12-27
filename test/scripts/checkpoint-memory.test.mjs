@@ -16,9 +16,11 @@ import {
   RECOVERY_A_COMPLETED_RESULT, RECOVERY_A_EVIDENCE_RESULT,
   RECOVERY_A_EXIT, RECOVERY_A_INDETERMINATE_RESULT, RECOVERY_A_OK, RECOVERY_A_REFUSED_RESULT,
   RECOVERY_A_RETIRED_MIGRATION, RecoveryAIndeterminateError, AGENT_CHAT_TYPES_PATH,
-  AGENT_SCHEMA8_TO_9, AGENT_SCHEMA9_CUTOVER_CANDIDATE, AGENT_SCHEMA9_DRAIN_EVIDENCE_RECORD_TYPE,
+  AGENT_SCHEMA8_TO_9, AGENT_SCHEMA9_COLLECTOR_SQL, AGENT_SCHEMA9_CUTOVER_CANDIDATE,
+  AGENT_SCHEMA9_DRAIN_EVIDENCE_RECORD_TYPE,
   agentSchema9CutoverAuthorization, assertAgentSchema8To9CutoverGate, assertAgentSchema9Asset,
-  assertAgentSchema9PostState, runAgentSchema9CutoverCandidate, validateAgentSchema9DrainEvidence,
+  assertAgentSchema9PostState, collectAgentSchema9CutoverEvidence, createAgentSchema9RdsDataQuery, runAgentSchema9CutoverCandidate,
+  readAgentSchema9AppliedSchema, validateAgentSchema9DrainEvidence,
   assertAgentChatContractSource, assertAgentChatFloor, assertAgentChatHealth, assertAgentSchemaVersion,
   assertCheckpointDatabaseRoleSeparation, assertCheckpointMemoryCapabilities,
   assertCheckpointMaintenanceQuiescence, assertCheckpointSetupDeclaration,
@@ -1130,53 +1132,247 @@ test('the A2 schema-9 cutover is a separately authorized candidate with no dispa
     /requires AGENT_SCHEMA9_MAINTENANCE_WINDOW_ID/);
 });
 
-test('the authorized A2 cutover candidate probes before/after and launches agent-migrate exactly once', async () => {
+const A2_OLD_COMMIT = 'a'.repeat(40);
+const A2_OLD_IMAGE = `sha256:${'b'.repeat(64)}`;
+const a2ExpectedOld = () => ({ agentCommit: A2_OLD_COMMIT, imageDigest: A2_OLD_IMAGE });
+const a2RawJournalRows = (asset, count) => asset.migrations.slice(0, count).map((migration, index) => ({
+  id: index + 1, hash: migration.sha256, created_at: migration.created_at,
+}));
+function a2CollectorWorld() {
+  const base = quiescenceWorld();
+  base.world.stacks['AnyWearAgentRuntimeStack-beta'].Parameters = [
+    { ParameterKey: 'AgentCommitSha', ParameterValue: A2_OLD_COMMIT },
+    { ParameterKey: 'AgentImageDigest', ParameterValue: A2_OLD_IMAGE },
+  ];
+  return base;
+}
+function a2CollectorDatabase(asset, { applied = 8, pending = 0, running = 0, present = true } = {}) {
+  const state = {
+    present, rows: a2RawJournalRows(asset, applied), pending, running, calls: [],
+  };
+  const query = async (sql) => {
+    state.calls.push(sql);
+    if (sql === AGENT_SCHEMA9_COLLECTOR_SQL.journalRelation) return [{ present: state.present }];
+    if (sql === AGENT_SCHEMA9_COLLECTOR_SQL.journalRows) return state.rows.map((row) => ({ ...row }));
+    if (sql === AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts) {
+      return [{ pending: state.pending, running: state.running }];
+    }
+    throw new Error(`unexpected collector SQL: ${sql}`);
+  };
+  return { state, query };
+}
+const a2Clock = (start = 1_800_000_000_000) => {
+  let time = start;
+  return () => { time += 1000; return time; };
+};
+
+test('the Infra-owned collector performs the real quiescence, metadata and SQL reads and builds drain evidence only after drain', async () => {
   const asset = agentSchema9Asset();
-  const deployed = { agentCommit: 'a'.repeat(40), imageDigest: `sha256:${'b'.repeat(64)}` };
-  const readPhases = [];
+  const world = a2CollectorWorld();
+  const db = a2CollectorDatabase(asset);
+  const collected = await collectAgentSchema9CutoverEvidence({
+    io: world.io, asset, expectedDeployed: a2ExpectedOld(), query: db.query, now: a2Clock(),
+  });
+  assert.deepEqual(collected.drain, a2Drain({ captured_at: collected.captured_at }));
+  assert.equal(collected.applied.applied_schema_version, 8);
+  assert.equal(collected.applied.applied.length, 8);
+  assert.deepEqual(collected.deployed, a2ExpectedOld());
+  assert.ok(Date.parse(collected.observed_quiescent_at) <= Date.parse(collected.captured_at));
+  assert.ok(Date.parse(collected.captured_at) <= Date.parse(collected.quiescence_held_at));
+  assert.deepEqual(db.state.calls, [
+    AGENT_SCHEMA9_COLLECTOR_SQL.journalRelation,
+    AGENT_SCHEMA9_COLLECTOR_SQL.journalRows,
+    AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts,
+  ]);
+  assert.ok(world.calls.includes('ecs/describe-services'));
+  assert.ok(world.calls.includes('ecs/list-tasks'));
+  // The collector requires a query channel; a caller-supplied drain payload is
+  // not an input and cannot replace the actual reads.
+  await assert.rejects(collectAgentSchema9CutoverEvidence({
+    io: world.io, asset, expectedDeployed: a2ExpectedOld(), drain: a2Drain(), now: a2Clock(),
+  }), /requires a read-only Agent database query channel/);
+});
+
+test('the collector refuses a mismatched 8/8 prefix, nonzero reply attempts, wrong deployed identity, non-quiescent services and query failures', async () => {
+  const asset = agentSchema9Asset();
+  const collect = (overrides = {}) => collectAgentSchema9CutoverEvidence({
+    io: a2CollectorWorld().io, asset, expectedDeployed: a2ExpectedOld(),
+    query: a2CollectorDatabase(asset).query, now: a2Clock(), ...overrides,
+  });
+  const seven = a2CollectorDatabase(asset, { applied: 7 });
+  await assert.rejects(collect({ query: seven.query }), /requires the pre-cutover schema 8 applied record/);
+  const nine = a2CollectorDatabase(asset, { applied: 9 });
+  await assert.rejects(collect({ query: nine.query }), /requires the pre-cutover schema 8 applied record/);
+  const wrongRow = a2CollectorDatabase(asset);
+  wrongRow.state.rows[3].hash = 'e'.repeat(64);
+  await assert.rejects(collect({ query: wrongRow.query }), /requires the pre-cutover schema 8 applied record/);
+  const pending = a2CollectorDatabase(asset, { pending: 1 });
+  await assert.rejects(collect({ query: pending.query }),
+    /requires no active\/pending reply attempts owned by an old schema-8 binary: pending 1, running 0/);
+  const running = a2CollectorDatabase(asset, { running: 1 });
+  await assert.rejects(collect({ query: running.query }),
+    /requires no active\/pending reply attempts owned by an old schema-8 binary: pending 0, running 1/);
+  await assert.rejects(collect({ expectedDeployed: { ...a2ExpectedOld(), agentCommit: 'e'.repeat(40) } }),
+    /does not match the expected old schema-8 artifact/);
+  const noParams = a2CollectorWorld();
+  noParams.world.stacks['AnyWearAgentRuntimeStack-beta'].Parameters = [];
+  await assert.rejects(collect({ io: noParams.io }), /Invalid deployed Agent AgentCommitSha/);
+
+  const busy = a2CollectorWorld();
+  busy.world.services['beta-anywear-agent'].desiredCount = 1;
+  let queried = 0;
+  await assert.rejects(collect({ io: busy.io, query: async () => { queried += 1; return []; } }),
+    /Quiescence requires beta-anywear-agent scaled to zero/);
+  assert.equal(queried, 0, 'the collector never reads database evidence before quiescence is proven');
+  const tasks = a2CollectorWorld();
+  tasks.world.runningTasks = ['arn:aws:ecs:ap-east-1:650880818323:task/beta-anywear/abcdef'];
+  await assert.rejects(collect({ io: tasks.io }), /no RUNNING task.*observed 1/);
+
+  const failing = a2CollectorDatabase(asset);
+  const failQuery = async (sql) => sql === AGENT_SCHEMA9_COLLECTOR_SQL.journalRows
+    ? Promise.reject(new Error('database unreachable')) : failing.query(sql);
+  await assert.rejects(collect({ query: failQuery }), /database unreachable/);
+  await assert.rejects(collect({ query: async (sql) => sql === AGENT_SCHEMA9_COLLECTOR_SQL.journalRelation ? [] : [] }),
+    /journal relation probe must return exactly one boolean present row/);
+});
+
+test('the collector refuses evidence captured before the quiescence observation or after the hold ended', async () => {
+  const asset = agentSchema9Asset();
+  const world = a2CollectorWorld();
+  const db = a2CollectorDatabase(asset);
+  let call = 0;
+  await assert.rejects(collectAgentSchema9CutoverEvidence({
+    io: world.io, asset, expectedDeployed: a2ExpectedOld(), query: db.query,
+    now: () => [1000, 500, 2000][call++],
+  }), /database evidence was captured before the quiescence observation/);
+  call = 0;
+  await assert.rejects(collectAgentSchema9CutoverEvidence({
+    io: world.io, asset, expectedDeployed: a2ExpectedOld(), query: db.query,
+    now: () => [1000, 2000, 1500][call++],
+  }), /quiescence hold ended before the evidence was captured/);
+});
+
+test('the authorized A2 cutover candidate collects trusted evidence inside the gated operation and launches agent-migrate exactly once', async () => {
+  const asset = agentSchema9Asset();
+  const world = a2CollectorWorld();
+  const db = a2CollectorDatabase(asset);
   const launches = [];
   const result = await runAgentSchema9CutoverCandidate({
-    io: {}, env: a2CutoverEnv(), release: a2Release, asset, drain: a2Drain(), deployed,
-    readApplied: async ({ phase }) => {
-      readPhases.push(phase);
-      return phase === 'before' ? agentApplied8(asset) : agentApplied9(asset);
+    io: world.io, env: a2CutoverEnv(), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), query: db.query, now: a2Clock(),
+    launch: async (io, revision) => {
+      launches.push(revision);
+      db.state.rows = a2RawJournalRows(asset, 9);
+      return { task: 'stopped' };
     },
-    assertQuiescence: async () => a2Quiescence(),
-    launch: async (io, revision) => { launches.push(revision); return { task: 'stopped' }; },
   });
-  assert.deepEqual(readPhases, ['before', 'after']);
   assert.deepEqual(launches, [{ digest: a2Release.imageDigest, commit: a2Release.agentCommit }]);
   assert.equal(launches.length, 1);
+  assert.equal(result.evidence.applied.applied_schema_version, 8);
+  assert.equal(result.evidence.drain.pending_reply_attempts, 0);
+  assert.equal(result.evidence.drain.running_reply_attempts, 0);
+  assert.equal(result.post_state.applied_schema_version, 9);
   assert.deepEqual(result.schema, { from: 8, to: 9 });
   assert.equal(result.operation, 'cutover-agent-schema9');
 
-  // No explicit authorization: nothing is read or launched.
-  let touched = 0;
-  await assert.rejects(runAgentSchema9CutoverCandidate({
-    io: {}, env: a2CutoverEnv({ AGENT_SCHEMA9_CUTOVER_AUTHORIZED: '' }), release: a2Release, asset,
-    drain: a2Drain(), readApplied: async () => { touched += 1; },
-    assertQuiescence: async () => { touched += 1; return a2Quiescence(); },
-    launch: async () => { touched += 1; },
-  }), /requires AGENT_SCHEMA9_CUTOVER_AUTHORIZED=true/);
-  assert.equal(touched, 0);
-
-  // An active/running old reply attempt refuses before the launch.
+  // Authorization env flags alone are not proof: without the trusted collector
+  // data source the operation refuses before any launch, even if a caller passes
+  // a drain-looking object.
   let launchCount = 0;
   await assert.rejects(runAgentSchema9CutoverCandidate({
-    io: {}, env: a2CutoverEnv(), release: a2Release, asset, drain: a2Drain({ running_reply_attempts: 1 }),
-    readApplied: async ({ phase }) => phase === 'before' ? agentApplied8(asset) : agentApplied9(asset),
-    assertQuiescence: async () => a2Quiescence(),
+    io: world.io, env: a2CutoverEnv(), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), drain: a2Drain(),
     launch: async () => { launchCount += 1; },
-  }), /requires no active\/pending reply attempts owned by an old schema-8 binary: pending 0, running 1/);
+  }), /requires the Infra-owned trusted read-only Agent database collector/);
+  assert.equal(launchCount, 0);
+
+  let queried = 0;
+  await assert.rejects(runAgentSchema9CutoverCandidate({
+    io: world.io, env: a2CutoverEnv({ AGENT_SCHEMA9_CUTOVER_AUTHORIZED: '' }), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), query: async () => { queried += 1; return []; },
+    launch: async () => { launchCount += 1; },
+  }), /requires AGENT_SCHEMA9_CUTOVER_AUTHORIZED=true/);
+  assert.equal(queried, 0);
+  assert.equal(launchCount, 0);
+
+  // A collector query failure refuses before any launch.
+  const failDb = a2CollectorDatabase(asset);
+  const badQuery = async (sql) => {
+    if (sql === AGENT_SCHEMA9_COLLECTOR_SQL.journalRows) throw new Error('db query failed');
+    return failDb.query(sql);
+  };
+  await assert.rejects(runAgentSchema9CutoverCandidate({
+    io: a2CollectorWorld().io, env: a2CutoverEnv(), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), query: badQuery, now: a2Clock(),
+    launch: async () => { launchCount += 1; },
+  }), /db query failed/);
   assert.equal(launchCount, 0);
 
   // Post-state still schema 8 refuses after the one-shot.
-  let postLaunchCount = 0;
+  const stuck = a2CollectorDatabase(asset);
+  let stuckLaunches = 0;
   await assert.rejects(runAgentSchema9CutoverCandidate({
-    io: {}, env: a2CutoverEnv(), release: a2Release, asset, drain: a2Drain(), deployed,
-    readApplied: async ({ phase }) => phase === 'before' ? agentApplied8(asset) : agentApplied8(asset),
-    assertQuiescence: async () => a2Quiescence(),
-    launch: async () => { postLaunchCount += 1; },
+    io: a2CollectorWorld().io, env: a2CutoverEnv(), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), query: stuck.query, now: a2Clock(),
+    launch: async () => { stuckLaunches += 1; },
   }), /post-state must be applied schema 9 with 9 applied rows and local_journal_length 9/);
-  assert.equal(postLaunchCount, 1);
+  assert.equal(stuckLaunches, 1);
+
+  // The same gated operation holds admission closed through the migration
+  // window: a service returning after launch refuses the run.
+  const busyAfter = a2CollectorWorld();
+  const busyDb = a2CollectorDatabase(asset);
+  await assert.rejects(runAgentSchema9CutoverCandidate({
+    io: busyAfter.io, env: a2CutoverEnv(), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), query: busyDb.query, now: a2Clock(),
+    launch: async () => {
+      busyDb.state.rows = a2RawJournalRows(asset, 9);
+      busyAfter.world.services['beta-anywear-agent'].runningCount = 1;
+    },
+  }), /Quiescence requires beta-anywear-agent scaled to zero/);
+});
+
+test('the Infra RDS Data API adapter issues ExecuteStatement with the resolved ARNs and never returns secret values', async () => {
+  const host = 'beta-agent.cluster.example';
+  const secretArn = 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_database-AbCdEf';
+  const clusterArn = 'arn:aws:rds:ap-east-1:650880818323:cluster:beta-anywear';
+  const calls = [];
+  const io = { async aws(args) {
+    calls.push(args);
+    if (args[0] === 'cloudformation' && args[1] === 'describe-stacks') {
+      return { Stacks: [{ StackName: 'AnyWearPlatformStack-beta', StackStatus: 'UPDATE_COMPLETE',
+        Outputs: [
+          { OutputKey: 'EcsClusterName', OutputValue: 'beta-anywear' },
+          { OutputKey: 'DatabaseHost', OutputValue: host },
+          { OutputKey: 'AgentDatabaseSecretArn', OutputValue: secretArn },
+        ] }] };
+    }
+    if (args[0] === 'rds' && args[1] === 'describe-db-clusters') {
+      return { DBClusters: [{ Endpoint: host, DBClusterArn: clusterArn, DBClusterIdentifier: 'beta-anywear' }] };
+    }
+    if (args[0] === 'secretsmanager' && args[1] === 'get-secret-value') {
+      return { SecretString: JSON.stringify({ dbname: 'anywear_agent', username: 'anywear_agent',
+        password: 'super-secret-password' }) };
+    }
+    if (args[0] === 'rds-data' && args[1] === 'execute-statement') {
+      return { formattedRecords: JSON.stringify([{ pending: 0, running: 0 }]) };
+    }
+    throw new Error(`unexpected AWS call ${args.slice(0, 2).join(' ')}`);
+  } };
+  const query = await createAgentSchema9RdsDataQuery(io);
+  const rows = await query(AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts);
+  assert.deepEqual(rows, [{ pending: 0, running: 0 }]);
+  const execute = calls.find((args) => args[0] === 'rds-data');
+  assert.ok(execute.includes(clusterArn));
+  assert.ok(execute.includes(secretArn));
+  assert.ok(execute.includes('anywear_agent'));
+  assert.ok(execute.includes(AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts));
+  assert.equal(JSON.stringify(rows).includes('super-secret-password'), false);
+  const unreadable = { async aws(args) {
+    if (args[0] === 'rds-data') return {};
+    return io.aws(args);
+  } };
+  const bad = await createAgentSchema9RdsDataQuery(unreadable);
+  await assert.rejects(bad(AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts),
+    /returned no readable formattedRecords/);
 });

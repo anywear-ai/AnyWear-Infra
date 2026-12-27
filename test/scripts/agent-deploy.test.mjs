@@ -488,6 +488,19 @@ test('the settle-time identity proof reads /chat/health and names each mismatche
     await assert.rejects(readChatHealth(API_BASE_URL, expected, { timeoutMs: 1,
       fetchImpl: async () => ({ ok: true, status: 200, json: async () => altered }) }), pattern, label);
   }
+
+  // A schema-9 vs old schema-8 mismatch is a definitive contract refusal, not
+  // a transient unavailability: it fails fast on the first response without
+  // sleeping/retrying for the whole health timeout window.
+  const retry = { fetches: 0, sleeps: 0 };
+  await assert.rejects(readChatHealth(API_BASE_URL, expected, { timeoutMs: 600_000,
+    sleep: async () => { retry.sleeps += 1; },
+    fetchImpl: async () => {
+      retry.fetches += 1;
+      return { ok: true, status: 200, json: async () => ({ ...chatHealthBody(), schema_version: 8 }) };
+    } }), /requires schema 9/);
+  assert.equal(retry.fetches, 1, 'the old schema-8 health response is not retried');
+  assert.equal(retry.sleeps, 0, 'no retry sleep on a definitive schema mismatch');
 });
 
 test('a live Service on the pre-#559 global floor 26 refuses deploy-agent before any mutation', async () => {

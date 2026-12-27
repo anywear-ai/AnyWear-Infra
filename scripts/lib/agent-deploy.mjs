@@ -722,7 +722,7 @@ export async function readChatHealth(apiBaseUrl, expected, { fetchImpl = fetch, 
         return body;
       }
     } catch (error) {
-      if (/differs: |not a non-negative safe integer|not an integer|checkpoint-memory candidate|durable-checkpoint-v1|agent chat health status|\/chat\/health minimum_client_version|Invalid agent chat health response|Invalid \/chat\/health service_contract|Invalid Agent schema version/.test(error.message)) throw error;
+      if (/differs: |not a non-negative safe integer|not an integer|checkpoint-memory candidate|checkpoint-memory tuple|durable-checkpoint-v1|agent chat health status|\/chat\/health minimum_client_version|Invalid agent chat health response|Invalid \/chat\/health service_contract|Invalid Agent schema version|Agent schema version [0-9]+ is refused/.test(error.message)) throw error;
       unavailability = error.message;
     }
     if (Date.now() + 10_000 > deadline) break;
