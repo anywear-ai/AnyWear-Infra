@@ -10,7 +10,7 @@ import { parseJson } from './lib/json-contract.mjs';
 import { SERVICE_REPOSITORY } from './lib/deployment-contract.mjs';
 import { AGENT_REPOSITORY } from '../lib/contracts.mjs';
 import {
-  AGENT_CHAT_TYPES_PATH, assertAgentChatContractSource, assertAgentSchemaVersion, assertServiceGlobalFloor,
+  AGENT_CHAT_TYPES_PATH, assertAgentChatContractSource, assertAgentSchema9Asset, assertServiceGlobalFloor,
 } from './lib/checkpoint-memory.mjs';
 
 // The `verify` job's half of `deploy-agent` (Issue #415).
@@ -72,7 +72,7 @@ const image = (await loadAgentImage(AGENT_SELECTED_DIRECTORY)).asset;
 // lock, roles and readiness). A #554/v7 artifact without it refuses here, before
 // any credential or AWS call.
 const agentSchema = (await loadAgentSchemaAsset(AGENT_SELECTED_DIRECTORY)).asset;
-assertAgentSchemaVersion(agentSchema.current_version);
+assertAgentSchema9Asset(agentSchema);
 // Issue #559: `/chat/health.minimum_client_version` is the Service global floor
 // (the sealed service_contract.client_version; 27), not the Agent chat floor.
 // Replay the actual compiled chat floor and capability declarations from the

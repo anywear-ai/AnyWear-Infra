@@ -1,7 +1,7 @@
 import { canonicalJson, exact, matches, integer, parseJson, sha256, HASH, SHA, DIGEST } from './json-contract.mjs';
 import { describeStack, terminalStackStatuses, runtimeStack } from './one-writer.mjs';
 import { validateAppliedSchemaRecord } from './schema-gate.mjs';
-import { validateSchemaAsset } from './schema-asset.mjs';
+import { validateAgentSchemaAsset, validateSchemaAsset } from './schema-asset.mjs';
 import {
   AGENT_CHECKPOINTER_MIGRATION_ROWS, AGENT_CHECKPOINTER_READINESS_ROUTES,
   AGENT_CHECKPOINTER_ROLE_SEPARATION_WAIVER,
@@ -37,7 +37,7 @@ export const CHECKPOINT_MEMORY_TUPLE = Object.freeze({
   agent: Object.freeze({
     chat_floor: 28,
     chat_protocol: 'durable-checkpoint-v1',
-    schema_version: 8,
+    schema_version: 9,
   }),
   service: Object.freeze({
     global_compiled_floor: 27,
@@ -51,7 +51,7 @@ export const CHECKPOINT_MEMORY_TUPLE = Object.freeze({
   }),
   quarantined: Object.freeze({
     client_compiled_versions: Object.freeze([26]),
-    agent_schema_versions: Object.freeze([7]),
+    agent_schema_versions: Object.freeze([7, 8]),
     service_schema_versions: Object.freeze([35]),
   }),
 });
@@ -85,11 +85,11 @@ export function assertServiceGlobalFloor(floor) {
   return floor;
 }
 
-/** Only Agent schema v8 is admitted; the old v7 schema is quarantined. */
+/** Only Agent schema v9 is admitted; the old schema 8 and v7 are quarantined. */
 export function assertAgentSchemaVersion(version) {
   integer(version, 'Agent schema version', 0);
   if (version !== CHECKPOINT_MEMORY_TUPLE.agent.schema_version) {
-    refuse(`Agent schema version ${version} is refused: the checkpoint-memory candidate requires schema 8 (old v7 is quarantined)`);
+    refuse(`Agent schema version ${version} is refused: the A2 checkpoint-memory tuple requires schema 9 (old schema 8 and v7 are quarantined)`);
   }
   return version;
 }
@@ -145,7 +145,7 @@ export function assertCheckpointMemoryCapabilities(capabilities) {
  * contract keeps that field's existing meaning; the Agent chat floor 28 lives in
  * `/chat/capabilities` and in the sealed Agent source replayed below. The deploy
  * gate therefore requires the Service global floor >= 27 (refusing old 26), the
- * #559 chat protocol and Agent schema 8, and that the health floor equals the
+ * #559 chat protocol and A2 Agent schema 9, and that the health floor equals the
  * sealed Service contract floor it carries.
  */
 export function assertAgentChatHealth(body) {
@@ -889,6 +889,199 @@ export async function runRecoveryACandidate({
     quiescence, snapshot, evidence, result, exit_code: exitCode, post_state: post,
     schema: { from: 35, to: 34 }, journal: { from: 42, to: 41 },
   };
+}
+
+// ---------------------------------------------------------------------------
+// A2 follow-up (Meta PR #429, merge e465264bd08ec19fe106bbf52a057307b95e4892):
+// Agent schema 8 → 9 with two nullable `chat.reply_attempts` checkpoint pointer
+// columns (`claim_checkpoint_id`, `candidate_checkpoint_id`). Service remains
+// schema 34/journal 41; the official saver setup/tables/migrations are unchanged.
+// Old schema-8 Agent artifacts are refused by the sealed schema tuple and a
+// schema-8 /chat/health response is refused. RESIDUAL (escalated): the already-
+// built schema-8 binary's readiness only checks applied count < MINIMUM and would
+// treat a schema-9 database with 9 applied migrations as ready; no approved
+// DDL/readiness trick changes that. The drain/quiescence gate below is the
+// enforcement point. An existing schema-8 database is migrated only through the
+// separately authorized writer-drain/cutover gate (zero pending/running reply
+// attempts owned by an old schema-8 binary, plus proven old-writer quiescence);
+// ordinary deploy-agent refuses an automatic existing-database 8→9 migration.
+// ---------------------------------------------------------------------------
+export const AGENT_SCHEMA8_TO_9 = Object.freeze({
+  from_schema_version: 8,
+  to_schema_version: 9,
+  from_journal_length: 8,
+  to_journal_length: 9,
+  migration_idx: 8,
+  table: 'chat.reply_attempts',
+  added_columns: Object.freeze(['claim_checkpoint_id', 'candidate_checkpoint_id']),
+});
+
+export const AGENT_SCHEMA9_CUTOVER_CANDIDATE = Object.freeze({
+  operation: 'cutover-agent-schema9',
+  family: 'agent-migrate',
+  automatic: false,
+  dispatch: null,
+  authorization_environment: 'AGENT_SCHEMA9_CUTOVER_AUTHORIZED',
+  maintenance_environment: 'AGENT_SCHEMA9_MAINTENANCE_WINDOW_ID',
+});
+
+/**
+ * Validate the sealed Agent schema asset against the A2 tuple: current 9,
+ * minimum 9, minimum_migration_count 9 and a 9-entry journal. A schema-8 asset
+ * (or any other count) refuses; old schema-8 artifacts are quarantined.
+ */
+export function assertAgentSchema9Asset(asset) {
+  validateAgentSchemaAsset(asset);
+  if (asset.current_version !== 9 || asset.minimum_version !== 9
+    || asset.minimum_migration_count !== 9 || asset.migrations.length !== 9
+    || asset.journal.entries.length !== 9) {
+    refuse(`Agent schema asset is not the A2 schema-9 tuple: current ${String(asset.current_version)}, minimum ${String(asset.minimum_version)}, minimum_migration_count ${String(asset.minimum_migration_count)}, migrations ${asset.migrations.length}, journal entries ${asset.journal.entries.length}; expected 9/9/9/9/9. Old schema-8 artifacts are refused`);
+  }
+  return asset;
+}
+
+/** Explicit authorization flag + maintenance window for the separate schema 8→9 cutover candidate. */
+export function agentSchema9CutoverAuthorization(env = process.env) {
+  if (env.INFRA_OPERATION !== AGENT_SCHEMA9_CUTOVER_CANDIDATE.operation) {
+    refuse(`Agent schema 8→9 cutover runs only as the separate ${AGENT_SCHEMA9_CUTOVER_CANDIDATE.operation} candidate operation, not ${String(env.INFRA_OPERATION ?? 'unstated')}; ordinary deploy-agent and migrate never invoke it`);
+  }
+  if (env.AGENT_SCHEMA9_CUTOVER_AUTHORIZED !== 'true') {
+    refuse('Agent schema 8→9 cutover requires AGENT_SCHEMA9_CUTOVER_AUTHORIZED=true: an explicit operator/user authorization after exact review; without it nothing is launched');
+  }
+  const window = env.AGENT_SCHEMA9_MAINTENANCE_WINDOW_ID ?? '';
+  if (!MAINTENANCE_WINDOW_ID.test(window)) {
+    refuse('Agent schema 8→9 cutover requires AGENT_SCHEMA9_MAINTENANCE_WINDOW_ID (the recorded maintenance window)');
+  }
+  return Object.freeze({ operation: AGENT_SCHEMA9_CUTOVER_CANDIDATE.operation, maintenance_window_id: window });
+}
+
+export const AGENT_SCHEMA9_DRAIN_EVIDENCE_RECORD_TYPE = 'anywear_agent_schema9_drain_evidence';
+const AGENT_SCHEMA9_DRAIN_EVIDENCE_FIELDS = Object.freeze(['schema_version', 'record_type', 'agent_commit',
+  'image_digest', 'applied_schema_version', 'applied_journal_length', 'pending_reply_attempts',
+  'running_reply_attempts', 'captured_at']);
+
+/**
+ * Candidate drain evidence (field names await the Agent owner's confirmation):
+ * a read-only observation of the pre-cutover schema-8 database. It must prove
+ * the applied journal is still 8/8 and that zero reply attempts are pending or
+ * running, so no active/pending attempt can belong to an old schema-8 binary.
+ * `agent_commit`/`image_digest` identify that old deployed schema-8 binary.
+ */
+export function validateAgentSchema9DrainEvidence(drain) {
+  exact(drain, AGENT_SCHEMA9_DRAIN_EVIDENCE_FIELDS, 'Agent schema-9 drain evidence');
+  if (drain.record_type !== AGENT_SCHEMA9_DRAIN_EVIDENCE_RECORD_TYPE || drain.schema_version !== 1) {
+    throw new Error('Unknown Agent schema-9 drain evidence record; it is never guessed');
+  }
+  matches(drain.agent_commit, SHA, 'Agent schema-9 drain evidence agent_commit');
+  matches(drain.image_digest, DIGEST, 'Agent schema-9 drain evidence image_digest');
+  if (drain.applied_schema_version !== 8 || drain.applied_journal_length !== 8) {
+    refuse(`Agent schema 8→9 drain evidence must be the pre-cutover applied schema 8/journal 8; observed ${String(drain.applied_schema_version)}/${String(drain.applied_journal_length)}`);
+  }
+  integer(drain.pending_reply_attempts, 'Agent schema-9 drain pending_reply_attempts', 0);
+  integer(drain.running_reply_attempts, 'Agent schema-9 drain running_reply_attempts', 0);
+  if (drain.pending_reply_attempts !== 0 || drain.running_reply_attempts !== 0) {
+    refuse(`Agent schema 8→9 cutover requires no active/pending reply attempts owned by an old schema-8 binary: pending ${drain.pending_reply_attempts}, running ${drain.running_reply_attempts}; drain them before any migration`);
+  }
+  if (typeof drain.captured_at !== 'string' || !Number.isFinite(Date.parse(drain.captured_at))
+    || new Date(drain.captured_at).toISOString() !== drain.captured_at) {
+    throw new Error('Invalid Agent schema-9 drain evidence captured_at');
+  }
+  return drain;
+}
+
+/**
+ * The A2 writer-drain/cutover gate. It accepts only an Agent schema-9 asset
+ * over the exact pre-cutover schema-8 applied prefix (8 rows matching the
+ * candidate's first 8 migrations, a 9-entry local journal), zero pending/running
+ * reply attempts, the old schema-8 binary identity in the drain evidence, and
+ * proven old-writer quiescence (all services 0/0/0, zero RUNNING tasks). Any
+ * other schema (including already 9, 7, or a partially applied journal) refuses.
+ */
+export function assertAgentSchema8To9CutoverGate({ asset, applied, drain, quiescence, deployed } = {}) {
+  assertAgentSchema9Asset(asset);
+  validateAppliedSchemaRecord(applied);
+  if (applied.journal_table_present !== true
+    || applied.applied_schema_version !== 8
+    || applied.applied.length !== 8
+    || applied.local_journal_length !== 9) {
+    refuse(`Agent schema 8→9 cutover requires the pre-cutover schema 8 applied record with exactly 8 applied rows and local_journal_length 9; observed table ${String(applied.journal_table_present)} version ${String(applied.applied_schema_version)} rows ${applied.applied.length} local_journal_length ${String(applied.local_journal_length)}. Any schema mismatch refuses`);
+  }
+  for (let index = 0; index < 8; index++) {
+    const row = applied.applied[index];
+    const migration = asset.migrations[index];
+    if (row?.tag !== migration.id || row.hash !== migration.sha256 || row.created_at !== migration.created_at) {
+      refuse(`Agent schema 8→9 cutover applied journal row ${index} does not match the sealed schema-9 candidate migration ${migration.id}`);
+    }
+  }
+  validateAgentSchema9DrainEvidence(drain);
+  if (deployed) {
+    if (drain.agent_commit !== deployed.agentCommit || drain.image_digest !== deployed.imageDigest) {
+      refuse('Agent schema 8→9 drain evidence does not name the currently deployed old schema-8 Agent binary (agent_commit/image_digest mismatch)');
+    }
+  }
+  if (!quiescence || quiescence.running_tasks !== 0 || quiescence.services?.scaled_to_zero !== true) {
+    refuse('Agent schema 8→9 cutover requires proven old-writer quiescence: all Agent/Runtime services scaled to 0/0/0 and zero RUNNING tasks (no old schema-8 writer may still be admitting or running)');
+  }
+  return {
+    schema: { from: 8, to: 9 }, journal: { from: 8, to: 9 },
+    drained_reply_attempts: { pending: 0, running: 0 },
+    old_binary: { agent_commit: drain.agent_commit, image_digest: drain.image_digest },
+    quiescence,
+  };
+}
+
+/** Post-cutover read-only applied schema must be exactly the 9-entry schema-9 candidate. */
+export function assertAgentSchema9PostState(applied, { asset } = {}) {
+  assertAgentSchema9Asset(asset);
+  validateAppliedSchemaRecord(applied);
+  if (applied.journal_table_present !== true || applied.applied_schema_version !== 9
+    || applied.applied.length !== 9 || applied.local_journal_length !== 9) {
+    refuse(`Agent schema 8→9 cutover post-state must be applied schema 9 with 9 applied rows and local_journal_length 9; observed table ${String(applied.journal_table_present)} version ${String(applied.applied_schema_version)} rows ${applied.applied.length} local_journal_length ${String(applied.local_journal_length)}`);
+  }
+  for (let index = 0; index < 9; index++) {
+    const row = applied.applied[index];
+    const migration = asset.migrations[index];
+    if (row?.tag !== migration.id || row.hash !== migration.sha256 || row.created_at !== migration.created_at) {
+      refuse(`Agent schema 8→9 cutover post-state applied journal row ${index} does not match the sealed candidate migration ${migration.id}`);
+    }
+  }
+  return applied;
+}
+
+/**
+ * Candidate A2 cutover operation. Requires the separate operation name, explicit
+ * authorization flag and maintenance window, the schema-9 asset, the drain
+ * evidence, read-only applied-schema probes and old-writer quiescence, then
+ * launches the existing `agent-migrate` one-shot exactly once. Not wired into
+ * any workflow; ordinary deploy-agent refuses an automatic existing-database
+ * 8→9 migration.
+ */
+export async function runAgentSchema9CutoverCandidate({
+  io, env, release, asset, drain, deployed,
+  readApplied, assertQuiescence = assertCheckpointMaintenanceQuiescence,
+  launch = async (targetIo, revision) => targetIo.oneShot('agent-migrate', revision),
+} = {}) {
+  const authorization = agentSchema9CutoverAuthorization(env);
+  exact(release, ['releaseTag', 'agentCommit', 'imageDigest'], 'Agent schema 8→9 cutover agent release');
+  matches(release.releaseTag, /^agent-artifacts-[a-f0-9]{40}$/, 'Agent schema 8→9 cutover agent artifact tag');
+  matches(release.agentCommit, SHA, 'Agent schema 8→9 cutover agent commit');
+  matches(release.imageDigest, DIGEST, 'Agent schema 8→9 cutover agent image digest');
+  assertAgentSchema9Asset(asset);
+  if (typeof readApplied !== 'function') {
+    throw new Error('Agent schema 8→9 cutover requires the read-only applied-schema probe; refusing with nothing launched');
+  }
+  const quiescence = await assertQuiescence(io);
+  const before = await readApplied({ io, release, asset, phase: 'before' });
+  assertAgentSchema8To9CutoverGate({ asset, applied: before, drain, quiescence, deployed });
+  const revision = { digest: release.imageDigest, commit: release.agentCommit };
+  const launched = await launch(io, revision);
+  const after = await readApplied({ io, release, asset, phase: 'after' });
+  assertAgentSchema9PostState(after, { asset });
+  return { operation: AGENT_SCHEMA9_CUTOVER_CANDIDATE.operation,
+    maintenance_window_id: authorization.maintenance_window_id,
+    release: { tag: release.releaseTag, agentCommit: release.agentCommit, imageDigest: release.imageDigest },
+    quiescence, drain, before, after, one_shot: launched ?? null,
+    schema: { from: 8, to: 9 }, journal: { from: 8, to: 9 } };
 }
 
 /** The candidate tuple as a plain JSON declaration for release inventory consumers. */

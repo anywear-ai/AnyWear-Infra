@@ -377,8 +377,9 @@ stack statuses and Runtime existence on failure.
 Issue #559 brings durable LangGraph checkpoint memory to the Stylist chat. The
 approved design is ADR-0059 and its companion contract (merged Meta PR #423); this
 repository's Development change delivers **candidate declarations and gates only**.
-No setup, reverse-0041, migration, deployment or qualification has been run, and no
-workflow dispatch can reach the two candidate operations described here.
+No setup, reverse-0041, schema-9 migration, deployment or qualification has been
+run, and no workflow dispatch can reach the three candidate operations described
+here.
 
 ### What Infra consumes from the Agent artifact
 
@@ -398,6 +399,16 @@ are forward-only through a new reviewed Agent setup.
 `agent-verify-operation.mjs` strictly loads this declaration before any credential;
 `prove-release-bytes.mjs` and the deploy schema gate load the same validator. A
 #554/v7 artifact without the declaration is refused.
+
+Under the approved A2 follow-up (Meta PR #429, merge
+`e465264bd08ec19fe106bbf52a057307b95e4892`) the sealed `agent-schema.json` tuple
+moves to Agent **schema 9**: `current_version`, `minimum_version` and
+`minimum_migration_count` are all 9 and the journal has 9 entries. The generated
+idx 8 migration adds only nullable `chat.reply_attempts` checkpoint pointer
+columns (`claim_checkpoint_id`, `candidate_checkpoint_id`; no default, no
+backfill, no new table or index). The verify job refuses a schema-8 asset;
+`/chat/health.schema_version` must be 9. Service remains schema 34/journal 41 and
+the official saver setup/tables/migrations are unchanged.
 
 ### Candidate operations (not registered, not dispatchable)
 
@@ -430,8 +441,8 @@ are forward-only through a new reviewed Agent setup.
   Service owns the transaction under migration advisory lock `2031001`; Infra
   never sends SQL.
 
-Neither operation name appears in `workflowOperations`, `operationRoles`,
-`mutate.yml` or a `runtime-operation.mjs` branch. The gates live in
+None of these candidate operation names appears in `workflowOperations`,
+`operationRoles`, `mutate.yml` or a `runtime-operation.mjs` branch. The gates live in
 `scripts/lib/checkpoint-memory.mjs` with dependency-injected AWS/GitHub boundaries
 and tests that mock them; registering a manual dispatch with an explicit
 authorization input remains a later, separately reviewed change. The existing
@@ -448,14 +459,57 @@ existing meaning: the **Service global floor** (27, equal to the sealed
 `service_contract.client_version`) — it is **not** the Agent chat floor. Infra
 replays the actual chat-floor source at the immutable Agent commit
 (`src/chat/types.ts`: `CHAT_MIN_CLIENT_VERSION` and the capability declarations) to
-require chat floor 28; `/chat/health` must also carry `chat_protocol` and Agent
-schema 8. Gates refuse Client compiled 26, Agent schema 7 and Service schema 35.
+require chat floor 28; `/chat/health` must also carry `chat_protocol` and A2 Agent
+schema 9. Gates refuse Client compiled 26, Agent schema 8 and 7, and Service
+schema 35.
 `deploy-agent` requires the live Service floor to be at least 27 (health
 `minimum_client_version` >= 27 equal to the sealed contract floor) and the
-deployed `/chat/health` to carry the new protocol and schema; the credential-free
-verify job refuses an Agent whose replayed chat floor is below 28.
-`publish-client` requires the bundle's `client_version` at least 28. Nothing has
-been published, deployed or accepted, and no old #554 artifact is reused.
+deployed `/chat/health` to carry the new protocol and schema 9; the
+credential-free verify job refuses an Agent whose replayed chat floor is below 28
+and a sealed schema asset below 9/9/9. `publish-client` requires the bundle's
+`client_version` at least 28. Nothing has been published, deployed or accepted,
+and no old #554 artifact is reused.
+
+### A2 follow-up: Agent schema 8 → 9 writer-drain cutover (candidate gate)
+
+The approved A2 follow-up adds `cutover-agent-schema9`, a separate, explicitly
+authorized candidate operation requiring `AGENT_SCHEMA9_CUTOVER_AUTHORIZED=true`
+and a recorded `AGENT_SCHEMA9_MAINTENANCE_WINDOW_ID`. It is not registered in
+`workflowOperations`, `operationRoles`, `mutate.yml` or a `runtime-operation.mjs`
+branch. Its gate accepts only the 9/9/9 schema-9 asset over the exact pre-cutover
+schema-8 applied record (8 applied rows matching the candidate's first 8
+migrations, `local_journal_length` 9), and requires:
+
+- **zero pending and zero running `chat.reply_attempts`** in the pre-cutover
+  database, via the candidate `anywear_agent_schema9_drain_evidence` record
+  (`schema_version` 1, `agent_commit`, `image_digest`,
+  `applied_schema_version` 8, `applied_journal_length` 8,
+  `pending_reply_attempts` 0, `running_reply_attempts` 0, `captured_at`). Any
+  nonzero count refuses before any migration; the `agent_commit`/`image_digest`
+  must name the currently deployed old schema-8 binary;
+- **old-writer drain/quiescence**: the existing read-only quiescence gate (all
+  Agent/Runtime services scaled to 0/0/0, zero RUNNING tasks). The drain record
+  field names are a candidate contract and still require confirmation against
+  the Agent A2 implementation;
+- the candidate then runs the existing `agent-migrate` family vector exactly
+  once and requires the read-only post-state applied record to be schema 9 /
+  9 applied rows / local journal 9, every row equal to the sealed candidate
+  journal. Any schema mismatch (including schema 9 at the pre-cutover gate or
+  schema 8 after it) refuses.
+
+Ordinary `deploy-agent` refuses an existing-database schema 9 migration (applied
+journal length > 0 and below the 9-entry asset journal) automatically until the
+authorized drain cutover has run. A fresh database (no applied rows) stays
+admissible and an already schema-9 database proceeds normally.
+
+**Recorded residual (escalated).** Infra refuses old schema-8 Agent artifacts
+(sealed schema asset 9/9/9) and a schema-8 `/chat/health` response. The
+already-built schema-8 Agent binary's readiness probe only checks applied
+migration count < MINIMUM and would treat a schema-9 database with 9 applied
+migrations as ready; no approved DDL/readiness trick changes that. If the
+Infra/deploy gate and drain requirement are bypassed, an old schema-8 writer
+could still report ready. The drain/quiescence gate is the enforcement point;
+no old-binary code-enforced readiness refusal is claimed.
 
 ### Approved Beta deviation (Option A)
 

@@ -685,7 +685,7 @@ async function settleAgentService(io, { windowSeconds = DEPLOYMENT_SETTLE_SECOND
  * `minimum_client_version` is the Service global floor (>= 27, equal to the
  * sealed service_contract.client_version), NOT the Agent chat floor 28 — that
  * floor is the sealed Agent source / `/chat/capabilities` contract replayed by
- * the verify job. The health must also carry chat_protocol and schema 8.
+ * the verify job. The health must also carry chat_protocol and schema 9.
  */
 export async function readChatHealth(apiBaseUrl, expected, { fetchImpl = fetch, sleep,
   timeoutMs = CHAT_HEALTH_TIMEOUT_MS } = {}) {
@@ -717,7 +717,7 @@ export async function readChatHealth(apiBaseUrl, expected, { fetchImpl = fetch, 
         }
         // Issue #559 candidate tuple: the Service global floor >= 27 (health
         // minimum_client_version, not the Agent chat floor), chat_protocol
-        // durable-checkpoint-v1 and Agent schema 8. An old v7 response refuses.
+        // durable-checkpoint-v1 and A2 Agent schema 9. Old schema-8/v7 responses refuse.
         assertAgentChatHealth(body);
         return body;
       }
@@ -817,8 +817,21 @@ export async function deployAgent({ io, env, inputs,
   // The schema admission, then the migration. Both run under the agent verify and
   // agent migrate task roles; the gate refuses a non-prefix journal before the
   // migration is allowed to run.
-  await schemaGate({ io,
+  const boundary = await schemaGate({ io,
     release: { releaseTag: inputs.agentArtifactTag, agentCommit: inputs.agentCommit, imageDigest } });
+  // Issue #559 A2 (Agent schema 8→9): an existing database with pending Agent
+  // migrations is never migrated by ordinary deploy-agent. Old schema-8 writers
+  // must be drained and the separately authorized cutover-agent-schema9
+  // candidate gate (zero pending/running reply attempts + quiescence) must
+  // approve the migration first; a fresh database has no applied rows and stays
+  // admissible.
+  const appliedJournalLength = boundary?.applied?.journal_length;
+  const assetJournalLength = boundary?.asset?.journal_length;
+  if (boundary?.asset?.current_version === 9 && Number.isSafeInteger(appliedJournalLength)
+    && appliedJournalLength > 0 && Number.isSafeInteger(assetJournalLength)
+    && appliedJournalLength < assetJournalLength) {
+    throw new Error(`deploy-agent refuses the Agent schema ${String(boundary?.applied?.schema_version)}→9 migration automatically: old schema-8 writers must be drained and the separately authorized cutover-agent-schema9 candidate gate (zero pending/running reply attempts + quiescence) must approve the migration first; no change set was created`);
+  }
   await io.oneShot('agent-migrate', revision);
 
   // The change set. The four parameters are the release identity, the
