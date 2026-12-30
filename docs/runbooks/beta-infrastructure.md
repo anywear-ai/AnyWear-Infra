@@ -51,9 +51,9 @@ Since #415 Beta also has a fourth disposable stack, `AnyWearAgentRuntimeStack-be
 AnyWear-Agent chat service slice. Its lifetime is nested inside the Runtime stack's:
 `stop-runtime` deletes it before the Runtime stack when it exists and refuses a non-terminal one
 without deleting anything, `delete-egress` refuses while it exists, and `deploy-agent` is the only
-operation that creates it. The two-step start (`deploy-egress`, then `deploy-runtime`) does not
-recreate it; the [Beta stop and start runbook](beta-stop-start-runbook.md#the-anywear-agent-stack)
-has the `deploy-agent` dispatch.
+operation that creates it. The start is three dispatches — `deploy-egress`, then `deploy-runtime`,
+then `deploy-agent`; the [Beta stop and start runbook](beta-stop-start-runbook.md#the-anywear-agent-stack)
+has the agent dispatch.
 
 ## Step C: the release slice left this repository (historical, pre-#195)
 
