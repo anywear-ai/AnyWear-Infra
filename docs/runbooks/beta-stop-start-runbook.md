@@ -1,10 +1,10 @@
 # Beta Stop and Start
 
-Stop deletes the disposable stacks; start recreates the Egress and Runtime stacks in reverse order. Everything runs through
+Stop deletes the disposable stacks; start recreates them in reverse order: Egress, then Runtime, then the AnyWear-Agent stack. Everything runs through
 `AnyWear-Infra`'s `mutate.yml` — no console clicks, no local CDK. Starting Beta needs the
 owner's explicit go-ahead; stopping does not.
 
-This procedure is the **extended-idle** case, not Beta's normal state. Beta normally runs with `AnyWearEgressStack-beta` and `AnyWearRuntimeStack-beta` in place, and with `AnyWearAgentRuntimeStack-beta` when the AnyWear-Agent slice is deployed; stop is for a long idle period, and finishing start restores the Egress and Runtime stacks in order (egress, then runtime). A start does not recreate the agent stack — see [The AnyWear-Agent stack](#the-anywear-agent-stack) for its own dispatch.
+This procedure is the **extended-idle** case, not Beta's normal state. Beta normally runs with `AnyWearEgressStack-beta` and `AnyWearRuntimeStack-beta` in place, plus `AnyWearAgentRuntimeStack-beta` for the AnyWear-Agent slice; stop is for a long idle period, and finishing start restores all three stacks, in order (egress, then runtime, then agent). Ending the start after step 2 leaves `AnyWearAgentRuntimeStack-beta` absent: `/chat/health` answers 503 and the `full` gate fails its agent-chat suites at `The deployed agent health precondition failed`.
 
 ## Stop (~8 min)
 
@@ -26,14 +26,19 @@ stopped state keeps no idle allocation, and nothing has to be carried to the nex
 
 ## Start (order matters)
 
-Two dispatches. The runtime dispatch recreates the stack, repoints the API `CloudFront`
-distribution's origin at the load balancer it just created, and then reads `/health`.
+Three dispatches. The runtime dispatch recreates the stack, repoints the API `CloudFront`
+distribution's origin at the load balancer it just created, and then reads `/health`. The agent
+dispatch recreates `AnyWearAgentRuntimeStack-beta`; without it `/chat/health` answers 503 and the
+`full` gate fails its agent-chat suites at `The deployed agent health precondition failed`.
 
 ```sh
-# the artifact to bring Beta up on. A stopped Beta keeps no stack that records it, so name
-# it explicitly; the last green deploy-runtime run's summary prints the artifact identity it deployed.
+# the artifacts to bring Beta up on. A stopped Beta keeps no stack that records them, so name
+# them explicitly; the last green deploy-runtime / deploy-agent runs' logs print their identities.
 SERVICE_ARTIFACT_TAG="service-artifacts-<commit>"
 SERVICE_COMMIT="<commit>"
+AGENT_ARTIFACT_TAG="agent-artifacts-<agent commit>"
+AGENT_COMMIT="<agent commit>"
+AGENT_SERVICE_COMMIT="<the Service commit the sealed agent artifact was built against>"
 
 # 1. egress — allocates a fresh EIP, so Beta's outbound source address changes here
 gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main \
@@ -43,6 +48,12 @@ gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main \
 gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main \
   -f operation=deploy-runtime \
   -f service_artifact_tag="$SERVICE_ARTIFACT_TAG" -f service_commit="$SERVICE_COMMIT"
+
+# 3. agent — recreates AnyWearAgentRuntimeStack-beta after the stop; needs steps 1 and 2 green
+gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main \
+  -f operation=deploy-agent \
+  -f agent_artifact_tag="$AGENT_ARTIFACT_TAG" -f agent_commit="$AGENT_COMMIT" \
+  -f service_commit="$AGENT_SERVICE_COMMIT"
 ```
 
 **Why the runtime dispatch repoints the edge.** Issue #166 moved the distribution into the Platform
@@ -75,23 +86,11 @@ the code printed.
 
 ### The AnyWear-Agent stack
 
-`AnyWearAgentRuntimeStack-beta` is the AnyWear-Agent chat service slice (#415). It is not one of
-the two start dispatches: `stop-runtime` deletes it before the Runtime stack when it exists, and a
-start (`deploy-egress`, then `deploy-runtime`) does not recreate it. To bring it back after a
-start, run `deploy-agent` with the agent artifact identity the last green `deploy-agent` run
-deployed (its step log prints `AGENT_ARTIFACT_TAG`, `AGENT_COMMIT` and `SERVICE_COMMIT`):
-
-```sh
-AGENT_ARTIFACT_TAG="agent-artifacts-<agent commit>"
-AGENT_COMMIT="<agent commit>"
-AGENT_SERVICE_COMMIT="<the Service commit the sealed agent artifact was built against>"
-
-# after deploy-egress and deploy-runtime are green — deploy-agent reads the live Runtime stack
-gh workflow run mutate.yml -R anywear-ai/AnyWear-Infra --ref main \
-  -f operation=deploy-agent \
-  -f agent_artifact_tag="$AGENT_ARTIFACT_TAG" -f agent_commit="$AGENT_COMMIT" \
-  -f service_commit="$AGENT_SERVICE_COMMIT"
-```
+`AnyWearAgentRuntimeStack-beta` is the AnyWear-Agent chat service slice (#415). It is a separate
+sealed-artifact identity, and `deploy-agent` is the only operation that creates it: a
+`deploy-runtime` never deploys or recreates it, and `stop-runtime` deletes it before the Runtime
+stack when it exists (its `AgentTargetGroupArn` points at a Runtime-owned target group). That is
+why the start has a third dispatch; steps 1–2 alone leave the agent stack absent.
 
 `deploy-agent` is manual-only: leave `service_artifact_tag` empty and use the default
 `delivery_trigger=manual` with no `dispatched_by`. `service_commit` is the Service provenance the
@@ -99,9 +98,11 @@ sealed agent artifact was built against (`agent-image.json`'s `service_source.se
 not necessarily the live Service commit. The live pair is checked before any mutation: the
 artifact's `service_contract.api_commit` must equal the `api` gitlink the live Service commit
 pins, and its `service_contract.client_version` must not be below the live `/health` floor. The
-operation requires `AnyWearEgressStack-beta` and `AnyWearRuntimeStack-beta` terminal — the refusal
-names the order: `deploy-egress`, then `deploy-runtime`, then `deploy-agent`. Its inputs and
-refusal reasons are in the [Beta infrastructure runbook](beta-infrastructure.md#entry-points).
+artifact identity to pass is the one the last green `deploy-agent` run deployed — its step log
+prints `AGENT_ARTIFACT_TAG`, `AGENT_COMMIT` and `SERVICE_COMMIT`. The operation requires
+`AnyWearEgressStack-beta` and `AnyWearRuntimeStack-beta` terminal — the refusal names the order:
+`deploy-egress`, then `deploy-runtime`, then `deploy-agent`. Its inputs and refusal reasons are in
+the [Beta infrastructure runbook](beta-infrastructure.md#entry-points).
 
 ## Optional: the daily E2E reconcile
 
@@ -119,8 +120,9 @@ gh workflow enable  reconcile-schedule.yml -R anywear-ai/AnyWear-E2E   # after a
 | | Running | Starting, or edge unrepointed | Stopped |
 | --- | --- | --- | --- |
 | `curl -s -o /dev/null -w '%{http_code}' https://d1pfqujqt29n11.cloudfront.net/health` | 200 | 502 while a start's `deploy-runtime` runs, or after its edge repair failed | 502 |
+| `curl -s -o /dev/null -w '%{http_code}' https://d1pfqujqt29n11.cloudfront.net/chat/health` | 200 | 503 after step 2 until `deploy-agent` is green; 502 before the edge is repointed | 502 |
 | `AnyWearRuntimeStack-beta` status | `CREATE_COMPLETE` or `UPDATE_COMPLETE` | `CREATE_COMPLETE` or `UPDATE_COMPLETE`, and its `ApiLoadBalancerDnsName` differs from the distribution's origin | does not exist |
-| `AnyWearAgentRuntimeStack-beta` status | `CREATE_COMPLETE` or `UPDATE_COMPLETE` when the AnyWear-Agent slice is deployed; absent otherwise | not part of a start — `deploy-agent` creates it | does not exist |
+| `AnyWearAgentRuntimeStack-beta` status | `CREATE_COMPLETE` or `UPDATE_COMPLETE` when the AnyWear-Agent slice is deployed; absent otherwise | absent until step 3 (`deploy-agent`) is green | does not exist |
 | `aws ec2 describe-addresses --region ap-east-1` count | three | one after `deploy-egress` and before the load balancer exists | zero |
 
 A 502 alone is not `Stopped`: read the Runtime stack's existence with it. That repair needs the
@@ -142,11 +144,12 @@ expected.
 ## Three things that bite
 
 - The runtime dispatch repoints the distribution's origin itself; do not insert a
-  `deploy-platform` between the two dispatches, and do not read a 502 during the run as a
+  `deploy-platform` between the start dispatches, and do not read a 502 during the run as a
   failure of the start.
-- A start does not recreate the agent stack: after the two dispatches Beta has Egress and Runtime
-  only, and `deploy-agent` is the separate dispatch that brings `AnyWearAgentRuntimeStack-beta`
-  back (see [The AnyWear-Agent stack](#the-anywear-agent-stack)).
+- A start has three rungs: after `deploy-egress` and `deploy-runtime` Beta has Egress and Runtime
+  only. `deploy-agent` (step 3) is what brings `AnyWearAgentRuntimeStack-beta` back — until it is
+  green `/chat/health` answers 503 and the `full` gate fails at `The deployed agent health
+  precondition failed`.
 - Stop releases every address. `delete-egress` releases the Egress stack's own allocation and
   `stop-runtime` releases the load balancer's two, so a stopped Beta leaves nothing behind to
   bill, to clean up or to carry between runs, and the next start allocates a new outbound
