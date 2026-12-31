@@ -53,7 +53,7 @@ invokes them, and the entry manifest does not list them.
 | File | Consumer |
 | --- | --- |
 | `README.md` | This file: the single declaration of the entry surface, read by `test/scripts/entry-manifest.test.mjs`. |
-| `authorization-non-coverage.json` | No consumer in this repository; cited by AnyWear-Meta's `deployment_authorization_surface.md`. |
+| `authorization-non-coverage.json` | No consumer in this repository; cited by AnyWear-Meta's `deployment-authorization-surface.md`. |
 
 ## Caller kinds
 
