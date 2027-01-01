@@ -3,7 +3,8 @@ import { pathToFileURL } from 'node:url';
 const account = '650880818323';
 const region = 'ap-east-1';
 const stackName = 'AnyWearPlatformStack-beta';
-const functionNames = ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync'];
+const functionNames = ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync',
+  'beta-anywear-e2e-test-control'];
 
 async function pages(io, args, field, tokenField) {
   const rows = [];

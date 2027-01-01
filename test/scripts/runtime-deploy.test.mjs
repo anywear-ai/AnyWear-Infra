@@ -59,7 +59,7 @@ const env = (overrides = {}) => ({
 });
 const TEMPLATE = JSON.parse(readFileSync('test/fixtures/runtime-template.json', 'utf8'));
 const SYNTHESIZED = { template: TEMPLATE, raw_sha256: 'a'.repeat(64),
-  normalised_sha256: 'b15d6e6e31fde8efbea7e88e4a731a1209864cd2aeb2502bf43e7059c4b28853' };
+  normalised_sha256: '42bb524f9cdac72c4642992cdf01d2c37c5cecff20fe302fe8dffe1b14537b60' };
 const deploy = (options) => deployRuntime({ schemaGate: SCHEMA_GATE, ...options });
 const HEALTH = async () => 0;
 const BAKE = async () => gateBlock();

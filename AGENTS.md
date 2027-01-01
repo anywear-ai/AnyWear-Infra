@@ -22,11 +22,12 @@ and must not be relabeled as an Infra-produced deployment.
   verification path. `deploy-platform`, `deploy-runtime`, `restore-release` and
   `migrate` take one reviewed Service artifact identity (`service_artifact_tag` +
   `service_commit`), read the sealed artifact and its tag ref over the REST API,
-  require the release's schema declaration (`service-schema.json`) plus the two
-  Lambda bundles and runtime policy to be present, uploaded and digest-valid
+  require the release's schema declaration (`service-schema.json`) plus the three
+  Lambda bundles (including the Beta provisioning function `e2e-test-control.zip`)
+  and runtime policy to be present, uploaded and digest-valid
   while ignoring extras such as the retired legacy manifest, and prove the
   release before any credential. `deploy-platform` and `restore-release`
-  download the three stage-base files and prove each travelled byte once in the
+  download the four stage-base files and prove each travelled byte once in the
   deploy job; `deploy-runtime` downloads only `service-schema.json`, re-hashes it
   once in the deploy job, strictly validates it as a consumer, and the
   schema-boundary gate compares it with the live applied journal before any
@@ -241,7 +242,9 @@ and must not be relabeled as an Infra-produced deployment.
   `lambda:GetFunction`/`GetFunctionConfiguration`/`ListFunctions`,
   `sqs:GetQueueAttributes`/`ListQueues`, `cloudfront:ListDistributions`,
   `ssm:GetParametersByPath`), and `cloudformation:DescribeStacks` is scoped to
-  `AnyWearRuntimeStack-beta` in `ap-east-1`. The narrowed policy is source-only
+  `AnyWearRuntimeStack-beta` and (since #566) `AnyWearPlatformStack-beta` in
+  `ap-east-1`; the Platform read resolves the `E2eTestControlVersionArn` output.
+  The narrowed policy is source-only
   until an authorized `deploy-platform` applies it (execution-plan step 7, not
   executed by this change); until then the live `beta-e2e-qualification-role` stays
   wider than this source and no least-privilege claim is made. Everything the live

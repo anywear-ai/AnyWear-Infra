@@ -3,16 +3,18 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseJson, exact, integer } from './lib/json-contract.mjs';
 
-// The stage base deploys two Service-built Lambda bundles and the task runtime
-// policy. They are read from a Service release directory, never rebuilt or
-// committed here. This loader keeps the strict runtime-policy parse and bounds a
-// pre-credential gate; a bundle's byte provenance is proven once in the deploy
+// The stage base deploys three Service-built Lambda bundles (the two Cognito
+// triggers and the Beta-only provisioning function added by #566) and the task
+// runtime policy. They are read from a Service release directory, never rebuilt
+// or committed here. This loader keeps the strict runtime-policy parse and bounds
+// a pre-credential gate; a bundle's byte provenance is proven once in the deploy
 // job against the release's published digests, not by a manifest read here.
 const POLICY_KEYS = ['queueVisibilitySeconds', 'receiveVisibilitySeconds', 'dbLeaseMs', 'sqsHeartbeatMs', 'retryDelayBaseMs',
   'retryDelayMaxMs', 'outboxRetryDelayMs', 'outboxMaxAttempts', 'maxAttempts', 'maxReceives', 'terminalRedriveSeconds'];
 // The published names the stage base consumes. They are frozen constants, not
 // fields read from a Service-supplied manifest.
-export const BUNDLE_FILES = Object.freeze({ 'pre-sign-up': 'pre-sign-up.zip', 'post-confirmation': 'post-confirmation.zip' });
+export const BUNDLE_FILES = Object.freeze({ 'pre-sign-up': 'pre-sign-up.zip', 'post-confirmation': 'post-confirmation.zip',
+  'e2e-test-control': 'e2e-test-control.zip' });
 export const RUNTIME_POLICY_FILE = 'runtime-policy.json';
 
 export function loadLocalArtifactInputs(directory) {

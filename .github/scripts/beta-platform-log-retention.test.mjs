@@ -8,6 +8,7 @@ const account = '650880818323';
 const region = 'ap-east-1';
 const stackId = `arn:aws:cloudformation:${region}:${account}:stack/AnyWearPlatformStack-beta/abc123`;
 const functionNames = ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync',
+  'beta-anywear-e2e-test-control',
   'AnyWearPlatformStack-beta-CustomS3AutoDeleteObjects', 'AnyWearPlatformStack-beta-CustomVpcRestrictDefaultSG',
   'AnyWearPlatformStack-beta-LogRetentionaae0aa3c5b4d-OAtI4sIVYXol'];
 
@@ -63,7 +64,7 @@ test('updates only exact current Beta stack-owned Lambda groups and verifies rea
   const result = await enforceBetaPlatformLogRetention(io, { ref: 'refs/heads/main', enabled: 'true' });
   assert.equal(result.retention_in_days, 14);
   assert.deepEqual(result.groups.map((group) => group.function_name), functionNames);
-  assert.equal(io.calls.filter((args) => args[0] === 'logs' && args[1] === 'put-retention-policy').length, 5);
+  assert.equal(io.calls.filter((args) => args[0] === 'logs' && args[1] === 'put-retention-policy').length, 6);
 });
 
 test('fails closed for foreign or incomplete stack-owned log inventory', async () => {
@@ -98,7 +99,7 @@ test('the default gate reads ENABLE_BETA_MUTATION and still refuses an absent or
     const gate = fakeIo({ drift: 'one-day' });
     const result = await enforceBetaPlatformLogRetention(gate);
     assert.equal(result.retention_in_days, 14);
-    assert.equal(gate.calls.filter((args) => args[0] === 'logs' && args[1] === 'put-retention-policy').length, 5);
+    assert.equal(gate.calls.filter((args) => args[0] === 'logs' && args[1] === 'put-retention-policy').length, 6);
   } finally {
     if (saved.ref === undefined) delete process.env.GITHUB_REF; else process.env.GITHUB_REF = saved.ref;
     if (saved.enabled === undefined) delete process.env.ENABLE_BETA_MUTATION; else process.env.ENABLE_BETA_MUTATION = saved.enabled;

@@ -38,7 +38,7 @@ const env = (overrides = {}) => ({
   ...overrides,
 });
 
-// Lay down exactly the three stage-base bytes plus a valid runtime policy. The
+// Lay down exactly the four stage-base bytes plus a valid runtime policy. The
 // published digest set is computed from the files, the way the verify job's
 // `release_assets` output would be.
 async function travelled() {
@@ -46,6 +46,7 @@ async function travelled() {
   await mkdir(selected, { recursive: true });
   await copyFile(path.join(root, 'test', 'fixtures', 'placeholder.zip'), path.join(selected, 'pre-sign-up.zip'));
   await copyFile(path.join(root, 'test', 'fixtures', 'placeholder.zip'), path.join(selected, 'post-confirmation.zip'));
+  await copyFile(path.join(root, 'test', 'fixtures', 'placeholder.zip'), path.join(selected, 'e2e-test-control.zip'));
   await copyFile(path.join(root, 'test', 'fixtures', 'runtime-policy.json'), path.join(selected, 'runtime-policy.json'));
   const assets = {};
   for (const name of STAGE_BASE_ASSETS) {
@@ -108,6 +109,8 @@ test('a missing, malformed or different digest set fails closed', async () => {
     ['not JSON', 'not-json', /not valid JSON/],
     ['not a map', '[]', /not an asset map/],
     ['one asset missing', JSON.stringify({ ...assets, 'pre-sign-up.zip': undefined }), /Invalid travelled release assets fields/],
+    ['the provisioning bundle missing', JSON.stringify({ ...assets, 'e2e-test-control.zip': undefined }),
+      /Invalid travelled release assets fields/],
     ['an extra asset', JSON.stringify({ ...assets, 'service-schema.json': `sha256:${'d'.repeat(64)}` }), /Invalid travelled release assets fields/],
     ['a malformed digest', JSON.stringify({ ...assets, 'runtime-policy.json': 'sha256:abc' }), /Invalid travelled release asset runtime-policy\.json/],
   ];

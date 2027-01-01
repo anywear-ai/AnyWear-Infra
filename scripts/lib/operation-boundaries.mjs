@@ -520,7 +520,8 @@ export function sessionPolicy(kind, env, purpose = 'operation', resources = unde
           { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } }));
     }
     if (purpose === 'operation' && changedStackNames(env.INFRA_OPERATION).includes('AnyWearPlatformStack-beta')) {
-      statements.push(statement('logs:PutRetentionPolicy', ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync', 'AnyWearPlatformStack-beta-*']
+      statements.push(statement('logs:PutRetentionPolicy', ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync',
+        'beta-anywear-e2e-test-control', 'AnyWearPlatformStack-beta-*']
         .map(name => arn('logs', `log-group:/aws/lambda/${name}:*`))));
     }
   } else if (kind === 'client-publish') {

@@ -366,7 +366,6 @@
        ],
        "Effect": "Allow",
        "Resource": [
-        "arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/cleanup_machine_auth-??????",
         {
          "Ref": "SsmParameterValueanywearbetadatabasesecretarnC96584B6F00A464EAD1953AFF4B05118Parameter"
         }
@@ -487,7 +486,6 @@
        ],
        "Effect": "Allow",
        "Resource": [
-        "arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/cleanup_machine_auth-??????",
         "arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/qweather_api_key-??????"
        ]
       }
@@ -881,12 +879,8 @@
       ],
       "Secrets": [
        {
-        "Name": "QWEATHER_API_KEY",
+       "Name": "QWEATHER_API_KEY",
         "ValueFrom": "arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/qweather_api_key"
-       },
-       {
-        "Name": "CLEANUP_MACHINE_AUTH_SECRET",
-        "ValueFrom": "arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/cleanup_machine_auth"
        }
       ]
      }

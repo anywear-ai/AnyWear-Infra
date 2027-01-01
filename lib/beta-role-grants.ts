@@ -9,6 +9,10 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
   platform: PlatformStack;
   preSignUpLambda: lambda.Function;
   syncLambda: lambda.Function;
+  // Issue #566: the published version of the Beta-only provisioning function.
+  // The E2E qualification role may invoke exactly that version, never the
+  // unqualified function or `$LATEST`.
+  testControlVersion: lambda.IVersion;
 }): void {
   const p = props.platform;
   if (!p.cluster || !p.migrationTaskRole || !p.verificationTaskRole || !p.oneShotExecutionRole || !p.lifecycleTaskRole
@@ -16,7 +20,9 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
     // Issue #415: the agent's persistent Platform identity. The grants below read
     // these three; an absent one must fail here rather than silently drop a grant.
     || !p.agentRepository || !p.agentBootstrapTaskRole || !p.agentVerifyTaskRole
-    || !p.agentMigrateTaskRole || !p.agentExecutionRole) throw new Error('Dedicated Beta roles require the existing Beta platform');
+    || !p.agentMigrateTaskRole || !p.agentExecutionRole || !props.testControlVersion) {
+    throw new Error('Dedicated Beta roles require the existing Beta platform');
+  }
   const role = (id: string, name: string) => iam.Role.fromRoleName(stack, id, `beta-${name}-role`, {
     defaultPolicyName: 'DedicatedPolicy',
   });
@@ -168,14 +174,16 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
   // Those seven discovery families served `infra-observation.mjs`'s full
   // resource-hash snapshot, which AnyWear-E2E removes in the same issue; the one
   // surviving CloudFormation reader is `cleanup-capability.mjs`, which reads the
-  // Runtime stack's outputs to resolve the cleanup capability version ARN. The
-  // grant is therefore `DescribeStacks` on the one Runtime stack in the application
-  // region — not the `AnyWear*` prefix in two regions — and the deleted families are
-  // `GetTemplate`/`ListStackResources`, `ListStacks`,
-  // `lambda:GetFunction`/`GetFunctionConfiguration`, `ListFunctions`,
+  // Runtime stack's outputs to resolve the cleanup capability version ARN. Issue
+  // #566 adds the Platform stack read so the gate can resolve the
+  // `E2eTestControlVersionArn` output and refuse a missing or malformed version
+  // before invoking it. The grant is therefore `DescribeStacks` on those two
+  // stacks in the application region — not the `AnyWear*` prefix in two regions
+  // — and the deleted families are `GetTemplate`/`ListStackResources`,
+  // `ListStacks`, `lambda:GetFunction`/`GetFunctionConfiguration`, `ListFunctions`,
   // `sqs:GetQueueAttributes` on `beta-anywear-*`, `ListQueues`,
-  // `cloudfront:ListDistributions` and `ssm:GetParametersByPath`. Everything the live
-  // gate still reads stays below: the named and stage-contract SSM reads, the
+  // `cloudfront:ListDistributions` and `ssm:GetParametersByPath`. Everything the
+  // live gate still reads stays below: the named and stage-contract SSM reads, the
   // ECS/ECR runtime reads, Cognito administration, the wardrobe object read, the
   // api/worker log reads, the auto-tagging dead-letter read, CloudTrail, the
   // `artifact-verify` one-shot and the autoscaling read.
@@ -184,7 +192,12 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
   // applies it (execution-plan step 7 of #358, not executed by this change). Until
   // then the live `beta-e2e-qualification-role` stays wider than this source, so no
   // least-privilege claim is made here.
-  describeStacks(e2e, [arn('cloudformation', 'stack', 'AnyWearRuntimeStack-beta/*')]);
+  describeStacks(e2e, platformAndRuntime);
+  // Issue #566: the E2E gate invokes the currently qualified published version
+  // ARN of the Beta provisioning function with SigV4. The grant is the version's
+  // exact ARN only: no unqualified function invoke, no `$LATEST` wildcard and no
+  // other Lambda action.
+  props.testControlVersion.grantInvoke(e2e);
   getParameters(e2e, [...publicParameters, ...admissionNames, 'infra_selection', 'infra_deployment']);
   describeRuntime(e2e);
   // Issue #418: the gate's recovery scene stops the agent task while a live run
@@ -340,7 +353,8 @@ export function grantBetaDedicatedRoles(stack: cdk.Stack, props: {
     actions: ['application-autoscaling:DescribeScalableTargets'],
     resources: [arn('application-autoscaling', 'scalable-target', '*')], conditions: regional,
   }));
-  const ownedFunctionNames = ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync', 'AnyWearPlatformStack-beta-*'];
+  const ownedFunctionNames = ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync',
+    'beta-anywear-e2e-test-control', 'AnyWearPlatformStack-beta-*'];
   runtime.addToPrincipalPolicy(new iam.PolicyStatement({ actions: ['logs:DescribeLogGroups'], resources: ['*'], conditions: regional }));
   runtime.addToPrincipalPolicy(new iam.PolicyStatement({ actions: ['lambda:GetFunction'],
     resources: ownedFunctionNames.map(name => `arn:aws:lambda:${stack.region}:${stack.account}:function:${name}`), conditions: regional }));

@@ -1,7 +1,7 @@
 import * as cdk from 'aws-cdk-lib';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import { Template } from 'aws-cdk-lib/assertions';
 import { BillingStack } from '../lib/billing-stack';
@@ -19,6 +19,7 @@ const artifactInputs: ArtifactInputs = {
   lambdas: {
     'pre-sign-up': { path: path.resolve(__dirname, 'fixtures/placeholder.zip') },
     'post-confirmation': { path: path.resolve(__dirname, 'fixtures/placeholder.zip') },
+    'e2e-test-control': { path: path.resolve(__dirname, 'fixtures/placeholder.zip') },
   },
   runtimePolicy: runtimePolicies,
 };
@@ -111,6 +112,11 @@ function policyValueUpperBound(value: any, template: Record<string, any>): any {
     if (resource?.Type === 'AWS::SSM::Parameter') return resource.Properties.Name;
     // Deliberately over-budget the generated CloudFront distribution ID.
     if (resource?.Type === 'AWS::CloudFront::Distribution') return 'X'.repeat(256);
+    // A Lambda Version Ref is the qualified function ARN; the version number is
+    // at most 10 digits and the function name is bounded to 64 characters.
+    if (resource?.Type === 'AWS::Lambda::Version') {
+      return `arn:aws:lambda:ap-east-1:650880818323:function:${'X'.repeat(64)}:${'X'.repeat(10)}`;
+    }
     throw new Error(`Unbounded policy Ref: ${value.Ref}`);
   }
   if (value['Fn::GetAtt']) {
@@ -124,6 +130,10 @@ function policyValueUpperBound(value: any, template: Record<string, any>): any {
       case 'AWS::ECS::Cluster': return `arn:aws:ecs:ap-east-1:650880818323:cluster/${properties.ClusterName}`;
       case 'AWS::IAM::Role': return `arn:aws:iam::650880818323:role/${properties.RoleName}`;
       case 'AWS::Lambda::Function': return `arn:aws:lambda:ap-east-1:650880818323:function:${properties.FunctionName}`;
+      // A Lambda Version Ref is the qualified function ARN; the version number
+      // is at most 10 digits and the function name is bounded to 64 characters.
+      case 'AWS::Lambda::Version':
+        return `arn:aws:lambda:ap-east-1:650880818323:function:${'X'.repeat(64)}:${'X'.repeat(10)}`;
       case 'AWS::SQS::Queue': return `arn:aws:sqs:ap-east-1:650880818323:${properties.QueueName}`;
       // Cognito UserPoolId has a maximum length of 55.
       case 'AWS::Cognito::UserPool': return `arn:aws:cognito-idp:ap-east-1:650880818323:userpool/${'X'.repeat(55)}`;
@@ -139,7 +149,9 @@ describe('Platform safety controls', () => {
     // Includes the Beta-only scoped AdminInitiateAuth grant. #213 removed the
     // admission mode parameter, so the Beta hash was re-recorded from the new
     // source: exactly one SSM admission ARN (the tester allowlist) remains.
-    ['beta', 'ea0988605fea9f6f1cafcd533a2b7b5f93b88485a2dde860516d08fd705ba397'],
+    // Issue #566 added `beta-anywear-e2e-test-control` to the Beta Lambda
+    // retention inventory (lambda:GetFunction and logs:PutRetentionPolicy).
+    ['beta', '8c271399c709866ce58732b9e8d4531dcd823518443955f984e7e04bb1e3e726'],
     ['prod', '12feb7f5939fc6e88051f7b16871a679f6d47f6e5eb73c8fb54b44307d0d528b'],
   ] as const)('preserves pre-quota-repair effective pipeline grants for %s', (stage, baselineHash) => {
     const app = new cdk.App({ context: cdkConfig.context });
@@ -217,7 +229,8 @@ describe('Platform safety controls', () => {
   });
 
   it('covers exact Beta retention inventory without expanding other stages or existing grants', () => {
-    const ownedNames = ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync', 'AnyWearPlatformStack-beta-*'];
+    const ownedNames = ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync',
+      'beta-anywear-e2e-test-control', 'AnyWearPlatformStack-beta-*'];
     {
       const app = new cdk.App();
       const stack = new PlatformStack(app, 'AnyWearPlatformStack-beta', {
@@ -740,7 +753,9 @@ describe('Platform safety controls', () => {
       return logGroup![1];
     });
 
-    expect(betaApplicationFunctions).toHaveLength(2);
+    // Issue #566 adds the Beta-only provisioning function to the two Cognito
+    // triggers; every Beta application function keeps the same 14-day retention.
+    expect(betaApplicationFunctions).toHaveLength(3);
     expect(betaLambdaLogGroups).toHaveLength(betaApplicationFunctions.length);
     expect(betaLambdaLogGroups.every((logGroup) => logGroup.Properties.RetentionInDays === 14)).toBe(true);
 
@@ -1372,13 +1387,16 @@ describe('Explicit infrastructure identity cutover', () => {
       'cloudfront:ListDistributions', 'ssm:GetParametersByPath']) {
       expect(actionsFor(template, 'e2e-qualification')).not.toContain(deleted);
     }
-    // The one surviving CloudFormation read: DescribeStacks on the Runtime stack
-    // only, in the application region, with no condition block.
+    // The surviving CloudFormation reads: DescribeStacks on the Runtime stack
+    // (cleanup capability output) and, since issue #566, the Platform stack's
+    // `E2eTestControlVersionArn` output. Both are in the application region, with
+    // no condition block.
     const stackReads = forAction('cloudformation:DescribeStacks');
     expect(stackReads).toHaveLength(1);
     expect([stackReads[0].Action].flat()).toEqual(['cloudformation:DescribeStacks']);
     expect([stackReads[0].Resource].flat().map(resolvePolicyArn))
-      .toEqual(['arn:aws:cloudformation:ap-east-1:650880818323:stack/AnyWearRuntimeStack-beta/*']);
+      .toEqual(['arn:aws:cloudformation:ap-east-1:650880818323:stack/AnyWearPlatformStack-beta/*',
+        'arn:aws:cloudformation:ap-east-1:650880818323:stack/AnyWearRuntimeStack-beta/*']);
     expect(stackReads[0].Condition).toBeUndefined();
     // The surviving read surface is read-only on every statement.
     for (const forbidden of ['ssm:PutParameter', 'ssm:DeleteParameter', 'ssm:DeleteParameters',
@@ -1426,19 +1444,21 @@ describe('Explicit infrastructure identity cutover', () => {
       'Fn::Join': ['', [{ 'Fn::GetAtt': [bucketId, 'Arn'] }, `/${prefix}`]],
     });
     // Issue #217: the versioned cleanup operation's `cleanupTesterRecords` deletes
-    // each captured user's objects under the four cleaned prefixes and lists only
+    // each captured user's objects under the cleaned prefixes and lists only
     // those prefixes. Issue #311 adds the VTO result objects under
     // `outfit-generations/<sub>/` and the VTO staging objects under
-    // `task-attempts/vto/<vto_id>/`. The statements stay split: delete on the
+    // `task-attempts/vto/<vto_id>/`. Issue #566 adds the exact-subject
+    // `chat-attachments/<sub>/` prefix. The statements stay split: delete on the
     // object ARNs, list on the bucket ARN under the `s3:prefix` condition.
     const s3Statements = statements.filter((statement: any) => JSON.stringify(statement.Action).includes('"s3:'));
     expect(s3Statements).toEqual([
       { Action: 's3:DeleteObject', Effect: 'Allow',
         Resource: [objectArn('wearable-items/*'), objectArn('base-photos/*'),
-          objectArn('outfit-generations/*'), objectArn('task-attempts/vto/*')] },
+          objectArn('outfit-generations/*'), objectArn('task-attempts/vto/*'),
+          objectArn('chat-attachments/*')] },
       { Action: 's3:ListBucket', Effect: 'Allow', Resource: { 'Fn::GetAtt': [bucketId, 'Arn'] },
         Condition: { StringLike: { 's3:prefix': ['wearable-items/*', 'base-photos/*',
-          'outfit-generations/*', 'task-attempts/vto/*'] } } },
+          'outfit-generations/*', 'task-attempts/vto/*', 'chat-attachments/*'] } } },
     ]);
     // The pre-#217 grants are retained ahead of the two S3 statements: the
     // database-secret read and the three-dead-letter-queue statement.
@@ -1464,6 +1484,11 @@ describe('Explicit infrastructure identity cutover', () => {
     expect(JSON.stringify(phasedPolicies[0])).not.toContain('cognito-idp:');
     expect(JSON.stringify(phasedPolicies[0])).not.toContain('cognito:');
     expect(JSON.stringify(phasedPolicies[0])).not.toContain('ssm:');
+    // The exact chat-attachments prefix is a cleanup-job object scope only: the
+    // retained wardrobe bucket keeps only the two existing lifecycle rules and
+    // gains no shared-prefix expiry rule.
+    expect(JSON.stringify(template.Resources[bucketId!].Properties.LifecycleConfiguration ?? {}))
+      .not.toContain('chat-attachments');
   });
 
   // Issue #321: the `rearm-object-deletion` one-shot runs on the existing lifecycle
@@ -1618,6 +1643,224 @@ describe('Explicit infrastructure identity cutover', () => {
       expect(originalPolicy.rules).toHaveLength(1);
       expect(originalPolicy.rules[0].selection).toEqual({ tagStatus: 'any',
         countType: 'imageCountMoreThan', countNumber: stage === 'beta' ? 30 : 100 });
+    }
+  });
+});
+
+describe('Issue #566 Beta E2E provisioning function and cleanup S3 extension', () => {
+  const env = { account: '650880818323', region: 'ap-east-1' };
+  const betaTemplate = (): Record<string, any> => {
+    const app = new cdk.App({ context: cdkConfig.context });
+    return Template.fromStack(new PlatformStack(app, 'AnyWearPlatformStack-beta', {
+      stage: 'beta', env, artifactInputs,
+    })).toJSON();
+  };
+  const functionEntry = (template: Record<string, any>): [string, any] => {
+    const entries = (Object.entries(template.Resources) as [string, any][])
+      .filter(([, resource]) => resource.Type === 'AWS::Lambda::Function'
+        && resource.Properties.FunctionName === 'beta-anywear-e2e-test-control');
+    expect(entries).toHaveLength(1);
+    return entries[0];
+  };
+  const roleStatements = (template: Record<string, any>, roleId: string): any[] => (
+    Object.values(template.Resources) as any[]
+  )
+    .filter((resource) => ['AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy'].includes(resource.Type))
+    .filter((policy) => (policy.Properties.Roles ?? []).some((role: any) => role?.Ref === roleId))
+    .flatMap((policy) => policy.Properties.PolicyDocument.Statement);
+  const renderArn = (value: any): any => {
+    if (Array.isArray(value)) return value.map(renderArn);
+    if (value?.['Fn::Join']) {
+      const [separator, parts] = value['Fn::Join'];
+      return parts.map((part: any) => renderArn(part)).join(separator);
+    }
+    if (value?.Ref === 'AWS::Partition') return 'aws';
+    if (value?.Ref === 'AWS::Region') return 'ap-east-1';
+    if (value?.Ref === 'AWS::AccountId') return '650880818323';
+    return value;
+  };
+
+  it('adds exactly one Beta-only provisioning function with the reviewed environment, VPC/DB wiring, logs and version output', () => {
+    const template = betaTemplate();
+    const [functionId, fn] = functionEntry(template);
+    expect(fn.Properties.Runtime).toBe('nodejs24.x');
+    expect(fn.Properties.Handler).toBe('index.handler');
+    expect(fn.Properties.Timeout).toBe(30);
+    expect(fn.Properties.Code).toEqual(expect.objectContaining({
+      S3Bucket: expect.any(String), S3Key: expect.stringMatching(/\.zip$/),
+    }));
+    // The function runs in the existing Beta isolated tiers with the VPC-managed
+    // execution role; no new network path or public address is created.
+    expect(fn.Properties.VpcConfig.SubnetIds).toHaveLength(4);
+    for (const subnet of fn.Properties.VpcConfig.SubnetIds) {
+      expect(subnet.Ref).toMatch(/^AnyWearVpc(?:Private|Isolated)Subnet[12]Subnet/);
+    }
+    expect(fn.Properties.VpcConfig.SecurityGroupIds).toHaveLength(1);
+    const variables = fn.Properties.Environment.Variables;
+    expect(Object.keys(variables).sort()).toEqual([
+      'COGNITO_USER_POOL_ID', 'DB_HOST', 'DB_NAME', 'DB_PORT', 'DB_SECRET_ARN', 'STAGE',
+    ]);
+    expect(variables.STAGE).toBe('beta');
+    expect(variables.DB_NAME).toBe('anywear');
+    expect(variables.COGNITO_USER_POOL_ID).toEqual({ Ref: expect.stringMatching(/^AnyWearUserPool/) });
+    expect(variables.DB_SECRET_ARN).toEqual({ Ref: expect.stringMatching(/^AnyWearDatabaseSecretAttachment/) });
+    expect(variables.DB_HOST).toEqual({ 'Fn::GetAtt': [expect.stringMatching(/^AnyWearDatabase/), 'Endpoint.Address'] });
+    expect(variables.DB_PORT).toEqual({ 'Fn::GetAtt': [expect.stringMatching(/^AnyWearDatabase/), 'Endpoint.Port'] });
+    // The database security group admits only the function's own security group on
+    // the Aurora port.
+    const lambdaSecurityGroup = fn.Properties.VpcConfig.SecurityGroupIds[0]['Fn::GetAtt'][0];
+    const databaseIngress = (Object.entries(template.Resources) as [string, any][])
+      .filter(([, resource]) => resource.Type === 'AWS::EC2::SecurityGroupIngress')
+      .filter(([, resource]) => resource.Properties.Description === 'E2E test control to PostgreSQL');
+    expect(databaseIngress).toHaveLength(1);
+    expect(databaseIngress[0][1].Properties).toEqual(expect.objectContaining({
+      FromPort: 5432, ToPort: 5432, IpProtocol: 'tcp',
+      SourceSecurityGroupId: { 'Fn::GetAtt': [lambdaSecurityGroup, 'GroupId'] },
+      GroupId: { 'Fn::GetAtt': [expect.stringMatching(/^AnyWearDatabaseSecurityGroup/), 'GroupId'] },
+    }));
+    // The Beta retention helper gives the CDK-managed log group the reviewed
+    // two-week retention.
+    const logGroup = (Object.entries(template.Resources) as [string, any][])
+      .find(([, resource]) => resource.Type === 'AWS::Logs::LogGroup'
+        && JSON.stringify(resource.Properties.LogGroupName).includes(`"Ref":"${functionId}"`));
+    expect(logGroup).toBeDefined();
+    expect(logGroup![1].Properties.RetentionInDays).toBe(14);
+    expect(logGroup![1].Properties.LogGroupName).toEqual({ 'Fn::Join': ['', ['/aws/lambda/', { Ref: functionId }]] });
+    // One immutable version is published by the stack; the output and the grant
+    // name that version's ARN, never the unqualified function or `$LATEST`.
+    const versions = (Object.entries(template.Resources) as [string, any][])
+      .filter(([, resource]) => resource.Type === 'AWS::Lambda::Version');
+    expect(versions).toHaveLength(1);
+    const [versionId, version] = versions[0];
+    expect(version.Properties.FunctionName).toEqual({ Ref: functionId });
+    expect(template.Outputs.E2eTestControlVersionArn).toEqual({ Value: { Ref: versionId } });
+    expect(JSON.stringify(template.Outputs.E2eTestControlVersionArn)).not.toContain('$LATEST');
+    expect(versionId).toMatch(/^E2eTestControlLambdaCurrentVersion[A-F0-9]{8}[a-f0-9]{32}$/);
+  });
+
+  it('publishes a new immutable version when the provisioning bundle changes', () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'anywear-test-control-bundle-'));
+    try {
+      const first = path.join(directory, 'first.zip');
+      const second = path.join(directory, 'second.zip');
+      writeFileSync(first, 'first provisioning bundle');
+      writeFileSync(second, 'second provisioning bundle');
+      const synthesizeWithBundle = (bundle: string): Record<string, any> => {
+        const app = new cdk.App();
+        return Template.fromStack(new PlatformStack(app, 'AnyWearPlatformStack-beta', {
+          stage: 'beta', env,
+          artifactInputs: {
+            ...artifactInputs,
+            lambdas: { ...artifactInputs.lambdas, 'e2e-test-control': { path: bundle } },
+          },
+        })).toJSON();
+      };
+      const firstTemplate = synthesizeWithBundle(first);
+      const secondTemplate = synthesizeWithBundle(second);
+      const versionId = (template: Record<string, any>): string => {
+        const versions = (Object.entries(template.Resources) as [string, any][])
+          .filter(([, resource]) => resource.Type === 'AWS::Lambda::Version');
+        expect(versions).toHaveLength(1);
+        return versions[0][0];
+      };
+      expect(versionId(firstTemplate)).not.toBe(versionId(secondTemplate));
+      for (const template of [firstTemplate, secondTemplate]) {
+        expect(hasFunctionNamed(template, 'beta-anywear-e2e-test-control')).toBe(true);
+        expect(template.Outputs.E2eTestControlVersionArn.Value)
+          .toEqual({ Ref: versionId(template) });
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  it('scopes the provisioning role to the database-secret read, VPC/log basics and read-only AdminGetUser', () => {
+    const template = betaTemplate();
+    const [, fn] = functionEntry(template);
+    const roleId = fn.Properties.Role['Fn::GetAtt'][0];
+    const role = template.Resources[roleId];
+    expect(role.Properties.ManagedPolicyArns).toEqual(expect.arrayContaining([
+      { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, ':iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']] },
+      { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, ':iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole']] },
+    ]));
+    const statements = roleStatements(template, roleId);
+    const actions = [...new Set(statements.flatMap((statement) => [statement.Action].flat()))].sort();
+    expect(actions).toEqual([
+      'cognito-idp:AdminGetUser', 'secretsmanager:DescribeSecret', 'secretsmanager:GetSecretValue',
+    ]);
+    expect(statements.every((statement) => statement.Effect === 'Allow')).toBe(true);
+    expect(statements.every((statement) => !JSON.stringify(statement.Resource ?? '').includes('*'))).toBe(true);
+    expect(JSON.stringify(statements)).not.toMatch(
+      /s3:|cognito-idp:(?!AdminGetUser)|ListUsers|lambda:|execute-api|dynamodb|states:|sqs:|ssm:|logs:/,
+    );
+    const [userPoolId] = (Object.entries(template.Resources) as [string, any][])
+      .find(([, resource]) => resource.Type === 'AWS::Cognito::UserPool')!;
+    const cognito = statements.filter((statement) => [statement.Action].flat().includes('cognito-idp:AdminGetUser'));
+    expect(cognito).toHaveLength(1);
+    expect([cognito[0].Resource].flat()).toEqual([{ 'Fn::GetAtt': [userPoolId, 'Arn'] }]);
+    // This provisioning function has no web address, resource policy or new store.
+    for (const type of ['AWS::Lambda::Url', 'AWS::ApiGateway::RestApi', 'AWS::DynamoDB::Table']) {
+      expect((Object.values(template.Resources) as any[]).some((resource) => resource.Type === type)).toBe(false);
+    }
+    const [functionId] = functionEntry(template);
+    expect((Object.values(template.Resources) as any[])
+      .filter((resource) => resource.Type === 'AWS::Lambda::Permission')
+      .some((resource) => JSON.stringify(resource.Properties.FunctionName).includes(functionId))).toBe(false);
+  });
+
+  it('lets the E2E qualification role read the Platform output and invoke only the published version', () => {
+    const template = betaTemplate();
+    const versions = (Object.entries(template.Resources) as [string, any][])
+      .filter(([, resource]) => resource.Type === 'AWS::Lambda::Version');
+    expect(versions).toHaveLength(1);
+    const [versionId] = versions[0];
+    const statements = (Object.values(template.Resources) as any[])
+      .filter((resource) => ['AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy'].includes(resource.Type))
+      .filter((policy) => (policy.Properties.Roles ?? []).some((role: any) => role === 'beta-e2e-qualification-role'))
+      .flatMap((policy) => policy.Properties.PolicyDocument.Statement);
+    const describe = statements.filter((statement) => [statement.Action].flat().includes('cloudformation:DescribeStacks'));
+    expect(describe).toHaveLength(1);
+    expect([describe[0].Resource].flat().map(renderArn).sort()).toEqual([
+      'arn:aws:cloudformation:ap-east-1:650880818323:stack/AnyWearPlatformStack-beta/*',
+      'arn:aws:cloudformation:ap-east-1:650880818323:stack/AnyWearRuntimeStack-beta/*',
+    ]);
+    const invoke = statements.filter((statement) => [statement.Action].flat().includes('lambda:InvokeFunction'));
+    expect(invoke).toHaveLength(1);
+    expect([invoke[0].Action].flat()).toEqual(['lambda:InvokeFunction']);
+    expect(invoke[0].Resource).toEqual({ Ref: versionId });
+    expect(JSON.stringify(invoke[0])).not.toContain('$LATEST');
+    expect(JSON.stringify(invoke[0].Resource)).not.toContain('*');
+    // Only the E2E qualification principal may invoke the provisioning function,
+    // and no other Lambda action rides on the grant.
+    const invokers = (Object.values(template.Resources) as any[])
+      .filter((resource) => ['AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy'].includes(resource.Type)
+        && JSON.stringify(resource.Properties.PolicyDocument).includes('lambda:InvokeFunction'))
+      .flatMap((resource) => [resource.Properties.Roles].flat()
+        .map((role: any) => typeof role === 'string' ? role : template.Resources[role.Ref]?.Properties?.RoleName));
+    expect([...new Set(invokers)]).toEqual(['beta-e2e-qualification-role']);
+    const actions = [...new Set(statements.flatMap((statement) => [statement.Action].flat()))];
+    expect(actions).toEqual(expect.arrayContaining([
+      'cognito-idp:AdminCreateUser', 'cognito-idp:AdminDeleteUser', 'cognito-idp:AdminGetUser',
+      's3:GetObject', 'cloudtrail:LookupEvents', 'ecs:StopTask',
+    ]));
+    // No broad Lambda administration or invoke family is added anywhere.
+    expect(JSON.stringify(template)).not.toMatch(/lambda:(?:Invoke\*|InvokeFunctionUrl|UpdateFunctionCode|CreateFunction|DeleteFunction|\*)/);
+  });
+
+  it('creates no provisioning function, version or machine-auth secret outside the reviewed Beta shape', () => {
+    for (const stage of ['dev', 'prod']) {
+      const template = synthesizePlatform(stage);
+      expect(hasFunctionNamed(template, 'beta-anywear-e2e-test-control')).toBe(false);
+      expect(template.Outputs.E2eTestControlVersionArn).toBeUndefined();
+      expect((Object.values(template.Resources) as any[])
+        .some((resource) => resource.Type === 'AWS::Lambda::Version')).toBe(false);
+      expect(JSON.stringify(template)).not.toContain('e2e-test-control');
+    }
+    for (const stage of ['dev', 'beta', 'prod']) {
+      const template = synthesizePlatform(stage);
+      expect(JSON.stringify(template)).not.toContain('cleanup_machine_auth');
+      expect(JSON.stringify(template)).not.toContain('CLEANUP_MACHINE_AUTH_SECRET');
+      expect(JSON.stringify(template)).not.toContain('CleanupMachineAuthSecret');
     }
   });
 });

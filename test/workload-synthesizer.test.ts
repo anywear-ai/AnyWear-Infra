@@ -528,3 +528,22 @@ test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
     expect(manifest.missing ?? []).toEqual([]);
   },
 );
+
+// Issue #566: the E2E machine-auth proof is gone from the product runtime. No
+// task definition injects a cleanup signing secret and no generated policy still
+// reads `/anywear/beta/cleanup_machine_auth`; the provisioning function keeps only
+// its versioned IAM invocation path.
+test.each(VARIANTS.map((variant) => [variant.name, variant] as const))(
+  '%s carries no static cleanup machine-auth secret or injection',
+  (name, variant) => {
+    const { template } = synthesize(variant);
+    expect(JSON.stringify(template)).not.toContain('cleanup_machine_auth');
+    expect(JSON.stringify(template)).not.toContain('CLEANUP_MACHINE_AUTH_SECRET');
+    const secrets = (Object.values(template.Resources) as any[])
+      .filter((resource) => resource.Type === 'AWS::ECS::TaskDefinition')
+      .flatMap((resource) => resource.Properties.ContainerDefinitions
+        .flatMap((container: any) => container.Secrets ?? []));
+    expect(secrets.map((secret: any) => secret.Name)).not.toContain('CLEANUP_MACHINE_AUTH_SECRET');
+    expect(secrets.every((secret: any) => !JSON.stringify(secret).includes('cleanup_machine_auth'))).toBe(true);
+  },
+);

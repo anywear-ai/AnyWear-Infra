@@ -213,7 +213,7 @@ credential) → `verify` (**the only job that reads a published peer artifact**:
 read-only App token only when the operation takes a Service release, and a
 separate read-only `AnyWear-Client` token only for `publish-client`,
 `contents: read`, no environment and no OIDC; it reads the release and tag ref
-over the REST API, downloads the operation's consumed set — three stage-base
+ over the REST API, downloads the operation's consumed set — four stage-base
 files, or only `service-schema.json` for `deploy-runtime` and `migrate` —
 publishes those bytes as `service-release-bytes-<run_id>-<run_attempt>` and
 publishes the digests as its `release_assets` output; for `publish-client` it
@@ -379,9 +379,9 @@ correctness observation, not a latency guarantee.
 The stage base's Service-built Lambda assets come from a reviewed Service artifact
 identity: `deploy-platform`/`restore-release` take `service_artifact_tag` and
 `service_commit`, read the sealed artifact and its tag ref over the REST API,
-require the two Lambda bundles and the runtime policy to be present, uploaded and
+require the three Lambda bundles and the runtime policy to be present, uploaded and
 digest-valid (extras such as the retired legacy manifest are ignored), download
-only those three, and re-hash each travelled byte once in the deploy job before
+only those four, and re-hash each travelled byte once in the deploy job before
 any credential. `deploy-runtime` and `migrate` take the same identity but download
 only the release's `service-schema.json`: `deploy-runtime` re-hashes it once and
 strictly validates it before credentials, then compares it with the live applied
