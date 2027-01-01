@@ -810,13 +810,17 @@ export class PlatformStack extends cdk.Stack {
       // row. The VPC/secret/Aurora wiring is the same persistent pattern as the
       // post-confirmation trigger; its role gets only the narrow read grants
       // below, with no S3, cleanup or Cognito mutation authority.
+      // The Beta Private tier is the one the Egress stack NAT-routes while the
+      // environment runs; the Isolated tier has no NAT route and no Cognito or
+      // Secrets Manager endpoints, so the handler's AdminGetUser and secret read
+      // must stay in the Private group only.
       const testControlFunction = new lambdaNodejs.NodejsFunction(this, 'E2eTestControlLambda', {
         functionName: 'beta-anywear-e2e-test-control',
         runtime: lambda.Runtime.NODEJS_24_X,
         code: lambda.Code.fromAsset(props.artifactInputs.lambdas['e2e-test-control'].path),
         handler: 'index.handler',
         vpc: this.vpc,
-        vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
+        vpcSubnets: { subnetGroupName: 'Private' },
         environment: {
           STAGE: 'beta',
           COGNITO_USER_POOL_ID: this.userPool.userPoolId,

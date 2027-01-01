@@ -1689,12 +1689,19 @@ describe('Issue #566 Beta E2E provisioning function and cleanup S3 extension', (
     expect(fn.Properties.Code).toEqual(expect.objectContaining({
       S3Bucket: expect.any(String), S3Key: expect.stringMatching(/\.zip$/),
     }));
-    // The function runs in the existing Beta isolated tiers with the VPC-managed
-    // execution role; no new network path or public address is created.
-    expect(fn.Properties.VpcConfig.SubnetIds).toHaveLength(4);
+    // The function runs only in the existing Beta Private tier that the Base
+    // stack owns and the Egress stack NAT-routes while Beta runs. The Isolated
+    // tier has no NAT route and no Cognito or Secrets Manager endpoints, so the
+    // handler's AdminGetUser and secret read must not select it. No new VPC
+    // endpoint, NAT gateway, public subnet or new network path is created.
+    expect(fn.Properties.VpcConfig.SubnetIds).toHaveLength(2);
     for (const subnet of fn.Properties.VpcConfig.SubnetIds) {
-      expect(subnet.Ref).toMatch(/^AnyWearVpc(?:Private|Isolated)Subnet[12]Subnet/);
+      expect(subnet.Ref).toMatch(/^AnyWearVpcPrivateSubnet[12]Subnet[0-9A-F]{8}$/);
     }
+    expect(JSON.stringify(fn.Properties.VpcConfig.SubnetIds)).not.toContain('Isolated');
+    expect(JSON.stringify(fn.Properties.VpcConfig.SubnetIds)).not.toContain('Public');
+    expect((Object.values(template.Resources) as any[])
+      .some((resource) => ['AWS::EC2::VPCEndpoint', 'AWS::EC2::NatGateway'].includes(resource.Type))).toBe(false);
     expect(fn.Properties.VpcConfig.SecurityGroupIds).toHaveLength(1);
     const variables = fn.Properties.Environment.Variables;
     expect(Object.keys(variables).sort()).toEqual([
