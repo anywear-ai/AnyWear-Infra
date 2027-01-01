@@ -469,13 +469,14 @@ export class PlatformStack extends cdk.Stack {
         // definition already passes `S3_BUCKET_NAME` as the wardrobe bucket.
         // Issue #311 extends the same run-level cleanup to the VTO result
         // objects under `outfit-generations/<sub>/` and the VTO staging
-        // objects under `task-attempts/vto/<vto_id>/`, so the grant names the
-        // four prefix patterns `wearable-items/*`, `base-photos/*`,
-        // `outfit-generations/*` and `task-attempts/vto/*`. The statement stays
-        // split: delete is scoped to those four prefixes, while `ListBucket`
-        // sits on the bucket ARN under an `s3:prefix` condition, so a
-        // `ListObjectsV2` for any of the four prefixes is admitted and a
-        // listing outside them is not.
+        // objects under `task-attempts/vto/<vto_id>/`. Issue #566 adds the exact
+        // subject chat-attachment prefix `chat-attachments/<sub>/`, so the
+        // grant names the five prefix patterns `wearable-items/*`,
+        // `base-photos/*`, `outfit-generations/*`, `task-attempts/vto/*` and
+        // `chat-attachments/*`. The statement stays split: delete is scoped to
+        // those five prefixes, while `ListBucket` sits on the bucket ARN under
+        // an `s3:prefix` condition, so a `ListObjectsV2` for any of the five
+        // prefixes is admitted and a listing outside them is not.
         this.cleanupTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
           actions: ['s3:DeleteObject'],
           resources: [
@@ -483,12 +484,14 @@ export class PlatformStack extends cdk.Stack {
             this.wardrobeBucket.arnForObjects('base-photos/*'),
             this.wardrobeBucket.arnForObjects('outfit-generations/*'),
             this.wardrobeBucket.arnForObjects('task-attempts/vto/*'),
+            this.wardrobeBucket.arnForObjects('chat-attachments/*'),
           ],
         }));
         this.cleanupTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
           actions: ['s3:ListBucket'],
           resources: [this.wardrobeBucket.bucketArn],
-          conditions: { StringLike: { 's3:prefix': ['wearable-items/*', 'base-photos/*', 'outfit-generations/*', 'task-attempts/vto/*'] } },
+          conditions: { StringLike: { 's3:prefix': ['wearable-items/*', 'base-photos/*', 'outfit-generations/*',
+            'task-attempts/vto/*', 'chat-attachments/*'] } },
         }));
         new cdk.CfnOutput(this, 'CleanupTaskRoleArn', { value: this.cleanupTaskRole.roleArn });
         this.lifecycleTaskRole.addToPrincipalPolicy(new iam.PolicyStatement({
@@ -543,7 +546,8 @@ export class PlatformStack extends cdk.Stack {
           resources: [this.stackId],
           conditions: regionCondition,
         }));
-        const ownedFunctionNames = ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync', 'AnyWearPlatformStack-beta-*'];
+        const ownedFunctionNames = ['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync',
+          'beta-anywear-e2e-test-control', 'AnyWearPlatformStack-beta-*'];
         pipelineRole.addToPrincipalPolicy(new iam.PolicyStatement({
           actions: ['logs:PutRetentionPolicy'],
           resources: ownedFunctionNames.map((name) => `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/lambda/${name}:*`),
@@ -795,8 +799,53 @@ export class PlatformStack extends cdk.Stack {
       }
     }
 
+    let testControlVersion: lambda.IVersion | undefined;
     if (stage === 'beta') {
-      grantBetaDedicatedRoles(this, { platform: this, preSignUpLambda: preSignUpLambda!, syncLambda });
+      if (!this.vpc || !this.database) {
+        throw new Error('The Beta e2e test-control function requires the Platform VPC and database');
+      }
+      // Issue #566: the one Beta-only provisioning function. It is invoked only
+      // through its published immutable version ARN; the handler verifies the
+      // requested subject/email against the Beta pool and synchronizes the user
+      // row. The VPC/secret/Aurora wiring is the same persistent pattern as the
+      // post-confirmation trigger; its role gets only the narrow read grants
+      // below, with no S3, cleanup or Cognito mutation authority.
+      // The Beta Private tier is the one the Egress stack NAT-routes while the
+      // environment runs; the Isolated tier has no NAT route and no Cognito or
+      // Secrets Manager endpoints, so the handler's AdminGetUser and secret read
+      // must stay in the Private group only.
+      const testControlFunction = new lambdaNodejs.NodejsFunction(this, 'E2eTestControlLambda', {
+        functionName: 'beta-anywear-e2e-test-control',
+        runtime: lambda.Runtime.NODEJS_24_X,
+        code: lambda.Code.fromAsset(props.artifactInputs.lambdas['e2e-test-control'].path),
+        handler: 'index.handler',
+        vpc: this.vpc,
+        vpcSubnets: { subnetGroupName: 'Private' },
+        environment: {
+          STAGE: 'beta',
+          COGNITO_USER_POOL_ID: this.userPool.userPoolId,
+          DB_SECRET_ARN: this.database.secret?.secretArn || '',
+          DB_HOST: this.database.clusterEndpoint.hostname,
+          DB_PORT: this.database.clusterEndpoint.port.toString(),
+          DB_NAME: 'anywear',
+        },
+        timeout: cdk.Duration.seconds(30),
+      });
+      this.setLambdaLogRetention(testControlFunction, logs.RetentionDays.TWO_WEEKS);
+      this.database.connections.allowFrom(testControlFunction, ec2.Port.tcp(5432), 'E2E test control to PostgreSQL');
+      this.database.secret?.grantRead(testControlFunction);
+      this.userPool.grant(testControlFunction, 'cognito-idp:AdminGetUser');
+      // `currentVersion` derives the version resource's logical id from the
+      // function configuration, including the sealed bundle asset, so a new
+      // bundle publishes a new immutable version instead of silently keeping a
+      // stale one. The output is the published version ARN, never `$LATEST`.
+      testControlVersion = testControlFunction.currentVersion;
+      new cdk.CfnOutput(this, 'E2eTestControlVersionArn', { value: testControlVersion.functionArn });
+    }
+
+    if (stage === 'beta') {
+      grantBetaDedicatedRoles(this, { platform: this, preSignUpLambda: preSignUpLambda!, syncLambda,
+        testControlVersion: testControlVersion! });
     }
 
     if (stage === 'beta') {

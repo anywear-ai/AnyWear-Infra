@@ -12,7 +12,11 @@ export interface RuntimePolicy {
   'image-derivatives': RuntimePolicyEntry;
 }
 export interface ArtifactInputs {
-  lambdas: { 'pre-sign-up': { path: string }; 'post-confirmation': { path: string } };
+  lambdas: {
+    'pre-sign-up': { path: string };
+    'post-confirmation': { path: string };
+    'e2e-test-control': { path: string };
+  };
   runtimePolicy: RuntimePolicy;
 }
 // CDK consumes the same strict Node contract used by the deployment gate. No

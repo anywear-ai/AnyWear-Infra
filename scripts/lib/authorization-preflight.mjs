@@ -28,7 +28,7 @@ const STACKS = Object.freeze([stack('AnyWearFoundationStack'), stack('AnyWearPla
   stack('AnyWearWorkloadStack-beta'), stack('AnyWearEgressStack-beta')]);
 const ONE_SHOT_FAMILIES = Object.freeze(['migrate', 'verify', 'lifecycle', 'artifact-verify']);
 const TASK_FUNCTIONS = Object.freeze(['beta-anywear-pre-sign-up', 'beta-anywear-post-confirmation-sync',
-  'AnyWearPlatformStack-beta-*'].map((name) => arn('lambda', `function:${name}`)));
+  'beta-anywear-e2e-test-control', 'AnyWearPlatformStack-beta-*'].map((name) => arn('lambda', `function:${name}`)));
 // The runtime role reads the full published stage contract plus the tester
 // allowlist, the only admission parameter after #213; the simulator plan uses
 // every reviewed name rather than a representative subset. The deploy session no

@@ -13,14 +13,17 @@ import { SERVICE_REPOSITORY } from './deployment-contract.mjs';
 // asset, all read from the documented REST representation.
 const execute = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../..');
-// The four files a post-#193 Service release publishes. Publication requires
+// The five files a post-#566 Service release publishes. Publication requires
 // exactly this set; a consumer requires only the names it consumes and ignores
-// extras, so a pre-change five-asset release stays deployable and restorable.
+// extras such as the retired legacy manifest.
 export const RELEASE_ASSET_NAMES = Object.freeze(['pre-sign-up.zip', 'post-confirmation.zip',
-  'runtime-policy.json', 'service-schema.json']);
-// The three this repository's stage base consumes. `service-schema.json` belongs
-// to the Service runtime: `deploy-platform`/`restore-release` never download it.
-export const STAGE_BASE_ASSETS = Object.freeze(['pre-sign-up.zip', 'post-confirmation.zip', 'runtime-policy.json']);
+  'e2e-test-control.zip', 'runtime-policy.json', 'service-schema.json']);
+// The four this repository's stage base consumes: the two Cognito-trigger Lambda
+// bundles, the Beta-only provisioning-function bundle added by #566, and the task
+// runtime policy. `service-schema.json` belongs to the Service runtime:
+// `deploy-platform`/`restore-release` never download it.
+export const STAGE_BASE_ASSETS = Object.freeze(['pre-sign-up.zip', 'post-confirmation.zip',
+  'e2e-test-control.zip', 'runtime-policy.json']);
 // The one asset `deploy-runtime` and `migrate` consume: the sealed artifact's schema
 // boundary, which the deploy job re-hashes and strictly validates before any
 // credential; `deploy-runtime`'s gate then compares it against the live applied

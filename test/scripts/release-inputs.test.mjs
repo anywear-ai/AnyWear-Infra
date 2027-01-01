@@ -15,12 +15,13 @@ import {
 } from '../../scripts/lib/release-inputs.mjs';
 import { SERVICE_REPOSITORY } from '../../scripts/lib/deployment-contract.mjs';
 import { createTestInputs } from '../../scripts/create-test-inputs.mjs';
+import { BUNDLE_FILES, loadLocalArtifactInputs } from '../../scripts/local-artifact-inputs.mjs';
 import { parseJson, sha256 } from '../../scripts/lib/json-contract.mjs';
 
-// #193: the Service release is four assets with no manifest, and its identity is
+// #566: the Service release is five assets with no manifest, and its identity is
 // the release API's own statement (tag to commit, `draft`, `immutable`, a digest
 // per asset). #194 makes the consumed set operation-dependent: the verify job
-// downloads what the dispatched operation consumes — the three stage-base names
+// downloads what the dispatched operation consumes — the four stage-base names
 // for `deploy-platform`/`restore-release`, only `service-schema.json` for
 // `deploy-runtime` — and the deploy job hashes those travelled files exactly once
 // before it requests a credential. #243 gives `migrate` the same identity and the
@@ -135,11 +136,12 @@ test('every release operation takes the reviewed Service artifact identity', () 
     /^Error: Invalid Service release source commit$/);
 });
 
-test('the frozen asset constants are the four published names and the per-operation consumed sets', async () => {
+test('the frozen asset constants are the five published names and the per-operation consumed sets', async () => {
   const module = await import('../../scripts/lib/release-inputs.mjs');
-  assert.deepEqual([...RELEASE_ASSET_NAMES], ['pre-sign-up.zip', 'post-confirmation.zip', 'runtime-policy.json',
-    'service-schema.json']);
-  assert.deepEqual([...STAGE_BASE_ASSETS], ['pre-sign-up.zip', 'post-confirmation.zip', 'runtime-policy.json']);
+  assert.deepEqual([...RELEASE_ASSET_NAMES], ['pre-sign-up.zip', 'post-confirmation.zip',
+    'e2e-test-control.zip', 'runtime-policy.json', 'service-schema.json']);
+  assert.deepEqual([...STAGE_BASE_ASSETS], ['pre-sign-up.zip', 'post-confirmation.zip',
+    'e2e-test-control.zip', 'runtime-policy.json']);
   assert.deepEqual([...RUNTIME_RELEASE_ASSETS], ['service-schema.json']);
   assert.ok(RELEASE_ASSET_NAMES.every(name => typeof name === 'string'));
   assert.equal(Object.isFrozen(RELEASE_ASSET_NAMES), true);
@@ -164,6 +166,19 @@ test('the frozen asset constants are the four published names and the per-operat
   assert.equal(module.SELECTED_RELEASE_DIRECTORY, selectedDirectory);
 });
 
+test('the local artifact loader maps all three Service Lambda bundles, including the #566 provisioning function', async () => {
+  assert.deepEqual(BUNDLE_FILES, {
+    'pre-sign-up': 'pre-sign-up.zip',
+    'post-confirmation': 'post-confirmation.zip',
+    'e2e-test-control': 'e2e-test-control.zip',
+  });
+  const fixture = await newFixture();
+  const inputs = loadLocalArtifactInputs(fixture);
+  assert.deepEqual(Object.keys(inputs.lambdas).sort(), ['e2e-test-control', 'post-confirmation', 'pre-sign-up']);
+  assert.equal(inputs.lambdas['e2e-test-control'].path, path.join(fixture, 'e2e-test-control.zip'));
+  assert.equal(inputs.runtimePolicy.vto.maxAttempts, 3);
+});
+
 test('every other operation still rejects a supplied release identity and takes none', () => {
   // The refusal is derived from the frozen list, so it names all four operations.
   assert.equal(releaseIdentityMessage,
@@ -181,7 +196,7 @@ test('every other operation still rejects a supplied release identity and takes 
   }
 });
 
-test('restore-release reads the release identity over REST and downloads exactly the three consumed assets', async () => {
+test('restore-release reads the release identity over REST and downloads exactly the four consumed assets', async () => {
   const fixture = await newFixture();
   const selected = await temporary('infra-release-selected-', path.join('.service-artifacts', 'selected'));
   const { calls, run, digests } = await releaseMock(fixture);
@@ -196,13 +211,13 @@ test('restore-release reads the release identity over REST and downloads exactly
   assert.deepEqual(record.assets, Object.fromEntries(STAGE_BASE_ASSETS.map(name => [name, digests[name]])));
   for (const name of STAGE_BASE_ASSETS) assert.match(record.assets[name], /^sha256:[a-f0-9]{64}$/);
 
-  // Only the three consumed release bytes are in the directory the CDK deploy
+  // Only the four consumed release bytes are in the directory the CDK deploy
   // consumes; there is no record file, no schema asset and no legacy manifest.
-  assert.deepEqual((await readdir(selected)).sort(), ['post-confirmation.zip', 'pre-sign-up.zip',
-    'runtime-policy.json']);
+  assert.deepEqual((await readdir(selected)).sort(), ['e2e-test-control.zip', 'post-confirmation.zip',
+    'pre-sign-up.zip', 'runtime-policy.json']);
 
   // Two REST reads (release, tag ref) and one download call naming exactly the
-  // three consumed patterns. The manifest is neither requested nor fetched.
+  // four consumed patterns. The manifest is neither requested nor fetched.
   assert.equal(calls.length, 3);
   assert.equal(calls[0][1][0], 'api');
   assert.equal(calls[0][1][1], `repos/${SERVICE_REPOSITORY}/releases/tags/${releaseTag}`);
@@ -217,7 +232,7 @@ test('restore-release reads the release identity over REST and downloads exactly
   assert.equal(calls.some(([, args]) => args.includes('service-artifacts.json')), false);
 });
 
-test('deploy-platform reads the same release identity and downloads the same three assets', async () => {
+test('deploy-platform reads the same release identity and downloads the same four assets', async () => {
   const fixture = await newFixture();
   const selected = await temporary('infra-release-selected-', path.join('.service-artifacts', 'selected'));
   const { calls, run, digests } = await releaseMock(fixture);
@@ -257,7 +272,7 @@ test('deploy-runtime downloads only the schema asset and the deploy job re-hashe
     /Invalid travelled release assets fields/);
 });
 
-test('a pre-change five-asset release stays selectable: the legacy manifest is ignored', async () => {
+test('a release carrying the retired legacy manifest stays selectable: the extra asset is ignored', async () => {
   const fixture = await newFixture();
   const selected = await temporary('infra-release-selected-', path.join('.service-artifacts', 'selected'));
   const { calls, run, digests } = await releaseMock(fixture, {
@@ -267,7 +282,7 @@ test('a pre-change five-asset release stays selectable: the legacy manifest is i
   });
   const record = await runVerifyInputs({ env: releaseEnv('restore-release'), run, token: 'read-only-token',
     directory: selected });
-  // The extra asset is ignored: the record names only the three consumed names and
+  // The extra asset is ignored: the record names only the four consumed names and
   // the download never requested the manifest.
   assert.deepEqual(record.assets, Object.fromEntries(STAGE_BASE_ASSETS.map(name => [name, digests[name]])));
   assert.equal((await readdir(selected)).includes('service-artifacts.json'), false);
@@ -288,7 +303,7 @@ test('the verify job records the published digest while the deploy job proves th
     /Travelled release asset pre-sign-up.zip differs from its published digest/);
 });
 
-test('the deploy-side check proves all three travelled bytes and their exact names', async () => {
+test('the deploy-side check proves all four travelled bytes and their exact names', async () => {
   const fixture = await newFixture();
   const selected = await temporary('infra-release-selected-', path.join('.service-artifacts', 'selected'));
   const { run, digests } = await releaseMock(fixture);
@@ -308,7 +323,7 @@ test('the deploy-side check proves all three travelled bytes and their exact nam
     /Invalid travelled release assets fields/);
   await assert.rejects(assertSelectedReleaseBytes({ ...assets, 'pre-sign-up.zip': 'abc' }, selected),
     /Invalid travelled release asset pre-sign-up.zip/);
-  // The record's own contract stays the three consumed names.
+  // The record's own contract stays the four consumed names.
   assert.deepEqual(Object.keys(record.assets), [...STAGE_BASE_ASSETS]);
 });
 

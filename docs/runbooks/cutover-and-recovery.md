@@ -80,9 +80,9 @@ reviews the tag and the Service commit; the release and its tag ref are then rea
 over the REST API with a read-only token (the tag must resolve to that commit,
 `draft=false`, `immutable=true`, and the operation's consumed files must be
 present, uploaded and digest-valid; extras such as the retired legacy
-manifest are ignored), and only those files are downloaded: the two Lambda bundles
+manifest are ignored), and only those files are downloaded: the three Lambda bundles
 and the runtime policy (`pre-sign-up.zip`, `post-confirmation.zip`,
-`runtime-policy.json`) for the stage-base operations, and only
+`e2e-test-control.zip`, `runtime-policy.json`) for the stage-base operations, and only
 `service-schema.json` for `deploy-runtime` and `migrate`. The deploy job
 re-hashes each travelled byte once against those published digests before any
 credential, then resolves the release tag, Service commit and the ECR digest of the

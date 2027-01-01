@@ -766,7 +766,8 @@ test('[c3] no release-manifest reader or retired Service parser remains in produ
   // #193: the release states its own identity (tag to commit, immutability and a
   // digest per asset), so no production source or workflow may name the retired
   // manifest asset or a retired parser helper. Tests may construct a legacy
-  // five-asset release to prove rollback tolerance; production code may not.
+  // release with the extra manifest asset to prove rollback tolerance; production
+  // code may not.
   const retiredNames = ['service-artifacts.json', ['validate', 'Manifest'].join(''),
     ['zip', 'Stored'].join(''), ['assert', 'Native', 'Release', 'Attestation'].join('')];
   const tracked = (await execute('git', ['-C', repositoryRoot, 'ls-files', '.github', 'scripts'])).stdout
@@ -779,7 +780,7 @@ test('[c3] no release-manifest reader or retired Service parser remains in produ
     const text = await readFile(new URL(`../../${file}`, import.meta.url), 'utf8');
     for (const name of retiredNames) assert.equal(text.includes(name), false, `${file} must not name ${name}`);
   }
-  // The release-inputs module exposes the frozen four-name asset set instead.
+  // The release-inputs module exposes the frozen five-name asset set instead.
   const release = await readFile(new URL('../../scripts/lib/release-inputs.mjs', import.meta.url), 'utf8');
   assert.match(release, /export const RELEASE_ASSET_NAMES = Object\.freeze/);
   assert.match(release, /export const STAGE_BASE_ASSETS = Object\.freeze/);

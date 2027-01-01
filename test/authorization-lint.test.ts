@@ -23,6 +23,7 @@ const artifactInputs: ArtifactInputs = {
   lambdas: {
     'pre-sign-up': { path: path.resolve(__dirname, 'fixtures/placeholder.zip') },
     'post-confirmation': { path: path.resolve(__dirname, 'fixtures/placeholder.zip') },
+    'e2e-test-control': { path: path.resolve(__dirname, 'fixtures/placeholder.zip') },
   },
   runtimePolicy: runtimePolicies,
 };
