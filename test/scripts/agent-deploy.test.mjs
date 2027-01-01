@@ -391,7 +391,7 @@ const settledService = () => ({
 });
 const chatHealthBody = () => ({ status: 'ok', agent_commit: AGENT_COMMIT, agent_image_digest: IMAGE_DIGEST,
   service_contract: { api_commit: API_COMMIT, client_version: 27 }, minimum_client_version: 27,
-  chat_protocol: 'durable-checkpoint-v1', schema_version: 8 });
+  chat_protocol: 'durable-checkpoint-v1', schema_version: 9 });
 
 test('a passing deploy prints probe_path on the bake gate line after the health line', async () => {
   const { io } = fakeIo();
@@ -481,12 +481,26 @@ test('the settle-time identity proof reads /chat/health and names each mismatche
       /health reports the Service global floor, not the Agent chat floor 28/],
     ['missing chat protocol', healthWithoutProtocol, /chat_protocol undefined is not durable-checkpoint-v1/],
     ['old chat protocol', { ...chatHealthBody(), chat_protocol: 'durable-messages-v1' }, /not durable-checkpoint-v1/],
-    ['missing Agent schema', healthWithoutSchema, /Invalid Agent schema version|requires schema 8/],
-    ['old Agent schema', { ...chatHealthBody(), schema_version: 7 }, /requires schema 8/],
+    ['missing Agent schema', healthWithoutSchema, /Invalid Agent schema version|requires schema 9/],
+    ['old schema 8 Agent health', { ...chatHealthBody(), schema_version: 8 }, /requires schema 9/],
+    ['old v7 Agent health', { ...chatHealthBody(), schema_version: 7 }, /requires schema 9/],
   ]) {
     await assert.rejects(readChatHealth(API_BASE_URL, expected, { timeoutMs: 1,
       fetchImpl: async () => ({ ok: true, status: 200, json: async () => altered }) }), pattern, label);
   }
+
+  // A schema-9 vs old schema-8 mismatch is a definitive contract refusal, not
+  // a transient unavailability: it fails fast on the first response without
+  // sleeping/retrying for the whole health timeout window.
+  const retry = { fetches: 0, sleeps: 0 };
+  await assert.rejects(readChatHealth(API_BASE_URL, expected, { timeoutMs: 600_000,
+    sleep: async () => { retry.sleeps += 1; },
+    fetchImpl: async () => {
+      retry.fetches += 1;
+      return { ok: true, status: 200, json: async () => ({ ...chatHealthBody(), schema_version: 8 }) };
+    } }), /requires schema 9/);
+  assert.equal(retry.fetches, 1, 'the old schema-8 health response is not retried');
+  assert.equal(retry.sleeps, 0, 'no retry sleep on a definitive schema mismatch');
 });
 
 test('a live Service on the pre-#559 global floor 26 refuses deploy-agent before any mutation', async () => {
@@ -496,6 +510,43 @@ test('a live Service on the pre-#559 global floor 26 refuses deploy-agent before
   /Service global compiled floor 26 is refused: the checkpoint-memory candidate requires 27/);
   assert.equal(calls.some((call) => call[0] === 'oneShot'), false, 'no bootstrap, probe or migration runs');
   assert.equal(calls.some((call) => call[0] === 'change-set'), false, 'no change set is created');
+});
+
+test('deploy-agent refuses an automatic Agent schema 8→9 migration until the authorized drain cutover gate has run', async () => {
+  const boundary = {
+    result: 'compatible',
+    asset: { sha256: 'e'.repeat(64), current_version: 9, minimum_version: 9,
+      minimum_migration_count: 9, journal_length: 9 },
+    applied: { schema_version: 8, journal_length: 8, journal_table_present: true },
+    comparison: { checked_entries: 8, prefix_sha256: 'f'.repeat(64), pending_migrations: 1 },
+    reader: {},
+  };
+  const { io, calls } = fakeIo();
+  await assert.rejects(deployAgent({ ...common, io, env: env(), inputs: inputs(),
+    github: async () => ({ type: 'submodule', sha: API_COMMIT }),
+    schemaGate: async () => boundary }),
+  /deploy-agent refuses the Agent schema 8→9 migration automatically: old schema-8 writers must be drained and the separately authorized cutover-agent-schema9 candidate gate \(zero pending\/running reply attempts \+ quiescence\) must approve the migration first; no change set was created/);
+  assert.equal(calls.some((call) => call[0] === 'oneShot' && call[1] === 'agent-migrate'), false,
+    'the schema 8→9 migration one-shot does not run');
+  assert.equal(calls.some((call) => call[0] === 'change-set'), false, 'no change set is created');
+
+  // A fresh database (no applied rows) and an already schema-9 database are not
+  // blocked: ordinary deploy-agent may create schema 9 from empty or proceed
+  // after the authorized drain cutover has already applied it.
+  for (const applied of [{ schema_version: null, journal_length: 0, journal_table_present: false },
+    { schema_version: 9, journal_length: 9, journal_table_present: true }]) {
+    const next = fakeIo();
+    await captureStdout(() => deployAgent({ ...common, io: next.io, env: env(), inputs: inputs(),
+      github: async () => ({ type: 'submodule', sha: API_COMMIT }),
+      schemaGate: async () => ({
+        ...boundary, applied,
+        comparison: { ...boundary.comparison, pending_migrations: applied.journal_length === 9 ? 0 : 9 },
+      }),
+      settle: async () => settledService(), chatHealth: async () => chatHealthBody(),
+      bake: async () => passingBake() }));
+    assert.equal(next.calls.some((call) => call[0] === 'oneShot' && call[1] === 'agent-migrate'), true,
+      `applied schema ${String(applied.schema_version)} is allowed`);
+  }
 });
 
 // --------------------------------------------------------------------------

@@ -16,6 +16,11 @@ import {
   RECOVERY_A_COMPLETED_RESULT, RECOVERY_A_EVIDENCE_RESULT,
   RECOVERY_A_EXIT, RECOVERY_A_INDETERMINATE_RESULT, RECOVERY_A_OK, RECOVERY_A_REFUSED_RESULT,
   RECOVERY_A_RETIRED_MIGRATION, RecoveryAIndeterminateError, AGENT_CHAT_TYPES_PATH,
+  AGENT_SCHEMA8_TO_9, AGENT_SCHEMA9_COLLECTOR_SQL, AGENT_SCHEMA9_CUTOVER_CANDIDATE,
+  AGENT_SCHEMA9_DRAIN_EVIDENCE_RECORD_TYPE,
+  agentSchema9CutoverAuthorization, assertAgentSchema8To9CutoverGate, assertAgentSchema9Asset,
+  assertAgentSchema9PostState, collectAgentSchema9CutoverEvidence, createAgentSchema9RdsDataQuery, runAgentSchema9CutoverCandidate,
+  readAgentSchema9AppliedSchema, validateAgentSchema9DrainEvidence,
   assertAgentChatContractSource, assertAgentChatFloor, assertAgentChatHealth, assertAgentSchemaVersion,
   assertCheckpointDatabaseRoleSeparation, assertCheckpointMemoryCapabilities,
   assertCheckpointMaintenanceQuiescence, assertCheckpointSetupDeclaration,
@@ -195,12 +200,13 @@ test('the approved single-login waiver is enforced by the shared sealed-artifact
 // ---------------------------------------------------------------------------
 // Tuple 28 / 28 / 27 and capability declarations.
 // ---------------------------------------------------------------------------
-test('the candidate tuple is 28/28/27 and old Client 26, Agent v7 and Service 35 are refused', () => {
+test('the candidate tuple is 28/28/27, Agent schema 9, and old Client 26, Agent schema 8/v7 and Service 35 are refused', () => {
   const tuple = checkpointMemoryTupleDeclaration();
   assert.equal(tuple.client.compiled_version, 28);
   assert.equal(tuple.agent.chat_floor, 28);
   assert.equal(tuple.service.global_compiled_floor, 27);
-  assert.equal(tuple.agent.schema_version, 8);
+  assert.equal(tuple.agent.schema_version, 9);
+  assert.deepEqual([...tuple.quarantined.agent_schema_versions], [7, 8]);
   assert.equal(tuple.state, 'candidate-not-published-not-accepted');
   assert.ok(Object.isFrozen(CHECKPOINT_MEMORY_TUPLE));
 
@@ -211,8 +217,9 @@ test('the candidate tuple is 28/28/27 and old Client 26, Agent v7 and Service 35
   assert.throws(() => assertAgentChatFloor(27), /requires 28; old v7 callers are refused/);
   assert.equal(assertServiceGlobalFloor(27), 27);
   assert.throws(() => assertServiceGlobalFloor(26), /requires 27; old Client 26 \/ Agent v7/);
-  assert.equal(assertAgentSchemaVersion(8), 8);
-  assert.throws(() => assertAgentSchemaVersion(7), /requires schema 8 \(old v7 is quarantined\)/);
+  assert.equal(assertAgentSchemaVersion(9), 9);
+  assert.throws(() => assertAgentSchemaVersion(8), /requires schema 9 \(old schema 8 and v7 are quarantined\)/);
+  assert.throws(() => assertAgentSchemaVersion(7), /requires schema 9/);
   assert.deepEqual(assertServiceRecoveredSchema(34, 41), { schema_version: 34, journal_length: 41 });
   assert.throws(() => assertServiceRecoveredSchema(35, 42), /NOT compliant; Recovery-A requires schema 34\/journal 41/);
   assert.throws(() => assertServiceRecoveredSchema(35, 41), /NOT compliant; Recovery-A requires schema 34\/journal 41/);
@@ -248,7 +255,7 @@ test('/chat/health keeps the Service global floor (27) and protocol/schema; chat
   const health = {
     status: 'ok', minimum_client_version: 27,
     service_contract: { api_commit: 'c'.repeat(40), client_version: 27 },
-    chat_protocol: 'durable-checkpoint-v1', schema_version: 8,
+    chat_protocol: 'durable-checkpoint-v1', schema_version: 9,
   };
   assert.deepEqual(assertAgentChatHealth(health), health);
 
@@ -262,12 +269,13 @@ test('/chat/health keeps the Service global floor (27) and protocol/schema; chat
   }), /Service global compiled floor 26 is refused: the checkpoint-memory candidate requires 27/);
   assert.throws(() => assertAgentChatHealth({ ...health, chat_protocol: 'durable-messages-v1' }),
     /chat_protocol durable-messages-v1 is not durable-checkpoint-v1/);
-  assert.throws(() => assertAgentChatHealth({ ...health, schema_version: 7 }), /requires schema 8/);
+  assert.throws(() => assertAgentChatHealth({ ...health, schema_version: 8 }), /requires schema 9/);
+  assert.throws(() => assertAgentChatHealth({ ...health, schema_version: 7 }), /requires schema 9/);
   assert.throws(() => assertAgentChatHealth({ ...health, status: 'unavailable' }), /agent chat health status/);
   const { chat_protocol: _noProtocol, ...withoutProtocol } = health;
   assert.throws(() => assertAgentChatHealth(withoutProtocol), /chat_protocol undefined is not durable-checkpoint-v1/);
   const { schema_version: _noSchema, ...withoutSchema } = health;
-  assert.throws(() => assertAgentChatHealth(withoutSchema), /Invalid Agent schema version|requires schema 8/);
+  assert.throws(() => assertAgentChatHealth(withoutSchema), /Invalid Agent schema version|requires schema 9/);
   const { service_contract: _noContract, ...withoutContract } = health;
   assert.throws(() => assertAgentChatHealth(withoutContract), /Invalid \/chat\/health service_contract/);
 
@@ -957,4 +965,414 @@ test('the remaining candidate helpers are directly covered: declaration re-check
   assert.equal(RECOVERY_A_BASELINE_TAIL, '0040_weather_snapshot_cache_leases');
   assert.deepEqual({ ...RECOVERY_A_CATALOG_EXPECTATION },
     { table: 'service_actions', columns: 31, constraints: 8, indexes: 10 });
+});
+
+// ---------------------------------------------------------------------------
+// A2 follow-up: Agent schema 8 → 9 writer-drain/cutover gate.
+// ---------------------------------------------------------------------------
+const agentSchema9Asset = (overrides = {}) => {
+  const migrations = Array.from({ length: 9 }, (_, index) => ({
+    id: index === 8 ? '0008_reply_checkpoint_pointers'
+      : index === 0 ? '0000_agent_baseline' : `000${index}_agent_migration_${index}`,
+    idx: index, created_at: 1000 + index * 10, sha256: hex(index),
+  }));
+  return {
+    schema_version: 1, record_type: 'anywear_agent_schema', current_version: 9, minimum_version: 9,
+    minimum_migration_count: 9,
+    journal: { version: '7', dialect: 'postgresql',
+      entries: migrations.map((migration) => ({ idx: migration.idx, version: '7',
+        when: migration.created_at, tag: migration.id, breakpoints: true })) },
+    migrations,
+    checkpointer: agentCheckpointer(),
+    ...overrides,
+  };
+};
+const agentAppliedRows = (asset, count) => asset.migrations.slice(0, count).map((migration) => ({
+  id: migration.idx + 1, hash: migration.sha256, created_at: migration.created_at, tag: migration.id,
+}));
+const agentApplied8 = (asset) => ({
+  schema_version: 1, record_type: 'anywear_applied_schema', applied_schema_version: 8,
+  journal_table_present: true, applied: agentAppliedRows(asset, 8), local_journal_length: 9,
+});
+const agentApplied9 = (asset) => ({
+  schema_version: 1, record_type: 'anywear_applied_schema', applied_schema_version: 9,
+  journal_table_present: true, applied: agentAppliedRows(asset, 9), local_journal_length: 9,
+});
+const a2Quiescence = () => ({ running_tasks: 0, services: { scaled_to_zero: true } });
+const a2Drain = (overrides = {}) => ({
+  schema_version: 1, record_type: AGENT_SCHEMA9_DRAIN_EVIDENCE_RECORD_TYPE,
+  agent_commit: 'a'.repeat(40), image_digest: `sha256:${'b'.repeat(64)}`,
+  applied_schema_version: 8, applied_journal_length: 8,
+  pending_reply_attempts: 0, running_reply_attempts: 0,
+  captured_at: '2026-12-27T01:00:00.000Z', ...overrides,
+});
+const a2Release = { releaseTag: `agent-artifacts-${'c'.repeat(40)}`, agentCommit: 'c'.repeat(40),
+  imageDigest: `sha256:${'d'.repeat(64)}` };
+const a2CutoverEnv = (overrides = {}) => ({
+  INFRA_OPERATION: 'cutover-agent-schema9',
+  AGENT_SCHEMA9_CUTOVER_AUTHORIZED: 'true',
+  AGENT_SCHEMA9_MAINTENANCE_WINDOW_ID: '559-cutover-window',
+  ...overrides,
+});
+
+test('the A2 tuple accepts only the 9/9/9 schema-9 asset with a 9-entry journal and refuses schema 8', () => {
+  assert.equal(AGENT_SCHEMA8_TO_9.from_schema_version, 8);
+  assert.equal(AGENT_SCHEMA8_TO_9.to_schema_version, 9);
+  assert.deepEqual([...AGENT_SCHEMA8_TO_9.added_columns],
+    ['claim_checkpoint_id', 'candidate_checkpoint_id']);
+  assert.deepEqual(assertAgentSchema9Asset(agentSchema9Asset()), agentSchema9Asset());
+
+  const schema8 = agentSchema9Asset();
+  schema8.current_version = 8;
+  schema8.minimum_version = 8;
+  schema8.minimum_migration_count = 8;
+  schema8.migrations.pop();
+  schema8.journal.entries.pop();
+  assert.throws(() => assertAgentSchema9Asset(schema8),
+    /Agent schema asset is not the A2 schema-9 tuple: current 8, minimum 8, minimum_migration_count 8, migrations 8, journal entries 8; expected 9\/9\/9\/9\/9. Old schema-8 artifacts are refused/);
+
+  for (const [label, mutate, pattern] of [
+    ['minimum 8', (asset) => { asset.minimum_version = 8; }, /not the A2 schema-9 tuple/],
+    ['minimum_migration_count 8', (asset) => { asset.minimum_migration_count = 8; },
+      /whole journal|schema-9 tuple/],
+    ['8 migrations', (asset) => { asset.migrations.pop(); asset.journal.entries.pop(); },
+      /schema-9 tuple|journal/],
+    ['7-way current version', (asset) => { asset.current_version = 7; asset.minimum_version = 7; },
+      /schema-9 tuple|invalid/i],
+    ['no checkpointer', (asset) => { delete asset.checkpointer; }, /Invalid agent schema asset fields/],
+  ]) {
+    const altered = agentSchema9Asset();
+    mutate(altered);
+    assert.throws(() => assertAgentSchema9Asset(altered), pattern, label);
+  }
+});
+
+test('the A2 writer-drain gate accepts only the exact schema-8 prefix, zero pending/running attempts and quiescence', () => {
+  const asset = agentSchema9Asset();
+  const deployed = { agentCommit: 'a'.repeat(40), imageDigest: `sha256:${'b'.repeat(64)}` };
+  const gate = (overrides = {}) => assertAgentSchema8To9CutoverGate({
+    asset, applied: agentApplied8(asset), drain: a2Drain(), quiescence: a2Quiescence(), deployed, ...overrides,
+  });
+  const accepted = gate();
+  assert.deepEqual(accepted.schema, { from: 8, to: 9 });
+  assert.deepEqual(accepted.journal, { from: 8, to: 9 });
+  assert.deepEqual(accepted.drained_reply_attempts, { pending: 0, running: 0 });
+  assert.deepEqual(accepted.old_binary,
+    { agent_commit: deployed.agentCommit, image_digest: deployed.imageDigest });
+
+  const cases = [
+    ['already schema 9', { applied: agentApplied9(asset) }, /requires the pre-cutover schema 8 applied record.*Any schema mismatch refuses/],
+    ['applied schema 7', { applied: { ...agentApplied8(asset), applied_schema_version: 7 } },
+      /requires the pre-cutover schema 8 applied record/],
+    ['only 7 applied rows', { applied: { ...agentApplied8(asset), applied: agentAppliedRows(asset, 7) } },
+      /requires the pre-cutover schema 8 applied record/],
+    ['local journal 8', { applied: { ...agentApplied8(asset), local_journal_length: 8 } },
+      /requires the pre-cutover schema 8 applied record/],
+    ['absent journal table', { applied: { ...agentApplied8(asset), journal_table_present: false, applied: [] } },
+      /requires the pre-cutover schema 8 applied record/],
+    ['prefix row mismatch', { applied: { ...agentApplied8(asset), applied: agentAppliedRows(asset, 8).map((row, index) => index === 0 ? { ...row, hash: 'e'.repeat(64) } : row) } },
+      /applied journal row 0 does not match the sealed schema-9 candidate migration/],
+    ['pending reply attempt', { drain: a2Drain({ pending_reply_attempts: 1 }) },
+      /requires no active\/pending reply attempts owned by an old schema-8 binary: pending 1, running 0/],
+    ['running reply attempt', { drain: a2Drain({ running_reply_attempts: 1 }) },
+      /requires no active\/pending reply attempts owned by an old schema-8 binary: pending 0, running 1/],
+    ['drain evidence schema 9', { drain: a2Drain({ applied_schema_version: 9 }) },
+      /must be the pre-cutover applied schema 8\/journal 8/],
+    ['drain evidence journal 9', { drain: a2Drain({ applied_journal_length: 9 }) },
+      /must be the pre-cutover applied schema 8\/journal 8/],
+    ['old binary identity mismatch', { deployed: { ...deployed, agentCommit: 'e'.repeat(40) } },
+      /does not name the currently deployed old schema-8 Agent binary/],
+    ['running task during drain', { quiescence: { running_tasks: 1, services: { scaled_to_zero: true } } },
+      /requires proven old-writer quiescence/],
+    ['services not scaled to zero', { quiescence: { running_tasks: 0, services: { scaled_to_zero: false } } },
+      /requires proven old-writer quiescence/],
+    ['no quiescence', { quiescence: undefined }, /requires proven old-writer quiescence/],
+    ['unknown drain record', { drain: a2Drain({ record_type: 'other' }) },
+      /Unknown Agent schema-9 drain evidence record/],
+    ['bad drain captured_at', { drain: a2Drain({ captured_at: 'yesterday' }) }, /captured_at/],
+    ['drain record extra field', { drain: { ...a2Drain(), extra: true } }, /drain evidence fields/],
+  ];
+  for (const [label, overrides, pattern] of cases) {
+    assert.throws(() => gate(overrides), pattern, label);
+  }
+  const missingField = a2Drain();
+  delete missingField.pending_reply_attempts;
+  assert.throws(() => gate({ drain: missingField }), /drain evidence fields/);
+  assert.equal(validateAgentSchema9DrainEvidence(a2Drain()).pending_reply_attempts, 0);
+});
+
+test('the A2 post-state must be the exact 9-entry schema-9 applied record', () => {
+  const asset = agentSchema9Asset();
+  assert.deepEqual(assertAgentSchema9PostState(agentApplied9(asset), { asset }), agentApplied9(asset));
+  assert.throws(() => assertAgentSchema9PostState(agentApplied8(asset), { asset }),
+    /post-state must be applied schema 9 with 9 applied rows and local_journal_length 9/);
+  const short = agentApplied9(asset);
+  short.applied.pop();
+  assert.throws(() => assertAgentSchema9PostState(short, { asset }), /post-state must be applied schema 9/);
+  const changed = agentApplied9(asset);
+  changed.applied[8].hash = 'e'.repeat(64);
+  assert.throws(() => assertAgentSchema9PostState(changed, { asset }),
+    /post-state applied journal row 8 does not match the sealed candidate migration/);
+});
+
+test('the A2 schema-9 cutover is a separately authorized candidate with no dispatch path', async () => {
+  assert.equal(AGENT_SCHEMA9_CUTOVER_CANDIDATE.operation, 'cutover-agent-schema9');
+  assert.equal(AGENT_SCHEMA9_CUTOVER_CANDIDATE.automatic, false);
+  assert.equal(AGENT_SCHEMA9_CUTOVER_CANDIDATE.dispatch, null);
+  const workflow = await readFile(new URL('../../.github/workflows/mutate.yml', import.meta.url), 'utf8');
+  assert.equal(workflow.includes('cutover-agent-schema9'), false);
+  assert.equal(Object.values(workflowOperations).flat().includes('cutover-agent-schema9'), false);
+  assert.equal(Object.hasOwn(operationRoles, 'cutover-agent-schema9'), false);
+  assert.equal(agentSchema9CutoverAuthorization(a2CutoverEnv()).maintenance_window_id, '559-cutover-window');
+  assert.throws(() => agentSchema9CutoverAuthorization(a2CutoverEnv({ INFRA_OPERATION: 'deploy-agent' })),
+    /separate cutover-agent-schema9 candidate operation, not deploy-agent/);
+  assert.throws(() => agentSchema9CutoverAuthorization(a2CutoverEnv({ AGENT_SCHEMA9_CUTOVER_AUTHORIZED: '' })),
+    /requires AGENT_SCHEMA9_CUTOVER_AUTHORIZED=true/);
+  assert.throws(() => agentSchema9CutoverAuthorization(a2CutoverEnv({ AGENT_SCHEMA9_MAINTENANCE_WINDOW_ID: '' })),
+    /requires AGENT_SCHEMA9_MAINTENANCE_WINDOW_ID/);
+});
+
+const A2_OLD_COMMIT = 'a'.repeat(40);
+const A2_OLD_IMAGE = `sha256:${'b'.repeat(64)}`;
+const a2ExpectedOld = () => ({ agentCommit: A2_OLD_COMMIT, imageDigest: A2_OLD_IMAGE });
+const a2RawJournalRows = (asset, count) => asset.migrations.slice(0, count).map((migration, index) => ({
+  id: index + 1, hash: migration.sha256, created_at: migration.created_at,
+}));
+function a2CollectorWorld() {
+  const base = quiescenceWorld();
+  base.world.stacks['AnyWearAgentRuntimeStack-beta'].Parameters = [
+    { ParameterKey: 'AgentCommitSha', ParameterValue: A2_OLD_COMMIT },
+    { ParameterKey: 'AgentImageDigest', ParameterValue: A2_OLD_IMAGE },
+  ];
+  return base;
+}
+function a2CollectorDatabase(asset, { applied = 8, pending = 0, running = 0, present = true } = {}) {
+  const state = {
+    present, rows: a2RawJournalRows(asset, applied), pending, running, calls: [],
+  };
+  const query = async (sql) => {
+    state.calls.push(sql);
+    if (sql === AGENT_SCHEMA9_COLLECTOR_SQL.journalRelation) return [{ present: state.present }];
+    if (sql === AGENT_SCHEMA9_COLLECTOR_SQL.journalRows) return state.rows.map((row) => ({ ...row }));
+    if (sql === AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts) {
+      return [{ pending: state.pending, running: state.running }];
+    }
+    throw new Error(`unexpected collector SQL: ${sql}`);
+  };
+  return { state, query };
+}
+const a2Clock = (start = 1_800_000_000_000) => {
+  let time = start;
+  return () => { time += 1000; return time; };
+};
+
+test('the Infra-owned collector performs the real quiescence, metadata and SQL reads and builds drain evidence only after drain', async () => {
+  const asset = agentSchema9Asset();
+  const world = a2CollectorWorld();
+  const db = a2CollectorDatabase(asset);
+  const collected = await collectAgentSchema9CutoverEvidence({
+    io: world.io, asset, expectedDeployed: a2ExpectedOld(), query: db.query, now: a2Clock(),
+  });
+  assert.deepEqual(collected.drain, a2Drain({ captured_at: collected.captured_at }));
+  assert.equal(collected.applied.applied_schema_version, 8);
+  assert.equal(collected.applied.applied.length, 8);
+  assert.deepEqual(collected.deployed, a2ExpectedOld());
+  assert.ok(Date.parse(collected.observed_quiescent_at) <= Date.parse(collected.captured_at));
+  assert.ok(Date.parse(collected.captured_at) <= Date.parse(collected.quiescence_held_at));
+  assert.deepEqual(db.state.calls, [
+    AGENT_SCHEMA9_COLLECTOR_SQL.journalRelation,
+    AGENT_SCHEMA9_COLLECTOR_SQL.journalRows,
+    AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts,
+  ]);
+  assert.ok(world.calls.includes('ecs/describe-services'));
+  assert.ok(world.calls.includes('ecs/list-tasks'));
+  // The collector requires a query channel; a caller-supplied drain payload is
+  // not an input and cannot replace the actual reads.
+  await assert.rejects(collectAgentSchema9CutoverEvidence({
+    io: world.io, asset, expectedDeployed: a2ExpectedOld(), drain: a2Drain(), now: a2Clock(),
+  }), /requires a read-only Agent database query channel/);
+});
+
+test('the collector refuses a mismatched 8/8 prefix, nonzero reply attempts, wrong deployed identity, non-quiescent services and query failures', async () => {
+  const asset = agentSchema9Asset();
+  const collect = (overrides = {}) => collectAgentSchema9CutoverEvidence({
+    io: a2CollectorWorld().io, asset, expectedDeployed: a2ExpectedOld(),
+    query: a2CollectorDatabase(asset).query, now: a2Clock(), ...overrides,
+  });
+  const seven = a2CollectorDatabase(asset, { applied: 7 });
+  await assert.rejects(collect({ query: seven.query }), /requires the pre-cutover schema 8 applied record/);
+  const nine = a2CollectorDatabase(asset, { applied: 9 });
+  await assert.rejects(collect({ query: nine.query }), /requires the pre-cutover schema 8 applied record/);
+  const wrongRow = a2CollectorDatabase(asset);
+  wrongRow.state.rows[3].hash = 'e'.repeat(64);
+  await assert.rejects(collect({ query: wrongRow.query }), /requires the pre-cutover schema 8 applied record/);
+  const pending = a2CollectorDatabase(asset, { pending: 1 });
+  await assert.rejects(collect({ query: pending.query }),
+    /requires no active\/pending reply attempts owned by an old schema-8 binary: pending 1, running 0/);
+  const running = a2CollectorDatabase(asset, { running: 1 });
+  await assert.rejects(collect({ query: running.query }),
+    /requires no active\/pending reply attempts owned by an old schema-8 binary: pending 0, running 1/);
+  await assert.rejects(collect({ expectedDeployed: { ...a2ExpectedOld(), agentCommit: 'e'.repeat(40) } }),
+    /does not match the expected old schema-8 artifact/);
+  const noParams = a2CollectorWorld();
+  noParams.world.stacks['AnyWearAgentRuntimeStack-beta'].Parameters = [];
+  await assert.rejects(collect({ io: noParams.io }), /Invalid deployed Agent AgentCommitSha/);
+
+  const busy = a2CollectorWorld();
+  busy.world.services['beta-anywear-agent'].desiredCount = 1;
+  let queried = 0;
+  await assert.rejects(collect({ io: busy.io, query: async () => { queried += 1; return []; } }),
+    /Quiescence requires beta-anywear-agent scaled to zero/);
+  assert.equal(queried, 0, 'the collector never reads database evidence before quiescence is proven');
+  const tasks = a2CollectorWorld();
+  tasks.world.runningTasks = ['arn:aws:ecs:ap-east-1:650880818323:task/beta-anywear/abcdef'];
+  await assert.rejects(collect({ io: tasks.io }), /no RUNNING task.*observed 1/);
+
+  const failing = a2CollectorDatabase(asset);
+  const failQuery = async (sql) => sql === AGENT_SCHEMA9_COLLECTOR_SQL.journalRows
+    ? Promise.reject(new Error('database unreachable')) : failing.query(sql);
+  await assert.rejects(collect({ query: failQuery }), /database unreachable/);
+  await assert.rejects(collect({ query: async (sql) => sql === AGENT_SCHEMA9_COLLECTOR_SQL.journalRelation ? [] : [] }),
+    /journal relation probe must return exactly one boolean present row/);
+});
+
+test('the collector refuses evidence captured before the quiescence observation or after the hold ended', async () => {
+  const asset = agentSchema9Asset();
+  const world = a2CollectorWorld();
+  const db = a2CollectorDatabase(asset);
+  let call = 0;
+  await assert.rejects(collectAgentSchema9CutoverEvidence({
+    io: world.io, asset, expectedDeployed: a2ExpectedOld(), query: db.query,
+    now: () => [1000, 500, 2000][call++],
+  }), /database evidence was captured before the quiescence observation/);
+  call = 0;
+  await assert.rejects(collectAgentSchema9CutoverEvidence({
+    io: world.io, asset, expectedDeployed: a2ExpectedOld(), query: db.query,
+    now: () => [1000, 2000, 1500][call++],
+  }), /quiescence hold ended before the evidence was captured/);
+});
+
+test('the authorized A2 cutover candidate collects trusted evidence inside the gated operation and launches agent-migrate exactly once', async () => {
+  const asset = agentSchema9Asset();
+  const world = a2CollectorWorld();
+  const db = a2CollectorDatabase(asset);
+  const launches = [];
+  const result = await runAgentSchema9CutoverCandidate({
+    io: world.io, env: a2CutoverEnv(), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), query: db.query, now: a2Clock(),
+    launch: async (io, revision) => {
+      launches.push(revision);
+      db.state.rows = a2RawJournalRows(asset, 9);
+      return { task: 'stopped' };
+    },
+  });
+  assert.deepEqual(launches, [{ digest: a2Release.imageDigest, commit: a2Release.agentCommit }]);
+  assert.equal(launches.length, 1);
+  assert.equal(result.evidence.applied.applied_schema_version, 8);
+  assert.equal(result.evidence.drain.pending_reply_attempts, 0);
+  assert.equal(result.evidence.drain.running_reply_attempts, 0);
+  assert.equal(result.post_state.applied_schema_version, 9);
+  assert.deepEqual(result.schema, { from: 8, to: 9 });
+  assert.equal(result.operation, 'cutover-agent-schema9');
+
+  // Authorization env flags alone are not proof: without the trusted collector
+  // data source the operation refuses before any launch, even if a caller passes
+  // a drain-looking object.
+  let launchCount = 0;
+  await assert.rejects(runAgentSchema9CutoverCandidate({
+    io: world.io, env: a2CutoverEnv(), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), drain: a2Drain(),
+    launch: async () => { launchCount += 1; },
+  }), /requires the Infra-owned trusted read-only Agent database collector/);
+  assert.equal(launchCount, 0);
+
+  let queried = 0;
+  await assert.rejects(runAgentSchema9CutoverCandidate({
+    io: world.io, env: a2CutoverEnv({ AGENT_SCHEMA9_CUTOVER_AUTHORIZED: '' }), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), query: async () => { queried += 1; return []; },
+    launch: async () => { launchCount += 1; },
+  }), /requires AGENT_SCHEMA9_CUTOVER_AUTHORIZED=true/);
+  assert.equal(queried, 0);
+  assert.equal(launchCount, 0);
+
+  // A collector query failure refuses before any launch.
+  const failDb = a2CollectorDatabase(asset);
+  const badQuery = async (sql) => {
+    if (sql === AGENT_SCHEMA9_COLLECTOR_SQL.journalRows) throw new Error('db query failed');
+    return failDb.query(sql);
+  };
+  await assert.rejects(runAgentSchema9CutoverCandidate({
+    io: a2CollectorWorld().io, env: a2CutoverEnv(), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), query: badQuery, now: a2Clock(),
+    launch: async () => { launchCount += 1; },
+  }), /db query failed/);
+  assert.equal(launchCount, 0);
+
+  // Post-state still schema 8 refuses after the one-shot.
+  const stuck = a2CollectorDatabase(asset);
+  let stuckLaunches = 0;
+  await assert.rejects(runAgentSchema9CutoverCandidate({
+    io: a2CollectorWorld().io, env: a2CutoverEnv(), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), query: stuck.query, now: a2Clock(),
+    launch: async () => { stuckLaunches += 1; },
+  }), /post-state must be applied schema 9 with 9 applied rows and local_journal_length 9/);
+  assert.equal(stuckLaunches, 1);
+
+  // The same gated operation holds admission closed through the migration
+  // window: a service returning after launch refuses the run.
+  const busyAfter = a2CollectorWorld();
+  const busyDb = a2CollectorDatabase(asset);
+  await assert.rejects(runAgentSchema9CutoverCandidate({
+    io: busyAfter.io, env: a2CutoverEnv(), release: a2Release, asset,
+    expectedDeployed: a2ExpectedOld(), query: busyDb.query, now: a2Clock(),
+    launch: async () => {
+      busyDb.state.rows = a2RawJournalRows(asset, 9);
+      busyAfter.world.services['beta-anywear-agent'].runningCount = 1;
+    },
+  }), /Quiescence requires beta-anywear-agent scaled to zero/);
+});
+
+test('the Infra RDS Data API adapter issues ExecuteStatement with the resolved ARNs and never returns secret values', async () => {
+  const host = 'beta-agent.cluster.example';
+  const secretArn = 'arn:aws:secretsmanager:ap-east-1:650880818323:secret:/anywear/beta/agent_database-AbCdEf';
+  const clusterArn = 'arn:aws:rds:ap-east-1:650880818323:cluster:beta-anywear';
+  const calls = [];
+  const io = { async aws(args) {
+    calls.push(args);
+    if (args[0] === 'cloudformation' && args[1] === 'describe-stacks') {
+      return { Stacks: [{ StackName: 'AnyWearPlatformStack-beta', StackStatus: 'UPDATE_COMPLETE',
+        Outputs: [
+          { OutputKey: 'EcsClusterName', OutputValue: 'beta-anywear' },
+          { OutputKey: 'DatabaseHost', OutputValue: host },
+          { OutputKey: 'AgentDatabaseSecretArn', OutputValue: secretArn },
+        ] }] };
+    }
+    if (args[0] === 'rds' && args[1] === 'describe-db-clusters') {
+      return { DBClusters: [{ Endpoint: host, DBClusterArn: clusterArn, DBClusterIdentifier: 'beta-anywear' }] };
+    }
+    if (args[0] === 'secretsmanager' && args[1] === 'get-secret-value') {
+      return { SecretString: JSON.stringify({ dbname: 'anywear_agent', username: 'anywear_agent',
+        password: 'super-secret-password' }) };
+    }
+    if (args[0] === 'rds-data' && args[1] === 'execute-statement') {
+      return { formattedRecords: JSON.stringify([{ pending: 0, running: 0 }]) };
+    }
+    throw new Error(`unexpected AWS call ${args.slice(0, 2).join(' ')}`);
+  } };
+  const query = await createAgentSchema9RdsDataQuery(io);
+  const rows = await query(AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts);
+  assert.deepEqual(rows, [{ pending: 0, running: 0 }]);
+  const execute = calls.find((args) => args[0] === 'rds-data');
+  assert.ok(execute.includes(clusterArn));
+  assert.ok(execute.includes(secretArn));
+  assert.ok(execute.includes('anywear_agent'));
+  assert.ok(execute.includes(AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts));
+  assert.equal(JSON.stringify(rows).includes('super-secret-password'), false);
+  const unreadable = { async aws(args) {
+    if (args[0] === 'rds-data') return {};
+    return io.aws(args);
+  } };
+  const bad = await createAgentSchema9RdsDataQuery(unreadable);
+  await assert.rejects(bad(AGENT_SCHEMA9_COLLECTOR_SQL.replyAttemptCounts),
+    /returned no readable formattedRecords/);
 });
